@@ -75,6 +75,7 @@ pub(super) fn column_contrast(rgb: &[u8], width: usize, height: usize) -> f64 {
 /// delay), requested key frames start new groups, and the OBU parser that
 /// starts MoQ groups agrees with the encoder's key flag.
 #[test]
+#[cfg_attr(windows, ignore = "Windows client FFmpeg omits software encoders")]
 fn av1_software_roundtrip_keyframes_and_no_delay() -> Result<()> {
     let (width, height) = (320, 240);
     let config = encoder_config("libsvtav1", VideoCodec::Av1, width, height);
@@ -126,6 +127,7 @@ fn av1_software_roundtrip_keyframes_and_no_delay() -> Result<()> {
 /// 4:4:4 keeps single-pixel colour detail through libx264 and libx265 (and
 /// decodes with the ordinary software decoder); AV1 and HDR refuse it.
 #[test]
+#[cfg_attr(windows, ignore = "Windows client FFmpeg omits software encoders")]
 fn chroma_444_keeps_single_pixel_colour() -> Result<()> {
     let (width, height) = (64, 48);
     let raw = colour_columns(width, height);
@@ -180,6 +182,7 @@ fn chroma_444_keeps_single_pixel_colour() -> Result<()> {
 /// it, the NV12 output (CPU presentation) is dithered down to 8 bits, and
 /// H.264, HDR or 4:4:4 with it are refused.
 #[test]
+#[cfg_attr(windows, ignore = "Windows client FFmpeg omits software encoders")]
 fn ten_bit_sdr_keeps_precision_and_dithers_to_eight_bits() -> Result<()> {
     let (width, height) = (256, 64);
     // Top half: a luma ramp at 10-bit precision (four code values per 8-bit

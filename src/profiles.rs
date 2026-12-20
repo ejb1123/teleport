@@ -159,10 +159,15 @@ impl Profile {
 }
 
 pub fn directory() -> Result<PathBuf> {
+    // Roaming application data, e.g. C:\Users\me\AppData\Roaming\Teleport.
+    #[cfg(windows)]
+    let path =
+        PathBuf::from(std::env::var_os("APPDATA").context("APPDATA is not set")?).join("Teleport");
+    #[cfg(not(windows))]
     let home = std::env::var_os("HOME").context("HOME is not set")?;
     #[cfg(target_os = "macos")]
     let path = PathBuf::from(home).join("Library/Application Support/Teleport");
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     let path = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(home).join(".config"))
@@ -184,6 +189,9 @@ fn prepare_directory(path: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     }
+    // An access list for this user only, inherited by every file inside.
+    #[cfg(windows)]
+    crate::windows::restrict_to_user(path)?;
     Ok(())
 }
 
@@ -205,6 +213,8 @@ pub fn check_private_file(path: &Path) -> Result<()> {
             "credentials are accessible to other users; run chmod 600 on this file"
         );
     }
+    #[cfg(windows)]
+    crate::windows::check_private(path)?;
     Ok(())
 }
 
@@ -247,6 +257,9 @@ fn lock_and_reload(directory: &Path, profiles: &mut Vec<Profile>) -> Result<fs::
             "profile lock must be private and owned by this user"
         );
     }
+    #[cfg(windows)]
+    crate::windows::check_private(&directory.join("profiles.lock"))
+        .context("profile lock must be private and owned by this user")?;
     lock.lock().context("lock saved desktop identities")?;
     *profiles = load_in(directory)?;
     Ok(lock)
@@ -262,6 +275,10 @@ pub(crate) fn private_write(path: &Path, data: &[u8]) -> Result<()> {
         options.mode(0o600);
     }
     let mut file = options.open(&temporary)?;
+    // Inherited from the directory on Windows, but set explicitly before any
+    // secret is written, in case the directory's list was not inherited.
+    #[cfg(windows)]
+    crate::windows::restrict_to_user(&temporary)?;
     file.write_all(data)?;
     file.sync_all()?;
     fs::rename(temporary, path)?;

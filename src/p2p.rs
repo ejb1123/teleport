@@ -789,13 +789,35 @@ fn host_addresses(local: SocketAddr) -> Vec<SocketAddr> {
 /// way in, and would crowd out real interfaces from the candidate list.
 fn virtual_interface(name: &str) -> bool {
     [
-        "docker", "br-", "veth", "virbr", "vmnet", "vboxnet", "cni", "podman",
+        "docker",
+        "br-",
+        "veth",
+        "virbr",
+        "vmnet",
+        "vboxnet",
+        "cni",
+        "podman",
+        // Windows adapter names: Hyper-V/WSL switches, VirtualBox, VMware.
+        "vEthernet",
+        "VirtualBox",
+        "VMware",
     ]
     .iter()
     .any(|prefix| name.starts_with(prefix))
 }
 
+/// Up interfaces' unicast addresses (GetAdaptersAddresses).
+#[cfg(windows)]
+fn interface_addresses() -> Vec<IpAddr> {
+    crate::windows::interface_addresses()
+        .into_iter()
+        .filter(|interface| interface.up && !virtual_interface(&interface.name))
+        .map(|interface| interface.address)
+        .collect()
+}
+
 /// Up interfaces' unicast addresses (getifaddrs).
+#[cfg(not(windows))]
 fn interface_addresses() -> Vec<IpAddr> {
     let mut addresses = Vec::new();
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();

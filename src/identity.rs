@@ -1,13 +1,18 @@
 //! Persistent host identity is opt-in. Never silently replace existing credentials.
+#[cfg(unix)]
 use crate::protocol::Pairing;
-use anyhow::{Context, Result, ensure};
+#[cfg(unix)]
+use anyhow::ensure;
+use anyhow::{Context, Result};
 use base64::Engine;
 use std::{
     fs,
     io::Write,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 
 fn pem(label: &str, der: &[u8]) -> String {
     let encoded = base64::engine::general_purpose::STANDARD.encode(der);
@@ -52,6 +57,7 @@ pub struct Identity {
     pub token: String,
 }
 
+#[cfg(unix)]
 pub fn private_file(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     // geteuid takes no pointers and cannot fail.
@@ -68,16 +74,21 @@ pub fn private_file(path: &Path) -> Result<()> {
 }
 
 pub fn write_new(path: &Path, contents: &[u8]) -> Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+    let mut file = options.open(path)?;
+    #[cfg(windows)]
+    crate::windows::restrict_to_user(path)?;
     file.write_all(contents)?;
     file.sync_all()?;
     Ok(())
 }
 
+#[cfg(unix)]
 pub fn open(directory: &Path) -> Result<Identity> {
     if !directory.exists() {
         fs::DirBuilder::new()
@@ -153,7 +164,7 @@ pub fn token() -> String {
         .collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     #[test]

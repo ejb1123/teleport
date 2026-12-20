@@ -402,6 +402,7 @@ impl StreamStats {
         self.decoder_recoveries.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn decoded(&self, pts: Option<u64>) -> Option<u64> {
         self.decoded_with_latency(pts).0
     }

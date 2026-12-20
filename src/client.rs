@@ -4985,6 +4985,13 @@ impl FlashTimer {
 }
 
 /// CPU time consumed by the calling thread (the render loop).
+#[cfg(windows)]
+fn thread_cpu_time() -> Duration {
+    crate::windows::thread_cpu_time()
+}
+
+/// CPU time consumed by the calling thread (the render loop).
+#[cfg(not(windows))]
 fn thread_cpu_time() -> Duration {
     let mut now = libc::timespec {
         tv_sec: 0,

@@ -139,6 +139,9 @@ pub async fn serve(options: Options) -> Result<()> {
             config.tls.cert = vec![cert.clone()];
             config.tls.key = vec![key.clone()];
         }
+        #[cfg(windows)]
+        (Some(_), _, _) => anyhow::bail!("--identity-dir is available on Unix only"),
+        #[cfg(unix)]
         (Some(directory), _, _) => {
             let identity = crate::identity::open(directory)?;
             config.tls.cert = vec![identity.certificate];

@@ -114,7 +114,7 @@ impl HdrPresenter {
 
     pub fn present_surface(
         &mut self,
-        _sample: &gstreamer::Sample,
+        _sample: &crate::media::NativeSurface,
         _desktop: Rect,
         _overlays: &[Overlay<'_>],
         _window_size: (u32, u32),

@@ -65,6 +65,12 @@ fn main() {
             .probe(library)
             .expect("FFmpeg library disappeared");
     }
+    // Windows: libopus for audio, which GStreamer decodes elsewhere.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        pkg_config::Config::new()
+            .probe("opus")
+            .expect("libopus is required on Windows");
+    }
     if linux {
         // libva for the shim; libdrm for KMS capture; GStreamer's DMA-BUF
         // memory accessors for capture.

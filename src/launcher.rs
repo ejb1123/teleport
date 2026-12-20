@@ -25,6 +25,8 @@ fn session_profile(
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
     }
+    #[cfg(windows)]
+    crate::windows::restrict_to_user(directory.path())?;
     let path = directory.path().join("session.json");
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -34,7 +36,10 @@ fn session_profile(
         options.mode(0o600);
     }
     let serialized = Zeroizing::new(serde_json::to_vec(pairing)?);
-    options.open(&path)?.write_all(&serialized)?;
+    let mut file = options.open(&path)?;
+    #[cfg(windows)]
+    crate::windows::restrict_to_user(&path)?;
+    file.write_all(&serialized)?;
     Ok((
         crate::profiles::Profile {
             name: String::new(),
@@ -75,6 +80,13 @@ fn system_fingerprint(
 pub fn font_path() -> Result<PathBuf> {
     let candidates = [
         std::env::var_os("TELEPORT_FONT").map(PathBuf::from),
+        // The Windows zip ships DejaVu Sans next to teleport.exe.
+        #[cfg(windows)]
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| Some(exe.parent()?.join("DejaVuSans.ttf"))),
+        #[cfg(windows)]
+        std::env::var_os("WINDIR").map(|windows| PathBuf::from(windows).join("Fonts/segoeui.ttf")),
         Some(PathBuf::from(
             "/System/Library/Fonts/Supplemental/Arial.ttf",
         )),
@@ -856,6 +868,8 @@ impl Launcher {
                             .context("host identity is not approved")?;
                         crate::profiles::check_private_file(credential)?;
                         let mut command = Command::new(crate::self_exe()?);
+                        #[cfg(windows)]
+                        crate::windows::no_console_window(&mut command);
                         command
                             .arg("client")
                             .arg(&profile.address)

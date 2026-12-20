@@ -238,6 +238,10 @@
             format = "rpm";
           };
         }
+        # Windows client, cross-compiled with MinGW-w64 (docs/windows.md).
+        // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          teleport-windows = (import ./nix/windows.nix { inherit pkgs; }).zip;
+        }
       );
       formatter = forAllSystems (system: nixpkgs.legacyPackages.${system}.nixfmt);
       devShells = forAllSystems (
@@ -282,6 +286,31 @@
               export GST_REGISTRY="''${GST_REGISTRY:-''${XDG_CACHE_HOME:-$HOME/.cache}/teleport/${builtins.baseNameOf (toString deps.vaDrivers)}-registry.bin}"
             '';
           };
+        }
+        # `nix develop .#windows`: cargo builds and lints x86_64-pc-windows-gnu.
+        // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          windows =
+            let
+              windows = import ./nix/windows.nix { inherit pkgs; };
+              inherit (windows) w;
+            in
+            w.mkShell (
+              {
+                depsBuildBuild = [ pkgs.stdenv.cc ];
+                nativeBuildInputs = [
+                  w.buildPackages.cargo
+                  w.buildPackages.rustc
+                  w.buildPackages.clippy
+                  pkgs.rustfmt
+                  w.buildPackages.pkg-config
+                ];
+                buildInputs = windows.libraries;
+                # Build scripts run on Linux.
+                CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "${pkgs.stdenv.cc}/bin/cc";
+                CC_x86_64_unknown_linux_gnu = "${pkgs.stdenv.cc}/bin/cc";
+              }
+              // windows.setEnv
+            );
         }
       );
     };

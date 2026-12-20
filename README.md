@@ -1,7 +1,7 @@
 # Teleport
 
 A native, low-latency remote desktop and game-streaming app for **Linux hosts**
-and **macOS / Linux clients**, written in Rust. Video goes straight from the
+and **macOS / Linux clients**, with a [Windows x64 client preview](docs/windows.md), written in Rust. Video goes straight from the
 GPU (DMA-BUF capture into NVENC or VA-API) over [Media over QUIC](https://moq.dev/),
 end-to-end encrypted, with no cloud account, browser or hosted service in the
 middle. A self-hosted or public MoQ relay (including Cloudflare's) is optional,
@@ -41,6 +41,7 @@ for hosts you can't reach directly.
 |---|---|---|---|
 | Linux host (KDE Wayland, NVIDIA RTX 3080, Intel UHD 630) | ✅ daily use | | AMD, GNOME, wlroots |
 | Linux client | ✅ | | |
+| Windows x64 client preview | | Wine tests | Physical Windows, GPU drivers and display latency |
 | macOS client | ✅ connects and streams | scrolling feel, Metal paths | Apple AV1, 4:4:4 |
 | Zero-copy capture / NVENC / Intel VA-API | ✅ | | AMD |
 | Intel Quick Sync H.264 and HEVC encode/decode | ✅ | | GPU-resident capture |
@@ -537,7 +538,7 @@ desktop capture and portal permissions.
 - Without a relay: direct LAN/VPN connections only. A bitrate above available bandwidth
   causes skipped video groups. Severe control loss/reordering disconnects the
   session instead of silently dropping keyboard/button events.
-- Windows is not supported, as a host or as a client.
+- The [Windows client preview](docs/windows.md) is unsigned and needs physical Windows testing. Windows and macOS hosting are unavailable.
 - Installers without Nix (AppImage, .deb/.rpm, client Flatpak, signed and
   notarised Mac `.app`) are built from the flake but not published yet, and
   the Mac app has not been built on a Mac; see

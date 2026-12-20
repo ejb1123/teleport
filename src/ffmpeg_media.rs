@@ -46,6 +46,7 @@ struct Reopen {
     error: Mutex<Option<String>>,
 }
 
+#[cfg(not(windows))]
 pub(super) fn state(pipeline: &gst::Pipeline) -> Option<Arc<State>> {
     // Private, immutable qdata slot owns exactly Arc<State>; the pipeline
     // reference keeps that slot alive throughout cloning. No one steals it.
@@ -55,6 +56,7 @@ pub(super) fn state(pipeline: &gst::Pipeline) -> Option<Arc<State>> {
             .map(|pointer| pointer.as_ref().clone())
     }
 }
+#[cfg(not(windows))]
 fn attach(pipeline: &gst::Pipeline, state: Arc<State>) {
     unsafe {
         pipeline.set_data("teleport-direct-ffmpeg", state);
@@ -1564,11 +1566,15 @@ fn hardware_decoders() -> Vec<String> {
         devices.push("qsv".to_owned());
         devices
     }
+    #[cfg(windows)]
+    {
+        ["d3d11va", "cuda", "dxva2"].map(str::to_owned).to_vec()
+    }
     #[cfg(target_os = "macos")]
     {
         vec!["videotoolbox".to_owned()]
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         vec!["cuda".into(), "vaapi".into(), "qsv".into()]
     }
@@ -1818,7 +1824,7 @@ fn gpu_presentation_fallback_downloads_the_next_frame_in_place() -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 #[tokio::test]
 #[ignore = "requires FFmpeg software codecs and GStreamer appsrc/appsink"]
 async fn gpu_replacement_changes_output_without_rebuilding_the_pipeline() -> Result<()> {
@@ -1854,6 +1860,39 @@ async fn gpu_replacement_changes_output_without_rebuilding_the_pipeline() -> Res
         assert_eq!(!frame.data.is_empty(), chroma444);
         assert!(frame.gpu.is_none());
         assert_eq!(stats.decode_errors.load(Ordering::Relaxed), 0);
+    }
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_worker_delivers_video_after_reset() -> Result<()> {
+    for codec in [VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1] {
+        let format = VideoFormat::from(codec);
+        let stats = Arc::new(crate::stats::StreamStats::default());
+        let (pipeline, source, image) = decoder(true, stats.clone(), format, true, false, None)?;
+        for group in [1, 2] {
+            if group == 2 {
+                source.reset(&stats, Some("software"))?;
+            }
+            for packet in probe_packets(format)? {
+                let key = stats.received(packet.len(), group);
+                source.push(bytes::Bytes::from_static(packet), key)?;
+            }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                pipeline.error()?;
+                if let Some(frame) = image.lock().unwrap().take()
+                    && frame.video_group == Some(group)
+                {
+                    assert!(frame.nv12.is_some());
+                    break;
+                }
+                ensure!(Instant::now() < deadline, "{codec:?} stalled after reset");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(stats.decode_errors.load(Ordering::Relaxed), 0);
+        }
     }
     Ok(())
 }
@@ -1957,6 +1996,19 @@ pub(super) fn decoder(
         reopen: Default::default(),
     });
     *stats.decoder.lock().unwrap() = label;
+    #[cfg(windows)]
+    return super::direct::decoder(state, stats);
+    #[cfg(not(windows))]
+    scheduled_decoder(state, stats, format, native)
+}
+
+#[cfg(not(windows))]
+fn scheduled_decoder(
+    state: Arc<State>,
+    stats: Arc<crate::stats::StreamStats>,
+    format: VideoFormat,
+    native: bool,
+) -> Result<(Pipeline, AppSrc, LatestImage)> {
     let pipeline = Pipeline(gst::parse::launch(&format!(
         "appsrc name=in is-live=true format=time max-bytes=8388608 block=false caps={},stream-format=byte-stream,alignment=au ! appsink name=compressed sync=false max-buffers=1 drop=false",
         compressed_caps(format.codec)
@@ -1985,105 +2037,15 @@ pub(super) fn decoder(
                         .buffer()
                         .context("compressed sample missing buffer")?;
                     let key = video_reference(buffer).context("missing receive identity")?;
-                    stats.decoder_entered(key);
                     let bytes = buffer.map_readable()?;
-                    let mut codec = state.codec.lock().unwrap();
-                    // A recovery at the keyframe boundary may have replaced
-                    // GPU surfaces with a CPU-backed decoder in this pipeline.
-                    let output = codec.config.output;
-                    codec.submit(bytes.as_slice(), key)?;
-                    while let Some(frame) = codec.receive()? {
-                        if let Some(key) = frame.pts {
-                            stats.decoder_output(key);
-                        }
-                        let stale = frame
-                            .pts
-                            .and_then(|key| stats.frame_age(key))
-                            .is_some_and(|age| age > Duration::from_millis(250));
-                        let (group, latency) = stats.decoded_with_latency(frame.pts);
-                        if stale {
-                            stats.stale_frames.fetch_add(1, Ordering::Relaxed);
-                            continue;
-                        }
-                        let width = frame.width;
-                        let height = frame.height;
-                        let mut data = frame.bytes;
-                        let mut nv12 = None;
-                        let mut hdr = None;
-                        let gpu_frame = frame.gpu;
-                        let stride = width as usize
-                            * if output == 0 {
-                                3
-                            } else if output == 2 {
-                                2
-                            } else {
-                                1
-                            };
-                        if output == 3 {
-                            ensure!(gpu_frame.is_some(), "decoder returned no GPU frame");
-                        } else if output != 0 {
-                            ensure!(
-                                data.len() == stride * height as usize * 3 / 2,
-                                "invalid direct decoder plane size"
-                            );
-                            let uv = data.split_off(stride * height as usize);
-                            if output == 2 {
-                                hdr = Some(HdrImage {
-                                    y: std::mem::take(&mut data),
-                                    uv,
-                                    y_stride: stride,
-                                    uv_stride: stride,
-                                });
-                            } else {
-                                nv12 = Some(Nv12Image {
-                                    y: std::mem::take(&mut data),
-                                    uv,
-                                    y_stride: stride,
-                                    uv_stride: stride,
-                                });
-                            }
-                        }
-                        #[cfg(target_os = "macos")]
-                        let (surface, gpu_frame) = if native {
-                            (gpu_frame.map(|f| NativeSurface::VideoToolbox(Arc::new(f))), None)
-                        } else {
-                            (None, gpu_frame)
-                        };
-                        #[cfg(not(target_os = "macos"))]
-                        let surface = None;
-                        let mut latest = latest.lock().unwrap();
-                        if latest.is_some() {
-                            stats.overwritten_frames.fetch_add(1, Ordering::Relaxed);
-                        }
-                        *latest = Some(Image {
-                            decoded_at: Instant::now(),
-                            latency,
-                            decoder_recovery: stats.decoder_recoveries.load(Ordering::Relaxed),
-                            video_group: group,
-                            data,
-                            width,
-                            height,
-                            stride,
-                            hdr,
-                            nv12,
-                            surface,
-                            gpu: gpu_frame,
-                        });
-                        if group.is_some() {
-                            stats.ready_frames.fetch_add(1, Ordering::Relaxed);
-                        }
-                        drop(latest);
-                        wake_presenter();
-                    }
-                    Ok(())
+                    decode_unit(&state, &stats, &latest, bytes.as_slice(), key, native)
                 };
                 // One corrupt or truncated access unit must not end the session.
                 // The receiver sees the counter, abandons this GOP and resets
                 // the decoder at the next keyframe; its recovery budget still
                 // ends sessions whose decoder never makes progress.
                 if let Err(error) = process() {
-                    tracing::warn!(%error, "direct FFmpeg decode failed; recovering at next keyframe");
-                    stats.decode_errors.fetch_add(1, Ordering::Relaxed);
+                    decode_failed(&stats, &error);
                 }
                 Ok(gst::FlowSuccess::Ok)
             })
@@ -2091,6 +2053,116 @@ pub(super) fn decoder(
     );
     pipeline.0.set_state(gst::State::Playing)?;
     Ok((pipeline, source, image))
+}
+
+pub(super) fn decode_failed(stats: &crate::stats::StreamStats, error: &anyhow::Error) {
+    tracing::warn!(%error, "direct FFmpeg decode failed; recovering at next keyframe");
+    stats.decode_errors.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(super) fn decode_unit(
+    state: &State,
+    stats: &crate::stats::StreamStats,
+    latest: &LatestImage,
+    bytes: &[u8],
+    key: u64,
+    native: bool,
+) -> Result<()> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = native;
+    stats.decoder_entered(key);
+    let mut codec = state.codec.lock().unwrap();
+    // A recovery at the keyframe boundary may have replaced
+    // GPU surfaces with a CPU-backed decoder in this pipeline.
+    let output = codec.config.output;
+    codec.submit(bytes, key)?;
+    while let Some(frame) = codec.receive()? {
+        if let Some(key) = frame.pts {
+            stats.decoder_output(key);
+        }
+        let stale = frame
+            .pts
+            .and_then(|key| stats.frame_age(key))
+            .is_some_and(|age| age > Duration::from_millis(250));
+        let (group, latency) = stats.decoded_with_latency(frame.pts);
+        if stale {
+            stats.stale_frames.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        let width = frame.width;
+        let height = frame.height;
+        let mut data = frame.bytes;
+        let mut nv12 = None;
+        let mut hdr = None;
+        let gpu_frame = frame.gpu;
+        let stride = width as usize
+            * if output == 0 {
+                3
+            } else if output == 2 {
+                2
+            } else {
+                1
+            };
+        if output == 3 {
+            ensure!(gpu_frame.is_some(), "decoder returned no GPU frame");
+        } else if output != 0 {
+            ensure!(
+                data.len() == stride * height as usize * 3 / 2,
+                "invalid direct decoder plane size"
+            );
+            let uv = data.split_off(stride * height as usize);
+            if output == 2 {
+                hdr = Some(HdrImage {
+                    y: std::mem::take(&mut data),
+                    uv,
+                    y_stride: stride,
+                    uv_stride: stride,
+                });
+            } else {
+                nv12 = Some(Nv12Image {
+                    y: std::mem::take(&mut data),
+                    uv,
+                    y_stride: stride,
+                    uv_stride: stride,
+                });
+            }
+        }
+        #[cfg(target_os = "macos")]
+        let (surface, gpu_frame) = if native {
+            (
+                gpu_frame.map(|f| NativeSurface::VideoToolbox(Arc::new(f))),
+                None,
+            )
+        } else {
+            (None, gpu_frame)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let surface = None;
+        let mut latest = latest.lock().unwrap();
+        if latest.is_some() {
+            stats.overwritten_frames.fetch_add(1, Ordering::Relaxed);
+        }
+        *latest = Some(Image {
+            decoded_at: Instant::now(),
+            latency,
+            decoder_recovery: stats.decoder_recoveries.load(Ordering::Relaxed),
+            video_group: group,
+            data,
+            width,
+            height,
+            stride,
+            hdr,
+            nv12,
+            surface,
+            gpu: gpu_frame,
+        });
+        if group.is_some() {
+            stats.ready_frames.fetch_add(1, Ordering::Relaxed);
+        }
+        drop(latest);
+        wake_presenter();
+    }
+    Ok(())
 }
 
 /// Test instrumentation only. Production retries are scoped to the source,

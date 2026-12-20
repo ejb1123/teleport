@@ -1,5 +1,6 @@
 mod access;
 mod appearance;
+#[cfg_attr(windows, path = "audio_windows.rs")]
 mod audio;
 mod bridge;
 #[cfg(target_os = "linux")]
@@ -20,6 +21,7 @@ mod fullscreen;
 mod gamepad;
 #[cfg(target_os = "linux")]
 mod guests;
+#[cfg(not(windows))]
 mod hdr;
 mod hdr_present;
 #[cfg(target_os = "linux")]
@@ -29,8 +31,7 @@ mod host_admin;
 mod host_command;
 #[cfg(target_os = "linux")]
 mod host_ui;
-// Unix-wide: `teleport relay` uses it too, and runs on macOS.
-#[cfg(unix)]
+// All clients use private files for session credentials and ticket keys.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod identity;
 mod key_options;
@@ -80,6 +81,8 @@ mod wake;
 #[cfg(target_os = "linux")]
 mod window_share;
 mod windowing;
+#[cfg(windows)]
+mod windows;
 #[cfg(target_os = "linux")]
 mod x11_cursor;
 
@@ -420,6 +423,7 @@ fn run(command: Option<Command>) -> Result<()> {
     // The launcher and key diagnostics do not need media plugin discovery.
     // SDL is still linked: its load-time library selection is isolated by the
     // Linux package wrapper before this process starts.
+    #[cfg(not(windows))]
     if !matches!(
         &cli.command,
         None | Some(Command::Launcher | Command::SecurityKey { .. })
@@ -591,9 +595,15 @@ fn run(command: Option<Command>) -> Result<()> {
         Some(Command::Presence(options)) => runtime.block_on(presence::run(options)),
         Some(Command::Doctor { hdr }) => {
             media::doctor()?;
+            #[cfg(not(windows))]
             if hdr {
                 crate::hdr::doctor()?;
             }
+            #[cfg(windows)]
+            anyhow::ensure!(
+                !hdr,
+                "HDR presentation is not available on Windows; request an SDR stream"
+            );
             Ok(())
         }
         Some(Command::Pair { address, relay }) => {
@@ -640,7 +650,11 @@ fn run(command: Option<Command>) -> Result<()> {
             );
             Ok(())
         }
-        Some(Command::Launcher) | None => launcher::run(),
+        Some(Command::Launcher) | None => {
+            #[cfg(windows)]
+            windows::detach_own_console();
+            launcher::run()
+        }
     }
 }
 

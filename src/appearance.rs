@@ -2,6 +2,7 @@
 //! and desktops without a settings service.
 #[cfg(target_os = "linux")]
 use sdl2::pixels::Color;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Command;
 
 #[cfg(target_os = "linux")]
