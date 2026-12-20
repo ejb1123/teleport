@@ -955,8 +955,7 @@ impl Update {
 pub struct Input {
     pub sequence: u64,
     pub event: Event,
-    /// Pointer motion ID when the client also sends motion as datagrams; the
-    /// host applies a motion only if its ID is newer than the last applied.
+    /// Reliable copy of the pointer position immediately before an action.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motion: Option<u64>,
 }
@@ -1004,6 +1003,10 @@ pub const MAX_MOTION: f32 = 1000.0;
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct PointerInput {
     pub motion: u64,
+    /// Ordered input count through the last pointer action. A datagram
+    /// must not move the pointer ahead of that action. Older clients omit it.
+    #[serde(default)]
+    pub after_input: u64,
     pub event: Event,
 }
 
@@ -1894,6 +1897,15 @@ pub fn evdev(scancode: sdl2::keyboard::Scancode) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_pointer_datagrams_need_no_ordered_input() {
+        let pointer: PointerInput = serde_json::from_value(serde_json::json!({
+            "motion": 7, "event": {"type": "motion", "x": 0.25, "y": 0.5}
+        }))
+        .unwrap();
+        assert_eq!(pointer.after_input, 0);
+    }
 
     #[test]
     fn pairing_files_with_and_without_device_keys() {

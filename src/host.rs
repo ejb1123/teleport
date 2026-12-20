@@ -10,10 +10,7 @@ use clap::Args;
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
@@ -1411,7 +1408,7 @@ struct Session {
     /// Input, connection watcher, pointer datagrams, forwarders.
     tasks: Vec<AbortOnDrop>,
     pointer: bool,
-    last_motion: Arc<AtomicU64>,
+    pointer_order: Arc<Mutex<PointerOrder>>,
     /// Its host pad slots: `pad_block * MAX_GAMEPADS ..` (`crate::gamepad`).
     pad_block: u8,
     features: Features,
@@ -2082,16 +2079,16 @@ fn session_tasks(
     input: Option<moq_net::track::Subscriber>,
     events: &tokio::sync::mpsc::Sender<(crate::guests::SessionId, Event)>,
     departures: &Departures,
-    last_motion: &Arc<AtomicU64>,
+    pointer_order: &Arc<Mutex<PointerOrder>>,
 ) -> Vec<AbortOnDrop> {
     let id = member.id;
     let mut tasks = Vec::new();
     {
-        let (incoming, events, departures, last_motion) = (
+        let (incoming, events, departures, pointer_order) = (
             member.incoming.clone(),
             events.clone(),
             departures.clone(),
-            last_motion.clone(),
+            pointer_order.clone(),
         );
         tasks.push(AbortOnDrop(tokio::spawn(async move {
             let result = async {
@@ -2103,7 +2100,7 @@ fn session_tasks(
                             .context("client did not open input track")??
                     }
                 };
-                receive_input(id, input, events, last_motion).await
+                receive_input(id, input, events, pointer_order).await
             }
             .await;
             let reason = match &result {
@@ -2237,13 +2234,13 @@ impl Members {
             }
         };
         let id = member.id;
-        let last_motion = Arc::new(AtomicU64::new(0));
+        let pointer_order = Arc::new(Mutex::new(PointerOrder::default()));
         tasks.extend(session_tasks(
             &member,
             None,
             events,
             departures,
-            &last_motion,
+            &pointer_order,
         ));
         let now = Instant::now();
         let mut session = Session {
@@ -2255,7 +2252,7 @@ impl Members {
             _idle: idle,
             tasks,
             pointer: false,
-            last_motion,
+            pointer_order,
             pad_block,
             features: Features::default(),
             rates: None,
@@ -2474,7 +2471,7 @@ async fn run_session(
     let (departures_sender, mut departures) = tokio::sync::mpsc::unbounded_channel();
     let mut members = Members::new(hub.policy.clone());
     {
-        let last_motion = Arc::new(AtomicU64::new(0));
+        let pointer_order = Arc::new(Mutex::new(PointerOrder::default()));
         // A task of its own, so input keeps arriving while the session loop
         // waits for an encoder to start or stop (see while_starting).
         let tasks = session_tasks(
@@ -2482,7 +2479,7 @@ async fn run_session(
             Some(input),
             &sender,
             &departures_sender,
-            &last_motion,
+            &pointer_order,
         );
         let now = Instant::now();
         let role = first.role.clone();
@@ -2497,7 +2494,7 @@ async fn run_session(
                 _idle: Vec::new(),
                 tasks,
                 pointer: false,
-                last_motion,
+                pointer_order,
                 pad_block: 0,
                 features: Features::default(),
                 rates: None,
@@ -3467,7 +3464,7 @@ async fn run_session(
                             && !session.pointer
                         {
                             session.pointer = true;
-                            let task = AbortOnDrop(tokio::spawn(receive_pointer(from, session.member.incoming.clone(), sender.clone(), session.last_motion.clone())));
+                            let task = AbortOnDrop(tokio::spawn(receive_pointer(from, session.member.incoming.clone(), sender.clone(), session.pointer_order.clone())));
                             session.tasks.push(task);
                         }
                         // A shared stream already stamped for others cannot
@@ -4496,20 +4493,78 @@ impl SessionMicrophone {
     }
 }
 
-/// Apply a motion only if it is newer than any already applied, whichever
-/// path (ordered track or datagram) delivered it.
-fn newer_motion(last_motion: &AtomicU64, motion: u64) -> bool {
-    last_motion.fetch_max(motion, Ordering::Relaxed) < motion
+type InputSender = tokio::sync::mpsc::Sender<(crate::guests::SessionId, Event)>;
+
+/// The two tracks can arrive in either order. Serialize their queue writes
+/// per session, keeping at most one future position. Never hold the lock
+/// while waiting for capacity.
+#[derive(Default)]
+struct PointerOrder {
+    through: u64,
+    queued: u64,
+    latest: Option<protocol::PointerInput>,
+    anchored: bool,
 }
 
-/// Pointer motion datagrams: unreliable and unordered, so stale or duplicate
-/// positions are dropped by ID and anything but motion is ignored. A full
-/// session queue drops the sample; the next one supersedes it.
+impl PointerOrder {
+    fn datagram(
+        &mut self,
+        id: crate::guests::SessionId,
+        sender: &InputSender,
+        pointer: protocol::PointerInput,
+    ) {
+        if pointer.motion > self.queued
+            && self
+                .latest
+                .as_ref()
+                .is_none_or(|last| pointer.motion > last.motion)
+        {
+            self.latest = Some(pointer);
+            self.flush(id, sender);
+        }
+    }
+
+    fn flush(&mut self, id: crate::guests::SessionId, sender: &InputSender) {
+        if !self.anchored
+            && let Some(pointer) = &self.latest
+            && pointer.after_input <= self.through
+            && pointer.motion > self.queued
+            && let Ok(permit) = sender.try_reserve()
+        {
+            permit.send((id, pointer.event.clone()));
+            self.queued = pointer.motion;
+        }
+    }
+
+    fn ordered(
+        &mut self,
+        id: crate::guests::SessionId,
+        sender: &InputSender,
+        permit: tokio::sync::mpsc::Permit<'_, (crate::guests::SessionId, Event)>,
+        input: Input,
+    ) {
+        self.through = input.sequence + 1;
+        if let Some(motion) = input.motion {
+            // A legacy client may already have sent a later datagram. Put
+            // the action back at its original position, then resume motion.
+            self.anchored = true;
+            if self.queued != motion {
+                permit.send((id, input.event));
+                self.queued = motion;
+            }
+        } else {
+            permit.send((id, input.event));
+            self.anchored = false;
+            self.flush(id, sender);
+        }
+    }
+}
+
 async fn receive_pointer(
     id: crate::guests::SessionId,
     controls: moq_net::origin::Producer,
     sender: tokio::sync::mpsc::Sender<(crate::guests::SessionId, Event)>,
-    last_motion: Arc<AtomicU64>,
+    pointer_order: Arc<Mutex<PointerOrder>>,
 ) -> Result<()> {
     let remote = tokio::time::timeout(
         Duration::from_secs(10),
@@ -4536,9 +4591,7 @@ async fn receive_pointer(
             tracing::debug!("ignoring non-motion pointer datagram");
             continue;
         }
-        if newer_motion(&last_motion, pointer.motion) {
-            let _ = sender.try_send((id, pointer.event));
-        }
+        pointer_order.lock().unwrap().datagram(id, &sender, pointer);
     }
     Ok(())
 }
@@ -4547,7 +4600,7 @@ async fn receive_input(
     id: crate::guests::SessionId,
     mut track: moq_net::track::Subscriber,
     sender: tokio::sync::mpsc::Sender<(crate::guests::SessionId, Event)>,
-    last_motion: Arc<AtomicU64>,
+    pointer_order: Arc<Mutex<PointerOrder>>,
 ) -> Result<()> {
     let mut sequence = 0;
     let mut group_sequence = 0;
@@ -4575,15 +4628,19 @@ async fn receive_input(
             );
             sequence += 1;
             input.event.validate()?;
-            if let Some(motion) = input.motion
-                && !newer_motion(&last_motion, motion)
-            {
-                continue; // a datagram already delivered this or a later position
-            }
-            sender
-                .send((id, input.event))
-                .await
-                .context("input handler closed")?;
+            ensure!(
+                input.motion.is_none()
+                    || matches!(
+                        input.event,
+                        Event::Motion { .. } | Event::MonitorMotion { .. }
+                    ),
+                "motion ID on non-motion event"
+            );
+            let permit = sender.reserve().await.context("input handler closed")?;
+            pointer_order
+                .lock()
+                .unwrap()
+                .ordered(id, &sender, permit, input);
         }
     }
 }
@@ -4627,14 +4684,86 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), client).await???;
         Ok(())
     }
+    fn pointer(motion: u64, after_input: u64) -> protocol::PointerInput {
+        protocol::PointerInput {
+            motion,
+            after_input,
+            event: Event::Motion {
+                x: motion as f64 / 10.,
+                y: 0.5,
+            },
+        }
+    }
+
     #[test]
-    fn pointer_motion_applies_only_newer_positions_from_either_path() {
-        let last = AtomicU64::new(0);
-        assert!(newer_motion(&last, 3)); // datagram 3
-        assert!(!newer_motion(&last, 3)); // ordered repeat of 3 before a click
-        assert!(!newer_motion(&last, 2)); // late, reordered datagram
-        assert!(newer_motion(&last, 4));
-        assert_eq!(last.load(Ordering::Relaxed), 4);
+    fn full_input_queue_does_not_suppress_reliable_position() {
+        let mut order = PointerOrder::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send((1, Event::Ping)).unwrap();
+        order.datagram(1, &tx, pointer(1, 0));
+        assert_eq!(order.queued, 0);
+        rx.try_recv().unwrap();
+        order.ordered(
+            1,
+            &tx,
+            tx.try_reserve().unwrap(),
+            Input {
+                sequence: 0,
+                motion: Some(1),
+                event: pointer(1, 0).event,
+            },
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap().1,
+            Event::Motion { x: 0.1, .. }
+        ));
+    }
+
+    #[test]
+    fn future_motion_cannot_retarget_a_scroll() {
+        for legacy in [false, true] {
+            let mut order = PointerOrder::default();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            order.datagram(1, &tx, pointer(2, if legacy { 0 } else { 2 }));
+            if legacy {
+                assert!(matches!(
+                    rx.try_recv().unwrap().1,
+                    Event::Motion { x: 0.2, .. }
+                ));
+            }
+            order.ordered(
+                1,
+                &tx,
+                tx.try_reserve().unwrap(),
+                Input {
+                    sequence: 0,
+                    motion: Some(1),
+                    event: pointer(1, 0).event,
+                },
+            );
+            order.datagram(1, &tx, pointer(1, 0));
+            order.ordered(
+                1,
+                &tx,
+                tx.try_reserve().unwrap(),
+                Input {
+                    sequence: 1,
+                    motion: None,
+                    event: Event::Scroll { x: 0, y: 1 },
+                },
+            );
+            assert!(matches!(
+                rx.try_recv().unwrap().1,
+                Event::Motion { x: 0.1, .. }
+            ));
+            assert!(matches!(rx.try_recv().unwrap().1, Event::Scroll { .. }));
+            assert!(matches!(
+                rx.try_recv().unwrap().1,
+                Event::Motion { x: 0.2, .. }
+            ));
+            order.datagram(1, &tx, pointer(1, 0));
+            assert!(rx.try_recv().is_err());
+        }
     }
     #[test]
     fn codec_request_is_explicit_and_bounded() {

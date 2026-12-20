@@ -902,6 +902,7 @@ async fn send_input(
     let mut group = track.append_group()?;
     let mut heartbeat = tokio::time::interval(Duration::from_millis(500));
     let mut motion_id = 0u64;
+    let mut after_input = 0;
     // Latest datagram motion not yet repeated on the ordered track.
     let mut unconfirmed: Option<(u64, Event)> = None;
     let mut write = |group: &mut moq_net::group::Producer,
@@ -942,6 +943,7 @@ async fn send_input(
                     moq_net::Timestamp::now(),
                     serde_json::to_vec(&protocol::PointerInput {
                         motion: motion_id,
+                        after_input,
                         event: event.clone(),
                     })?,
                 )?;
@@ -957,6 +959,7 @@ async fn send_input(
                     write(&mut group, &mut sequence, motion, Some(id))?;
                 }
                 write(&mut group, &mut sequence, event, None)?;
+                after_input = sequence;
             }
             event => write(&mut group, &mut sequence, event, None)?,
         }
