@@ -3200,7 +3200,11 @@ async fn run_session(
                 if let Some(CursorFeed::Portal(feed)) = cursor_watcher.as_mut()
                     && feed.positions.has_changed().unwrap_or(false)
                     && let Some(position) = *feed.positions.borrow_and_update() {
-                    members.all(Update::CursorPosition { monitor: position.monitor, x: position.x, y: position.y })?;
+                    let virtual_size = capture.monitors.get(position.monitor)
+                        .filter(|monitor| monitor.virtual_display)
+                        .map(|monitor| (monitor.width, monitor.height));
+                    let (x, y) = position.normalized(virtual_size);
+                    members.all(Update::CursorPosition { monitor: position.monitor, x, y })?;
                 }
             },
             // The client never opted in: draw the pointer into the video again.
