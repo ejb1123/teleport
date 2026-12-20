@@ -260,7 +260,10 @@ display, a mode change, fullscreen or a resize renegotiates once it has settled
 for a second, and only if the stream would change (a resize by 10% or more).
 Explicit choices remain: native, 1080p-, 1440p-, 720p- or 4K-width; 60, 120,
 144, 165, 180 or 240 FPS (a cap); 8/20/40/80 Mbps; H.264/H.265/AV1. Auto bitrate is
-20 Mbps up to 60 FPS and scales above (34.6 Mbps at 1440p180). Hosts from
+based on a 20 Mbps minimum and scales with pixel count and refresh rate.
+Examples include 20 Mbps at 1080p60, 29.9 Mbps at 4K60 and 39.8 Mbps at
+1440p180, with a 100 Mbps maximum. Explicit bitrate caps still take priority.
+Hosts from
 before 240 FPS support stream at most 120 FPS; the client says so and clamps.
 Scaling preserves the selected monitor's aspect ratio; it does not change the
 Linux monitor's mode (the desktop portal cannot). Native uses the size reported
@@ -491,7 +494,7 @@ to separate networking/decoding problems from portal/capture problems.
   notches, trackpads as smooth pixels with macOS momentum on portal hosts
   (`--scroll-speed`, `--scroll-direction`; docs/scrolling.md).
 - Host CLI defaults to 1280-pixel stream width, 60 fps (up to 240 with `--fps`),
-  8 Mbps H.264 (scaled above 60 fps unless `--bitrate` is given); the launcher
+  8 Mbps H.264 (scaled with size and frame rate unless `--bitrate` is given); the launcher
   matches the client window and display. Tune with `--width`, `--fps`, and
   `--bitrate` (kilobits/second). Aspect ratio is retained.
 - Auto hardware encoding with CPU x264/x265 fallback, low-delay settings and short

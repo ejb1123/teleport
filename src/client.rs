@@ -212,8 +212,8 @@ pub struct Options {
     /// Hosts that know their monitor's refresh rate never exceed it.
     #[arg(long, value_parser = stream_settings::parse_fps)]
     pub fps: Option<stream_settings::Setting>,
-    /// Requested video bitrate in kbit/s; `auto` sizes it for the stream
-    /// (20000 up to 60 fps, more above).
+    /// Requested video bitrate in kbit/s. `auto` scales with resolution
+    /// and frame rate, from 20,000 to 100,000.
     #[arg(long, value_parser = stream_settings::parse_bitrate)]
     pub bitrate: Option<stream_settings::Setting>,
     /// Wait for vertical sync before showing each frame (no tearing on
@@ -3716,15 +3716,15 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                 ),
                 match desktop.stepped_down {
                     Some(step) => format!(
-                        "Network step-down     from {} wide at {} fps   |   link ~{:.1} Mbps",
+                        "Quality adjustment     from {} wide at {} fps   |   target {:.1} Mbps",
                         step.width,
                         step.fps,
                         f64::from(step.kbps) / 1000.0
                     ),
                     None if desktop.network_feedback => {
-                        "Network step-down     none (full negotiated stream)".into()
+                        "Quality adjustment     none (full negotiated stream)".into()
                     }
-                    None => "Network step-down     not supported by host".into(),
+                    None => "Quality adjustment     not supported by host".into(),
                 },
                 format!(
                     "Local display         {} x {} px at {}   |   {presentation}",

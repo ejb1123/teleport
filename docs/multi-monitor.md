@@ -72,8 +72,9 @@ check queue age, parse/decode/download, copy time, and skipped groups as well.
 
 ## Understanding the bitrate readout
 
-The host CLI default is 8,000 kbit/s; launcher connections default to requesting
-20,000 kbit/s and offer 8/20/40 Mbps in Connection settings. An explicit client
+Automatic bitrate scales with pixel count and frame rate. The host CLI starts
+at 8,000 kbit/s and the launcher starts at 20,000 kbit/s. Stream settings also
+offers fixed caps of 8/20/40/80 Mbps. An explicit client
 `--bitrate 40000` requests 40 Mbps. There is no separate Intel/Arch 8 Mbps cap in
 the application. Host acknowledgements and encoder-property readback are tested
 at 20 and 40 Mbps for H.264/H.265 software encoders; this is not an acceptance test

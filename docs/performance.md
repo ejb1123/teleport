@@ -200,7 +200,7 @@ from the same data as F8:
 | Network: video lost, expect stutter | MoQ groups skipped (one in two seconds running, or two or more in one), or a decoder reset within a second of lost groups |
 | Network: video stalled for N ms | no frame for 500 ms or more, and the frame that ended the gap was held up on the way, came after lost groups, or the host sends no timing |
 | Network: delay rising (N ms queued) | the queueing delay the client reports to the host is 50 ms or more for two seconds (100 ms or more at once) |
-| Network: stream lowered (link ~N Mbps) | the host steps the resolution or frame rate down |
+| Stream adjusted (target N Mbps) | the host changes resolution or frame rate based on the encoder target, which can reflect decoder load, network conditions or a shared bitrate cap |
 | Decoder fell behind and skipped ahead | a decoder reset (backlog or decode error) with no network trouble around it |
 | Decoding takes N ms per frame, over the F fps budget | receive→ready above the frame interval for two seconds |
 | Hardware decoder failed: decoding in software | the mid-session software fallback |

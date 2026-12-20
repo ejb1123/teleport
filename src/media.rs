@@ -3506,7 +3506,7 @@ mod tests {
         // Replay a 100 Hz HEVC session with no additional network limit.
         // Seven resets, four quiet reports, then one more reset.
         let mut rate = BitrateController::new(25_819);
-        let mut ladder = crate::congestion::Ladder::new(2428, 1366, 100, true);
+        let mut ladder = crate::congestion::Ladder::new(2428, 1366, 100, true, 25_819);
         let start = Instant::now();
         let mut steps = Vec::new();
         for second in 0..=45 {

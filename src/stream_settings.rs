@@ -582,6 +582,34 @@ mod tests {
     }
 
     #[test]
+    fn automatic_pixel_budget_never_overrides_a_manual_cap() {
+        let mut host = desktop(true);
+        host.native_width = 3840;
+        host.native_height = 2160;
+        let display = LocalDisplay {
+            width: 3840,
+            height: 2160,
+            refresh_mhz: 120_000,
+        };
+        for (setting, expected) in [(Setting::Match, 59_719), (Setting::Value(8000), 8000)] {
+            let negotiation = Negotiation::new(
+                Some(Setting::Match),
+                Some(Setting::Match),
+                Some(setting),
+                &host,
+            )
+            .unwrap();
+            assert_eq!(negotiation.choice(&host, display).bitrate, expected);
+            let mut legacy = host.clone();
+            legacy.display_negotiation = false;
+            assert_eq!(
+                negotiation.outgoing(&legacy, display).requested,
+                Some((0, 120, expected))
+            );
+        }
+    }
+
+    #[test]
     fn negotiating_hosts_get_the_display_and_old_hosts_a_clamped_configuration() {
         let negotiation = Negotiation::new(
             Some(Setting::Match),

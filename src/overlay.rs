@@ -103,13 +103,9 @@ impl Warnings {
     /// also shown on screen for a few seconds unless disabled.
     pub fn observe(&mut self, sample: &Sample, now: Instant) -> Vec<String> {
         let interval_us = 1_000_000 / u64::from(sample.stream_fps.max(1));
-        // Lost groups, a queue or a step-down now or a second ago: decoder
-        // resets and capture gaps are then the network's doing (a burst
-        // after a stall, frames that never arrived), not the decoder's or
-        // the host's.
-        let trouble = sample.skipped_groups > 0
-            || sample.queue_delay_ms.unwrap_or(0) >= 50
-            || sample.stepped_down != self.stepped_down;
+        // A stream adjustment can also come from decoder backlog or a
+        // shared bitrate cap. Only transport feedback indicates link trouble.
+        let trouble = sample.skipped_groups > 0 || sample.queue_delay_ms.unwrap_or(0) >= 50;
         // No video for a while: the host stopped capturing only if the
         // frame that ended the gap came through as fast as usual.
         let stalled = sample.stall_ms >= STALL_MS;
@@ -211,7 +207,7 @@ impl Warnings {
                     Kind::StepDown,
                     Level::Strong,
                     format!(
-                        "Network: stream lowered (link ~{:.1} Mbps)",
+                        "Stream adjusted (target {:.1} Mbps)",
                         f64::from(step.kbps) / 1000.0
                     ),
                 ));
@@ -447,7 +443,7 @@ const SUMMARY: &[&str] = &[
     "  ",
     "Video  ",
     "Stream ",
-    "Network step-down",
+    "Quality adjustment",
     "Path ",
     "Control round trip",
     "Presented ",
@@ -608,7 +604,7 @@ mod tests {
             "Microphone            x",
             "Presented             60 fps",
             "Stream                x",
-            "Network step-down     x",
+            "Quality adjustment     x",
             "Local display         x",
             "Window                x",
             "Layers (last frame)   x",
@@ -874,6 +870,24 @@ mod tests {
     }
 
     #[test]
+    fn decoder_pressure_and_quality_change_do_not_imply_network_loss() {
+        let mut warnings = Warnings::new(true);
+        let sample = Sample {
+            decoder_recoveries: 1,
+            stepped_down: Some(SteppedDown {
+                width: 2428,
+                fps: 100,
+                kbps: 6126,
+            }),
+            ..quiet()
+        };
+        assert_eq!(
+            warnings.observe(&sample, Instant::now()),
+            ["Decoder fell behind and skipped ahead"]
+        );
+    }
+
+    #[test]
     fn step_down_and_fallback_raise_once_per_change() {
         let mut warnings = Warnings::new(true);
         let start = Instant::now();
@@ -888,7 +902,7 @@ mod tests {
         };
         assert_eq!(
             warnings.observe(&stepped, start),
-            ["Network: stream lowered (link ~4.2 Mbps)"]
+            ["Stream adjusted (target 4.2 Mbps)"]
         );
         // Staying stepped down is not news.
         assert!(warnings.observe(&stepped, second(start, 40)).is_empty());

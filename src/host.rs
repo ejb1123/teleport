@@ -32,7 +32,7 @@ const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(100);
 /// still bounding recovery if a request itself is lost.
 const LONG_KEY_INTERVAL_SECONDS: u32 = 4;
 
-/// Session bitrate up to 60 FPS when `--bitrate` is left automatic (kbit/s).
+/// Base session bitrate for automatic sizing (kbit/s).
 const DEFAULT_BITRATE: u32 = 8000;
 
 /// Minimum spacing of video reconfigurations (each may restart the encoder).
@@ -116,9 +116,8 @@ pub struct Options {
     pub width: u32,
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(1..=240))]
     pub fps: u32,
-    /// Video bitrate in kilobits per second. 0 (the default) picks one per
-    /// session: 8000 up to 60 fps, scaled for size and rate above
-    /// (`protocol::high_rate_bitrate`).
+    /// Video bitrate in kilobits per second. The default (0) scales an
+    /// 8000 kbit/s baseline with resolution and frame rate.
     #[arg(long, default_value_t = 0, value_parser = parse_bitrate)]
     pub bitrate: u32,
     /// Persistent private identity directory; keeps paired clients valid across restarts.
@@ -237,7 +236,7 @@ pub struct Options {
     /// The session streams 10-bit SDR (the client asked in `SelectCodec`).
     #[arg(skip)]
     pub ten_bit: bool,
-    /// Set while a network step-down streams below `width`/`fps`
+    /// Set while an adaptive step-down streams below `width`/`fps`
     /// (`Desktop::stepped_down`); `width` and `fps` then hold the step.
     #[arg(skip)]
     pub stepped_down: Option<protocol::SteppedDown>,
@@ -3341,21 +3340,22 @@ async fn run_session(
                             }
                         }
                     }
-                    if rates.delay.is_some() && let Some(step) = rates.ladder.observe(Instant::now(), rates.target()) {
+                    let kbps = members.limit(rates.target());
+                    rates.ladder.set_policy_ceiling(members.policy.share(members.sessions.len()));
+                    if rates.delay.is_some() && let Some(step) = rates.ladder.observe(Instant::now(), kbps) {
                         // Restart capture and encoder at the new step, as for
                         // ConfigureVideo, but keep the rate controllers: the
                         // link has not changed.
                         let top = rates.ladder.top();
-                        let kbps = rates.target();
                         options.stepped_down = (rates.ladder.level() > 0).then_some(protocol::SteppedDown { width: top.width, fps: top.fps, kbps });
                         (options.width, options.fps) = if rates.ladder.level() == 0 { rates.negotiated } else { (step.width, step.fps) };
-                        tracing::info!(width = step.width, fps = step.fps, kbps, level = rates.ladder.level(), "stepped video for the network");
+                        tracing::info!(width = step.width, fps = step.fps, kbps, level = rates.ladder.level(), "stepped video for available bitrate");
                         capture.release_all().await;
                         while_starting(retire(pipeline), &mut events, capture, &mut members).await?;
                         video_start_group = video_barrier(&video)?;
                         let info = desktop(options, capture, video_start_group)?;
                         capture.select_monitor(capture.active_monitor).await?;
-                        pipeline = while_starting(start_encoder(options, capture.pipeline_source_for_range(options.dynamic_range)?, (info.width, info.height), options.fps, members.limit(kbps), &video), &mut events, capture, &mut members).await?;
+                        pipeline = while_starting(start_encoder(options, capture.pipeline_source_for_range(options.dynamic_range)?, (info.width, info.height), options.fps, kbps, &video), &mut events, capture, &mut members).await?;
                         session_video(&pipeline, options.fps, long_gop);
                         encoder_metrics = pipeline.encoder_metrics()?;
                         (rates.encoded_bytes, rates.key_bytes) = (0, 0);
@@ -3634,6 +3634,7 @@ async fn run_session(
                             continue;
                         }
                         let mut requested = options.clone();
+                        requested.stepped_down = None;
                         requested.width = width;
                         requested.fps = fps;
                         requested.bitrate = bitrate;
@@ -3909,6 +3910,7 @@ impl Rates {
                 options.fps,
                 // H.265 and AV1 need about two thirds of H.264's bits.
                 options.codec != protocol::VideoCodec::H264,
+                options.bitrate,
             ),
             negotiated: (options.width, options.fps),
             ceiling: options.bitrate,

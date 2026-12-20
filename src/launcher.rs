@@ -152,7 +152,7 @@ const FRAME_RATES: [(&str, &str); 7] = [
     ("180 fps", "180"),
     ("240 fps", "240"),
 ];
-/// Auto is 20 Mbps up to 60 FPS (the earlier default) and more above.
+/// Auto scales the 20 Mbps baseline with stream size and frame rate.
 const QUALITIES: [(&str, &str); 5] = [
     ("Auto bitrate", "auto"),
     ("8 Mbps cap", "8000"),

@@ -667,8 +667,7 @@ impl SessionAccess {
 /// Longest device name shown in an approval prompt or session list.
 pub const MAX_DEVICE_NAME: usize = 128;
 
-/// A network step-down: the negotiated stream, and the bitrate that made the
-/// host leave it.
+/// An adaptive step: original stream and encoder target at the transition.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SteppedDown {
     pub width: u32,
@@ -1482,12 +1481,11 @@ pub const LEGACY_MAX_FPS: u32 = 120;
 /// Frame rate when neither the user, the client display nor the host monitor
 /// gives one.
 pub const DEFAULT_FPS: u32 = 60;
-/// Automatic bitrate up to 60 FPS, in kbit/s: the launcher's long-standing
-/// default. Higher rates scale it ([`high_rate_bitrate`]).
+/// Baseline for automatic client bitrate in kbit/s, before size and FPS scaling.
 pub const AUTO_BITRATE: u32 = 20_000;
-/// Bits per pixel per frame a stream above 60 FPS gets at least, before the
-/// frame-rate factor: about 13 Mbps for 1440p and 30 Mbps for 4K.
-const HIGH_RATE_BITS_PER_PIXEL: f64 = 0.06;
+/// Keep automatic bitrate above the H.264 adaptation floor (0.05 bits per
+/// pixel per frame), including at 4K60 and high refresh rates.
+const AUTO_BITS_PER_PIXEL: f64 = 0.06;
 
 /// Whole hertz from millihertz (179 960 → 180, 59 940 → 60); zero stays
 /// unknown.
@@ -1495,18 +1493,14 @@ pub fn refresh_hz(refresh_mhz: u32) -> u32 {
     refresh_mhz.saturating_add(500) / 1000
 }
 
-/// The bitrate for a stream that would get `kbps` at 60 FPS. At 60 FPS and
-/// below `kbps` is returned unchanged. Above, it is raised to a per-pixel
-/// floor for the size and scaled by sqrt(fps / 60): more frames per second
-/// each carry less change, so bits per frame may fall (Moonlight uses the
-/// same curve). Never below `kbps`, never above the protocol's 100 Mbps.
+/// Scale the automatic baseline by sqrt(fps / 60) above 60 FPS. Also budget
+/// for the actual pixel rate, up to the protocol's 100 Mbps limit. Explicit
+/// user caps skip this calculation.
 pub fn high_rate_bitrate(kbps: u32, width: u32, height: u32, fps: u32) -> u32 {
-    if fps <= 60 {
-        return kbps;
-    }
-    let floor = f64::from(width) * f64::from(height) * 60.0 * HIGH_RATE_BITS_PER_PIXEL / 1000.0;
-    let scaled = f64::from(kbps).max(floor) * (f64::from(fps) / 60.0).sqrt();
-    (scaled as u32).min(100_000).max(kbps)
+    let baseline = f64::from(kbps) * (f64::from(fps.max(60)) / 60.0).sqrt();
+    let floor =
+        f64::from(width) * f64::from(height) * f64::from(fps) * AUTO_BITS_PER_PIXEL / 1000.0;
+    (baseline.max(floor) as u32).min(100_000)
 }
 
 /// Bitrate when the user leaves it automatic.
@@ -2859,17 +2853,19 @@ mod tests {
     }
 
     #[test]
-    fn automatic_bitrate_only_grows_above_60_fps() {
+    fn automatic_bitrate_covers_pixel_rate_and_respects_the_protocol_limit() {
         for fps in [1, 30, 60] {
-            assert_eq!(high_rate_bitrate(8000, 3840, 2160, fps), 8000);
+            assert_eq!(high_rate_bitrate(8000, 1920, 1080, fps), 8000);
             assert_eq!(auto_bitrate(2560, 1440, fps), AUTO_BITRATE);
         }
-        // 1440p: max(20, 13.3) Mbps × sqrt(fps / 60).
+        assert_eq!(auto_bitrate(3840, 2160, 30), AUTO_BITRATE);
+        assert_eq!(auto_bitrate(3840, 2160, 60), 29_859);
+        assert_eq!(auto_bitrate(3840, 2160, 120), 59_719);
         assert_eq!(auto_bitrate(2560, 1440, 120), 28_284);
-        assert_eq!(auto_bitrate(2560, 1440, 180), 34_641);
-        assert_eq!(auto_bitrate(2560, 1440, 240), 40_000);
-        // The per-pixel floor lifts a low base at large sizes.
-        assert_eq!(high_rate_bitrate(8000, 2560, 1440, 180), 22_986);
+        assert_eq!(auto_bitrate(2560, 1440, 180), 39_813);
+        assert_eq!(auto_bitrate(2560, 1440, 240), 53_084);
+        // Host-side automatic settings use a smaller baseline.
+        assert_eq!(high_rate_bitrate(8000, 3840, 2160, 60), 29_859);
         assert_eq!(high_rate_bitrate(8000, 1280, 720, 180), 13_856);
         // Never above the protocol maximum, never below the base.
         assert_eq!(auto_bitrate(7680, 4320, 240), 100_000);

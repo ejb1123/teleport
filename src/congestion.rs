@@ -362,6 +362,10 @@ pub struct Step {
 /// 75% and 50% width, and finally halve the remaining frame rate.
 pub struct Ladder {
     steps: Vec<Step>,
+    /// Stream cap before sharing the host's bandwidth budget, in kbit/s.
+    negotiated_ceiling: u32,
+    /// Effective cap after applying the current session's share.
+    ceiling: u32,
     /// Source aspect: height = width * aspect.
     aspect: f64,
     hevc: bool,
@@ -373,7 +377,7 @@ pub struct Ladder {
 
 impl Ladder {
     /// `width`x`height` at `fps` is the negotiated stream.
-    pub fn new(width: u32, height: u32, fps: u32, hevc: bool) -> Self {
+    pub fn new(width: u32, height: u32, fps: u32, hevc: bool, ceiling: u32) -> Self {
         let mut steps = vec![Step { width, fps }];
         if fps > 60 {
             steps.push(Step { width, fps: 60 });
@@ -394,6 +398,8 @@ impl Ladder {
         }
         Self {
             steps,
+            negotiated_ceiling: ceiling,
+            ceiling,
             aspect: f64::from(height) / f64::from(width.max(1)),
             hevc,
             level: 0,
@@ -411,10 +417,31 @@ impl Ladder {
         self.steps[0]
     }
 
+    /// Refresh the per-session bandwidth limit as viewers join or leave.
+    /// Only a hard policy limit changes the recovery threshold. A temporary
+    /// slowdown on another viewer's connection affects the observed rate.
+    pub fn set_policy_ceiling(&mut self, share: Option<u32>) {
+        let ceiling = self.negotiated_ceiling.min(share.unwrap_or(u32::MAX));
+        if self.ceiling != ceiling {
+            self.ceiling = ceiling;
+            self.above_since = None;
+        }
+    }
+
     fn floor(&self, level: usize) -> u32 {
         let step = self.steps[level];
         let height = (f64::from(step.width) * self.aspect) as u32;
         floor_kbps(step.width, height, step.fps, self.hevc)
+    }
+
+    fn recovery_threshold(&self, level: usize) -> f64 {
+        let floor = f64::from(self.floor(level));
+        // When the effective cap leaves less than 40% headroom, require
+        // the full cap for the usual clean interval. Never return to a rung
+        // whose floor exceeds the cap: it would immediately start falling.
+        (floor * STEP_UP_MARGIN)
+            .min(f64::from(self.ceiling))
+            .max(floor)
     }
 
     /// The sustainable rate (kbps) now; returns the rung to switch to.
@@ -431,9 +458,7 @@ impl Ladder {
             return None;
         }
         self.below_since = None;
-        if self.level > 0
-            && f64::from(kbps) >= f64::from(self.floor(self.level - 1)) * STEP_UP_MARGIN
-        {
+        if self.level > 0 && f64::from(kbps) >= self.recovery_threshold(self.level - 1) {
             let since = *self.above_since.get_or_insert(now);
             if settled && now.duration_since(since) >= STEP_UP_AFTER {
                 return Some(self.go(now, self.level - 1));
@@ -561,10 +586,80 @@ mod tests {
     }
 
     #[test]
+    fn automatic_bitrate_holds_and_regains_native_video_after_a_dip() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        for (width, height, fps) in [
+            (3840, 2160, 60),
+            (3840, 2160, 120),
+            (3840, 2160, 240),
+            (2560, 1440, 120),
+            (2560, 1440, 240),
+        ] {
+            let cap = crate::protocol::auto_bitrate(width, height, fps);
+            for hevc in [false, true] {
+                let mut ladder = Ladder::new(width, height, fps, hevc, cap);
+                assert_eq!(ladder.observe(at(0), cap), None);
+                assert_eq!(ladder.observe(at(10), cap), None);
+                assert_eq!(ladder.observe(at(11), 1000), None);
+                assert!(ladder.observe(at(15), 1000).is_some());
+                assert_eq!(ladder.observe(at(16), cap), None);
+                assert_eq!(ladder.observe(at(25), cap), None);
+                assert_eq!(ladder.observe(at(26), cap), Some(ladder.top()));
+            }
+        }
+    }
+
+    #[test]
+    fn policy_share_changes_preserve_the_ladder_and_reset_pending_recovery() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut ladder = Ladder::new(3840, 2160, 60, false, 30_000);
+        // Three viewers split 54 Mbps. At 18 Mbps 4K is unsustainable.
+        ladder.set_policy_ceiling(Some(18_000));
+        assert_eq!(ladder.observe(at(0), 18_000), None);
+        assert_eq!(ladder.observe(at(4), 18_000).unwrap().width, 2880);
+        assert_eq!(ladder.observe(at(15), 18_000), None);
+        // Two viewers can sustain 4K at their new cap, below 30 Mbps.
+        for s in 16..26 {
+            ladder.set_policy_ceiling(Some(27_000));
+            assert_eq!(ladder.observe(at(s), 27_000), None);
+        }
+        assert_eq!(ladder.observe(at(26), 27_000), Some(ladder.top()));
+        // An increased allowance needs its own recovery interval. Neither a
+        // larger policy share nor removing the policy can raise the user cap.
+        assert_eq!(ladder.observe(at(27), 18_000), None);
+        assert_eq!(ladder.observe(at(31), 18_000), None);
+        assert!(ladder.observe(at(34), 18_000).is_some());
+        assert_eq!(ladder.observe(at(35), 27_000), None);
+        ladder.set_policy_ceiling(Some(54_000));
+        assert_eq!(ladder.observe(at(45), 30_000), None);
+        ladder.set_policy_ceiling(None);
+        assert_eq!(ladder.observe(at(55), 30_000), Some(ladder.top()));
+    }
+
+    #[test]
+    fn a_cap_below_the_native_floor_does_not_cause_repeated_restarts() {
+        let start = Instant::now();
+        let mut ladder = Ladder::new(3840, 2160, 60, false, 20_000);
+        let mut steps = Vec::new();
+        for s in 0..60 {
+            steps.extend(ladder.observe(start + Duration::from_secs(s), 20_000));
+        }
+        assert_eq!(
+            steps,
+            [Step {
+                width: 2880,
+                fps: 60
+            }]
+        );
+    }
+
+    #[test]
     fn high_refresh_preserves_desktop_detail_before_reducing_width() {
         let start = Instant::now();
         let at = |s| start + Duration::from_secs(s);
-        let mut ladder = Ladder::new(2428, 1366, 100, true);
+        let mut ladder = Ladder::new(2428, 1366, 100, true, 25_819);
         assert_eq!(ladder.observe(at(0), 6126), None);
         assert_eq!(
             ladder.observe(at(4), 6126),
@@ -597,7 +692,7 @@ mod tests {
     #[test]
     fn ladder_steps_down_resolution_then_fps_and_back_with_hysteresis() {
         let start = Instant::now();
-        let mut ladder = Ladder::new(1280, 720, 30, false);
+        let mut ladder = Ladder::new(1280, 720, 30, false, 8000);
         assert_eq!(ladder.floor(0), 1382);
         let at = |s: u64| start + Duration::from_secs(s);
         assert_eq!(ladder.observe(at(0), 1000), None);
