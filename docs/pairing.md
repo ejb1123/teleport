@@ -1,13 +1,25 @@
-# One-time code pairing
+# Pair your own device
 
-Start the host from your graphical-session terminal with `--pair` and a persistent
-`--identity-dir`. After portal approval it prints a random six-digit code. Enter
-the host's address under **Add desktop** in the native launcher. **Connect** opens
-sign-in; select **Pairing code**, enter the code, and **Continue**. Verify and
-approve the first-contact host fingerprint to save private credentials and open
-the desktop automatically. A changed saved fingerprint is blocked.
-No manual file transfer or subsequent trust prompt is needed. The existing file
-import workflow remains available. This does not change Wayland consent rules.
+Choose **Pair device** when you want to save **owner access** on a computer
+you control. The default [Teleport account](access.md) also saves owner access.
+For someone helping you once, use [Quick Support](access.md#quick-support).
+The two six-digit codes serve different purposes and cannot be interchanged.
+
+1. On a running persistent host, run `teleport host-admin open-pairing`.
+   Alternatively start the host from a graphical-session terminal with
+   `--pair` and a persistent `--identity-dir`. Approve any desktop permission
+   prompts. Read the code privately. A new code replaces any open code.
+2. On the client choose **Add desktop**, save the address and choose
+   **Connect → More options → Pair device**. For a saved desktop that already
+   has credentials, use **••• → Sign in again → More options → Pair device**.
+3. Enter the six digits, choose **Continue** and compare the first-contact
+   fingerprint with **Host settings** or trusted `teleport host-admin status`
+   output. Approve a match to save the device credential and open the desktop.
+   A changed saved fingerprint blocks the connection.
+
+For CLI pairing run `teleport pair HOST:4443` on the client and enter the code
+at the prompt. The command prints the path to the client's saved credential.
+Keep that file private. The launcher no longer imports pairing files.
 
 ## Transport and authentication
 
@@ -53,8 +65,8 @@ teleport pair desktop.example:4443 \
 # Relay pairing link from the host: <paste the link>
 ```
 
-`teleport host-admin open-pairing` and **Open pairing** in the host manager
-show the link too (`relay_pairing`). The client reads the link from stdin,
+On a running host, `teleport host-admin open-pairing` also returns the link
+in `relay_pairing`. The client reads the link from stdin,
 never from its command line. The address only names the saved profile; it is
 not contacted. The result is the normal per-device credential (token and host
 fingerprint), saved like any other. Later sessions use the relay namespace
@@ -113,22 +125,21 @@ rendezvous. See [guests](guests.md).
 
 ## Limits and recovery
 
-The listener exists only with explicit `--pair`, for five minutes and five total
-TCP connection attempts, closing after one authenticated enrollment. Successful
-authentication consumes the code before credentials are transmitted; if delivery
-or local saving fails, restart enrollment rather than reuse the code. Codes are
-not stored in profiles or accepted on the CLI command line. The host's displayed
-code is sensitive, so don't expose its terminal output or service logs.
+An owner code allows one successful enrollment within five minutes and at
+most five attempts across direct and relay pairing. The host consumes the code
+before delivering the credential. A failed exchange can spend an attempt.
+The TCP listener can stay available for other enabled sign-in methods.
+No firewall rules change automatically.
 
-Any connection, including malformed or abandoned connections, consumes an attempt.
-An attacker on the network can exhaust the window and deny enrollment; this fails
-closed rather than granting access. Each handshake is bounded to ten seconds and
-messages are length-limited. No firewall/service settings change automatically.
+If the code expires, the attempt limit is reached or the client fails to save
+the result, run `teleport host-admin open-pairing` again. To cancel an unused
+code, run `teleport host-admin close-pairing`. Keep codes and relay links out
+of shared terminals and logs. The CLI reads them interactively.
 
-To recover, stop/restart the host with `--pair` and the **same identity directory**.
-Previously trusted clients keep working. Starting without persistent identity
-instead invalidates old client credentials on the next host restart. Paired
-clients share the existing host token; this is not per-device revocation.
+Keep the same host identity directory across restarts. Persistent hosts issue
+individually revocable credentials to newly paired devices. Legacy shared
+credentials have [different revocation rules](access.md#pairing-and-revocation).
+Without persistent identity, saved credentials stop working after a restart.
 
 ## Security maturity
 
@@ -136,7 +147,6 @@ This is experimental LAN/VPN enrollment, not an independently audited security
 protocol implementation. In particular, the selected SPAKE2 crate documents that
 it has not had an independent audit and warns about timing behavior; see its
 [upstream security notes](https://docs.rs/spake2/0.4.0/spake2/#security).
-Use trusted SSH/manual pairing-file transfer where that maturity is insufficient.
 
 Tests cover incorrect codes, tampered ciphertext, code reuse, expiry, exhausted
 attempts, private credential saving, and actual desktop connections using the

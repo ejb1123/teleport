@@ -6,7 +6,7 @@ use std::{
     sync::mpsc,
     time::{Duration, Instant},
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 enum Action {
     Admin(Request),
@@ -18,6 +18,40 @@ enum Action {
 enum Chosen {
     Approval(u64),
     Session(u64),
+}
+
+const SUPPORT_LIFETIME: Duration = Duration::from_secs(300);
+
+/// The settings window itself may be in the stream. Hide links and codes
+/// before approving a guest, and fail closed when status is unavailable.
+fn private_screen(status: Option<&Response>, age: Duration) -> bool {
+    age < Duration::from_secs(2)
+        && status.is_some_and(|s| {
+            s.approvals.is_empty()
+                && !s
+                    .sessions
+                    .iter()
+                    .any(|session| session.role == crate::protocol::Role::Guest)
+        })
+}
+
+fn support_request(open: bool) -> Request {
+    if open {
+        Request::OpenSupport
+    } else {
+        Request::ClosePairing
+    }
+}
+
+fn answer_guest(status: Option<&Response>, chosen: Option<Chosen>, allow: bool) -> Option<Request> {
+    let Some(Chosen::Approval(id)) = chosen else {
+        return None;
+    };
+    status?
+        .approvals
+        .iter()
+        .any(|a| a.id == id && a.remaining_s > 0)
+        .then_some(Request::AnswerGuest { id, allow })
 }
 
 /// Rows of the sessions column: guests waiting for approval first.
@@ -101,8 +135,8 @@ pub fn run() -> Result<()> {
         (Rect::new(204, 118, 164, 38), "Stop service"),
         (Rect::new(28, 330, 206, 40), "Save password"),
         (Rect::new(246, 330, 206, 40), "Disable login"),
-        (Rect::new(28, 422, 206, 40), "Open pairing"),
-        (Rect::new(246, 422, 206, 40), "Close pairing"),
+        (Rect::new(28, 422, 206, 40), "Quick Support"),
+        (Rect::new(246, 422, 206, 40), "Close code"),
         (Rect::new(28, 690, 206, 40), "Revoke selected"),
         (Rect::new(246, 690, 206, 40), "Revoke all managed"),
         // Sessions and guests (docs/guests.md), right column.
@@ -121,16 +155,17 @@ pub fn run() -> Result<()> {
     let mut values = [String::new(), String::new(), String::new()];
     let mut focused = 0;
     let mut status: Option<Response> = None;
+    let mut status_checked = Instant::now();
     let mut message = String::from("Checking the local host service…");
     let mut service_state = String::from("unknown");
-    let mut pairing_code: Option<(String, Instant)> = None;
-    let mut relay_pairing: Option<String> = None;
+    let mut pairing_code: Option<(Zeroizing<String>, Instant)> = None;
+    let mut relay_pairing: Option<Zeroizing<String>> = None;
     let mut selected: Option<String> = None;
     let mut confirm_action: Option<(usize, Instant)> = None;
     let mut device_offset = 0usize;
     // A guest waiting for approval or a connected session (right column).
     let mut chosen: Option<Chosen> = None;
-    let mut invite_link: Option<(String, Instant)> = None;
+    let mut invite_link: Option<(Zeroizing<String>, Instant)> = None;
     let mut last_service_check = Instant::now() - Duration::from_secs(10);
     let mut pending = None;
     let mut last_refresh = Instant::now() - Duration::from_secs(5);
@@ -153,19 +188,23 @@ pub fn run() -> Result<()> {
                 }
                 match result {
                     Ok(mut response) => {
+                        let opened = response.code.is_some();
                         if let Some(code) = response.code.take() {
-                            pairing_code = Some((code, Instant::now()));
-                            relay_pairing = response.relay_pairing.take();
+                            pairing_code = Some((Zeroizing::new(code), last_refresh));
+                            relay_pairing = response.relay_pairing.take().map(Zeroizing::new);
                         }
                         if !response.pairing_open {
                             pairing_code = None;
                             relay_pairing = None;
                         }
                         if let Some(link) = response.invite.take() {
-                            invite_link = Some((link, Instant::now()));
+                            invite_link = Some((Zeroizing::new(link), Instant::now()));
                         }
                         if !background {
                             message = "Host settings updated. Existing trusted devices stay connected unless revoked.".into();
+                            if opened {
+                                message = "Share the code privately. Select the waiting guest, then choose Allow or Deny.".into();
+                            }
                             if invite_link
                                 .as_ref()
                                 .is_some_and(|(_, when)| when.elapsed() < Duration::from_secs(1))
@@ -177,17 +216,25 @@ pub fn run() -> Result<()> {
                                 message = "Invite created; its link stays hidden while a guest is connected (or run host-admin create-invite privately).".into();
                             }
                         }
-                        // A guest now waiting: select it so Allow/Deny act on it.
-                        if chosen.is_none()
-                            && let Some(request) = response.approvals.first()
-                        {
-                            chosen = Some(Chosen::Approval(request.id));
+                        // Keep a selection by ID, never by list position. A stale
+                        // click must not approve the next person in line.
+                        if chosen.is_some_and(|row| {
+                            !session_rows(&response)
+                                .iter()
+                                .any(|(candidate, _)| *candidate == row)
+                        }) {
+                            chosen = None;
+                            confirm_action = None;
                         }
+                        status_checked = last_refresh;
                         status = Some(response);
                     }
                     Err(error) => {
                         message = error.to_string();
                         status = None;
+                        pairing_code = None;
+                        relay_pairing = None;
+                        invite_link = None;
                     }
                 }
             }
@@ -339,28 +386,37 @@ pub fn run() -> Result<()> {
                                 }
                             }
                             3 => Some(Action::Admin(Request::DisablePassword)),
-                            4 => Some(Action::Admin(Request::OpenPairing)),
+                            4 if private_screen(status.as_ref(), status_checked.elapsed()) => {
+                                Some(Action::Admin(support_request(true)))
+                            }
+                            4 => {
+                                message = "Quick Support needs a current host status and no connected or waiting guests.".into();
+                                None
+                            }
                             5 => {
                                 pairing_code = None;
                                 relay_pairing = None;
-                                Some(Action::Admin(Request::ClosePairing))
+                                Some(Action::Admin(support_request(false)))
                             }
                             6 => selected
                                 .clone()
                                 .map(|id| Action::Admin(Request::RevokeDevice { id })),
                             7 => Some(Action::Admin(Request::RevokeAllDevices)),
-                            8 | 9 => match chosen {
-                                Some(Chosen::Approval(id)) => {
-                                    Some(Action::Admin(Request::AnswerGuest {
-                                        id,
-                                        allow: index == 8,
-                                    }))
-                                }
-                                _ => {
+                            8 | 9 => {
+                                if let Some(request) =
+                                    answer_guest(status.as_ref(), chosen, index == 8)
+                                {
+                                    if index == 8 {
+                                        pairing_code = None;
+                                        relay_pairing = None;
+                                        invite_link = None;
+                                    }
+                                    Some(Action::Admin(request))
+                                } else {
                                     message = "Select a waiting guest first.".into();
                                     None
                                 }
-                            },
+                            }
                             10 => match chosen {
                                 Some(Chosen::Session(id)) => {
                                     Some(Action::Admin(Request::Kick { id }))
@@ -403,8 +459,7 @@ pub fn run() -> Result<()> {
             }
         }
         if pending.is_none()
-            && (action.is_some()
-                || (confirm_action.is_none() && last_refresh.elapsed() >= Duration::from_secs(1)))
+            && (action.is_some() || last_refresh.elapsed() >= Duration::from_secs(1))
         {
             // Background refreshes every second (guests waiting for
             // approval); the service state only every five.
@@ -529,32 +584,51 @@ pub fn run() -> Result<()> {
             208,
             864,
         )?;
-        text("Username", 28, 248, 260)?;
+        text("Teleport username", 28, 248, 260)?;
         text("Password (12+ characters)", 302, 248, 278)?;
         text("Confirm password", 594, 248, 298)?;
         text(
-            "Key setup: teleport host-admin require-u2f FILE (password enrollment only)",
+            "Teleport manages this login on this host only.",
+            472,
+            330,
+            420,
+        )?;
+        text("teleport host-admin require-u2f FILE", 472, 352, 420)?;
+        text(
+            "Quick Support   ·   Single-use code valid for 5 minutes   ·   One guest session up to 1 hour",
             28,
-            372,
+            376,
             864,
         )?;
-        text("One-time pairing   ·   Expires in 5 minutes", 28, 392, 864)?;
-        // Guests watch this screen: secrets stay hidden while one is connected.
-        let guest_watching = status.as_ref().is_some_and(|s| {
-            s.sessions
-                .iter()
-                .any(|session| session.role == crate::protocol::Role::Guest)
-        });
+        text(
+            "Approval required for screen, keyboard and mouse. Clipboard, microphone and gamepad are off.",
+            28,
+            398,
+            864,
+        )?;
+        let private = private_screen(status.as_ref(), status_checked.elapsed());
         if let Some((code, when)) = &pairing_code
-            && when.elapsed() < Duration::from_secs(300)
+            && let Some(left) = SUPPORT_LIFETIME.checked_sub(when.elapsed())
+            && !left.is_zero()
         {
-            if guest_watching {
-                text("Code: hidden while a guest is connected", 482, 434, 400)?;
-            } else {
-                text(&format!("Code: {code}"), 482, 434, 360)?;
+            if private {
+                let seconds = left.as_secs() + u64::from(left.subsec_nanos() != 0);
+                text(
+                    &format!(
+                        "Support code  {}    {}:{:02} left",
+                        code.as_str(),
+                        seconds / 60,
+                        seconds % 60
+                    ),
+                    472,
+                    432,
+                    420,
+                )?;
                 if let Some(link) = &relay_pairing {
-                    text(&format!("Relay: {link}"), 28, 458, 864)?;
+                    text(&format!("Relay: {}", link.as_str()), 28, 462, 864)?;
                 }
+            } else {
+                text("Code hidden for privacy", 472, 432, 420)?;
             }
         }
         text(
@@ -593,7 +667,7 @@ pub fn run() -> Result<()> {
         }
         text("Scroll / PgUp / PgDn", 684, 696, 208)?;
         // Sessions and guests (docs/guests.md).
-        text("SESSIONS / GUESTS", 940, 26, 304)?;
+        text("SESSIONS / GUEST APPROVAL", 940, 26, 304)?;
         match &status {
             Some(status) => {
                 let rows = session_rows(status);
@@ -626,21 +700,24 @@ pub fn run() -> Result<()> {
                         })
                     }
                     Some(Chosen::Approval(_)) => Some("Allow or deny this guest".into()),
+                    None if !status.approvals.is_empty() => {
+                        Some("Select a waiting guest above".into())
+                    }
                     None => None,
                 };
                 text(detail.as_deref().unwrap_or(""), 940, 372, 304)?;
                 text(
                     &format!("Open invites: {}", status.invites.len()),
-                    940,
+                    1098,
                     616,
-                    304,
+                    146,
                 )?;
             }
             None => text("Host control unavailable", 940, 64, 304)?,
         }
         if let Some((link, _)) = invite_link
             .as_ref()
-            .filter(|(_, when)| when.elapsed() < Duration::from_secs(120) && !guest_watching)
+            .filter(|(_, when)| when.elapsed() < Duration::from_secs(120) && private)
         {
             // As secret as a pairing code: shown here only, never logged.
             text(
@@ -718,4 +795,79 @@ pub fn run() -> Result<()> {
     values[1].zeroize();
     values[2].zeroize();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guests::{ApprovalSummary, SessionSummary};
+    use crate::protocol::{Permissions, Role};
+
+    fn waiting(id: u64) -> ApprovalSummary {
+        ApprovalSummary {
+            id,
+            name: "Helper".into(),
+            device: None,
+            remaining_s: 30,
+        }
+    }
+
+    #[test]
+    fn quick_support_never_issues_an_owner_code() {
+        assert!(matches!(support_request(true), Request::OpenSupport));
+        assert!(matches!(support_request(false), Request::ClosePairing));
+    }
+
+    #[test]
+    fn approval_requires_a_live_explicit_selection() {
+        let mut status = Response {
+            approvals: vec![waiting(42), waiting(17)],
+            ..Response::default()
+        };
+        assert!(answer_guest(Some(&status), None, true).is_none());
+        assert!(answer_guest(Some(&status), Some(Chosen::Session(42)), true).is_none());
+        let selected = Some(Chosen::Approval(17));
+        assert!(matches!(
+            answer_guest(Some(&status), selected, true),
+            Some(Request::AnswerGuest {
+                id: 17,
+                allow: true
+            })
+        ));
+        assert!(matches!(
+            answer_guest(Some(&status), selected, false),
+            Some(Request::AnswerGuest {
+                id: 17,
+                allow: false
+            })
+        ));
+        status.approvals[1].remaining_s = 0;
+        assert!(answer_guest(Some(&status), selected, true).is_none());
+        status.approvals.pop();
+        assert!(answer_guest(Some(&status), selected, true).is_none());
+        assert!(answer_guest(None, selected, true).is_none());
+    }
+
+    #[test]
+    fn secrets_require_fresh_status_without_waiting_or_connected_guests() {
+        let mut status = Response::default();
+        assert!(!private_screen(None, Duration::ZERO));
+        assert!(!private_screen(Some(&status), Duration::from_secs(2)));
+        assert!(private_screen(Some(&status), Duration::ZERO));
+        status.approvals.push(waiting(42));
+        assert!(!private_screen(Some(&status), Duration::ZERO));
+        status.approvals.clear();
+        status.sessions.push(SessionSummary {
+            id: 42,
+            name: "Helper".into(),
+            device: None,
+            role: Role::Guest,
+            permissions: Permissions::GUEST_DEFAULT,
+            control: false,
+            transport: "direct".into(),
+            connected_s: 0,
+            idle_s: 0,
+        });
+        assert!(!private_screen(Some(&status), Duration::ZERO));
+    }
 }

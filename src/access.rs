@@ -673,6 +673,7 @@ mod server {
         used: HashMap<String, u64>,
     }
     struct TicketSession {
+        support: bool,
         name: String,
         sid: String,
         permissions: crate::protocol::Permissions,
@@ -1152,7 +1153,7 @@ mod server {
                     name: session.name.clone(),
                     permissions: session.permissions,
                     trusted: false,
-                    preapproved: tickets.preapproved,
+                    preapproved: !session.support && tickets.preapproved,
                 });
             }
             let record = self.record.lock().ok()?;
@@ -1400,6 +1401,43 @@ mod server {
             self.tickets.lock().is_ok_and(|t| !t.issuers.is_empty())
         }
 
+        /// Local Quick Support codes always require live guest approval,
+        /// even when an external issuer may preapprove its own tickets.
+        pub fn support_session(&self, key: &[u8; 32]) -> Result<Pairing> {
+            let mut tickets = self
+                .tickets
+                .lock()
+                .map_err(|_| anyhow::anyhow!("access unavailable"))?;
+            let instant = std::time::Instant::now();
+            tickets.sessions.retain(|_, s| s.live(instant));
+            ensure!(
+                tickets.sessions.len() < MAX_TICKET_SESSIONS,
+                "too many pending sessions"
+            );
+            let token = crate::identity::token();
+            tickets.sessions.insert(
+                token_hash(&token),
+                TicketSession {
+                    support: true,
+                    name: "Quick Support".into(),
+                    sid: crate::identity::token(),
+                    permissions: crate::protocol::Permissions {
+                        keyboard_mouse: true,
+                        ..Default::default()
+                    },
+                    device_key: key.to_vec(),
+                    deadline: instant + TICKET_START,
+                    max_session: Duration::from_secs(3600),
+                    started: None,
+                },
+            );
+            Ok(Pairing {
+                token,
+                fingerprint: self.legacy.fingerprint.clone(),
+                device_key: None,
+            })
+        }
+
         /// Exchange a session ticket for a one-session credential bound to the
         /// client key it names. `proves` checks the client's possession of that
         /// key. Each ticket id is accepted once.
@@ -1438,6 +1476,7 @@ mod server {
             tickets.sessions.insert(
                 token_hash(&token),
                 TicketSession {
+                    support: false,
                     name: verified.claims.sub.clone(),
                     sid: verified.claims.sid.clone(),
                     permissions: verified.permissions,

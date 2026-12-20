@@ -16,6 +16,7 @@ pub(crate) const MAGIC_V1: &[u8; 8] = b"TPPAIR01";
 /// Clients that offer a device key before the credential is issued. The magic
 /// is part of the SPAKE2 transcript, so a relay can neither strip nor add it.
 pub(crate) const MAGIC: &[u8; 8] = b"TPPAIR02";
+const SUPPORT: &[u8; 8] = b"TPHELP01";
 const CLIENT: &[u8] = b"teleport/pair/v1/client";
 const HOST: &[u8] = b"teleport/pair/v1/host";
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
@@ -195,12 +196,33 @@ async fn pair_with(address: &str, code: &str, device_key: bool) -> Result<Pairin
 /// credential ([`MAGIC`]); false only to emulate clients from before device
 /// keys ([`MAGIC_V1`]).
 pub(crate) async fn pair_over(
-    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    stream: impl AsyncRead + AsyncWrite + Unpin,
     code: &str,
     device_key: bool,
 ) -> Result<Pairing> {
+    exchange_code(stream, code, if device_key { MAGIC } else { MAGIC_V1 }).await
+}
+
+pub async fn quick_support(address: &str, code: &str) -> Result<Pairing> {
+    validate_address(address)?;
     let code = normalize(code)?;
-    let magic = if device_key { MAGIC } else { MAGIC_V1 };
+    tokio::time::timeout(TIMEOUT, async {
+        let stream = TcpStream::connect(address)
+            .await
+            .context("cannot reach Quick Support on this host")?;
+        exchange_code(stream, &code, SUPPORT).await
+    })
+    .await
+    .context("Quick Support timed out")?
+}
+
+async fn exchange_code(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    code: &str,
+    magic: &[u8; 8],
+) -> Result<Pairing> {
+    let code = normalize(code)?;
+    let device_key = magic != MAGIC_V1;
     let (state, message) = Spake2::<Ed25519Group>::start_a(
         &Password::new(code.as_bytes()),
         &Identity::new(CLIENT),
@@ -512,6 +534,7 @@ pub(crate) struct DeviceEnrollment<'a> {
     pub access: &'a crate::access::ServerState,
     pub epoch: &'a std::sync::atomic::AtomicU64,
     pub generation: u64,
+    pub support: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -526,10 +549,14 @@ pub(crate) async fn accept_with_access(
     let mut magic = [0; 8];
     stream.read_exact(&mut magic).await?;
     ensure!(
-        &magic == MAGIC || &magic == MAGIC_V1,
+        if access.as_ref().is_some_and(|a| a.support) {
+            &magic == SUPPORT
+        } else {
+            &magic == MAGIC || &magic == MAGIC_V1
+        },
         "unsupported pairing protocol"
     );
-    let keyed = &magic == MAGIC;
+    let keyed = &magic != MAGIC_V1;
     let client = read_packet(stream, 128).await?;
     let (state, host) = Spake2::<Ed25519Group>::start_b(
         &Password::new(code.as_bytes()),
@@ -583,6 +610,15 @@ pub(crate) async fn accept_with_access(
         stream.flush().await?;
         return Ok(());
     };
+    if access.support {
+        let key = device_key
+            .as_ref()
+            .context("Quick Support requires a device key")?;
+        let credential = access.access.support_session(key)?;
+        write_packet(stream, &seal(&credential, Some(key))?).await?;
+        stream.flush().await?;
+        return Ok(());
+    }
     let device = access
         .access
         .enroll_device("Code-paired device", device_key.as_ref())?;
@@ -768,6 +804,7 @@ mod tests {
         let enrollment = access.map(|(access, epoch)| DeviceEnrollment {
             access,
             epoch,
+            support: false,
             generation: epoch.load(std::sync::atomic::Ordering::SeqCst),
         });
         let deadline = tokio::time::Instant::now() + TIMEOUT;

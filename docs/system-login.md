@@ -1,9 +1,13 @@
-# Existing Linux account login (0.5.0)
+# Linux login
 
-Use the host account's current Linux password, e.g. `ej`, without registering a
-separate Teleport password. This is opt-in and attaches to that user's **running
-graphical session**, including its existing lock screen. It does not create a
-desktop before local login, automatically unlock it, or bypass capture consent.
+The launcher defaults to the host's [Teleport account](access.md). Choose
+**More options → Linux login** for one owner session using the Linux account
+that runs the host. This requires explicit PAM setup. For temporary guest help,
+use [Quick Support](access.md#quick-support) and keep your Linux password private.
+
+Linux login attaches to the user's **running graphical session**, including
+its existing lock screen. By default the screen stays locked. Login does not
+create a desktop before local login or bypass capture consent.
 Do not restart the only host you can reach without a recovery connection.
 
 ## NixOS host
@@ -109,8 +113,10 @@ TCP (login) and UDP (streaming) on the host port over your intended network only
 
 1. Obtain the certificate fingerprint from **Host settings**, or from
    `teleport host-admin status` over an already trusted SSH connection.
-2. **Add desktop** with a name and `HOST:4443`, then choose **Connect** and
-   **Linux account**. Enter the Linux username and password and click **Continue**.
+2. **Add desktop** with a name and `HOST:4443`, then choose **Connect**.
+   If a saved device already connects automatically, choose **••• → Sign in again**.
+   Select **More options → Linux login**, enter the Linux username and password
+   and choose **Continue**.
 3. On first contact, compare the full displayed SHA-256 fingerprint with your
    trusted source and explicitly approve it. The certificate-observation connection
    sends no credentials and deliberately aborts TLS; approval saves only the pin.
