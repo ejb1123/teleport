@@ -113,6 +113,17 @@ impl State {
             target => target,
         }
     }
+    /// Only encoders with in-place updates (tp_codec_set_bitrate).
+    /// A reopen would add another keyframe to the startup burst.
+    #[cfg(target_os = "linux")]
+    pub(super) fn try_opening_rate(&self, kbps: u32) -> bool {
+        let live = {
+            let codec = self.codec.lock().unwrap();
+            let name = &codec.config.name;
+            name == "libx264" || name.ends_with("_nvenc")
+        };
+        live && self.set_bitrate(kbps).is_ok()
+    }
     /// Never waits for the encoder: the change is applied by the encoding
     /// thread before its next frame (whose encode may hold the codec for a
     /// whole frame time), and a reopen happens on a thread of its own.

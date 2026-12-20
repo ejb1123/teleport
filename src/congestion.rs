@@ -156,6 +156,11 @@ impl DelayRateController {
         }
     }
 
+    /// Take over the initial encoder target without jumping to the ceiling.
+    pub fn start_at(&mut self, kbps: u32) {
+        self.current = kbps.clamp(self.floor, self.ceiling);
+    }
+
     pub fn current(&self) -> u32 {
         self.current
     }
@@ -311,7 +316,18 @@ impl DelayRateController {
             // (No frame arrived: nothing is known, so the rate holds.)
             let clear_since = *self.clear_since.get_or_insert(now);
             let encoded = self.mean(now, false, false);
-            if now.duration_since(clear_since) >= Duration::from_millis(300)
+            // Roughly two feedback intervals per doubling. Only grow fast
+            // before the first cut and with a near-empty queue or light
+            // content. The existing recovery probe takes over after a cut.
+            if self.last_decrease.is_none()
+                && self.current < self.ceiling
+                && now.duration_since(self.last_increase) >= Duration::from_millis(175)
+                && (delay < 5 || u64::from(encoded) * 2 < u64::from(self.current))
+                && !heavy_loss
+            {
+                self.current = (self.current * 2).min(self.ceiling);
+                self.last_increase = now;
+            } else if now.duration_since(clear_since) >= Duration::from_millis(300)
                 && self
                     .last_decrease
                     .is_none_or(|(at, _)| now.duration_since(at) >= Duration::from_millis(600))
@@ -372,6 +388,17 @@ pub fn floor_kbps(width: u32, height: u32, fps: u32, hevc: bool) -> u32 {
     let codec = if hevc { 2.0 / 3.0 } else { 1.0 };
     (f64::from(width) * f64::from(height) * f64::from(fps) * FLOOR_BITS_PER_PIXEL * codec / 1000.0)
         as u32
+}
+
+/// A large initial frame can fill the QUIC send window before the first
+/// delay report arrives. Budget about 8 KB per frame, never below the
+/// codec's quality floor. Skip the probe unless there is a full doubling
+/// of headroom, including for high refresh streams with small frames.
+pub fn opening_rate(target: u32, width: u32, height: u32, fps: u32, hevc: bool) -> Option<u32> {
+    let opening = floor_kbps(width, height, fps, hevc)
+        .max(fps * 64)
+        .max(1_500);
+    (target >= opening * 2).then_some(opening)
 }
 
 /// One rung: stream width and frame rate.
@@ -549,6 +576,25 @@ mod tests {
                 false,
             );
         }
+    }
+
+    #[test]
+    fn startup_preserves_small_frames_and_grows_only_on_clear_feedback() {
+        assert_eq!(opening_rate(29_859, 1920, 1080, 240, false), None);
+        assert_eq!(opening_rate(1_000, 1280, 720, 30, false), None);
+        let opening = opening_rate(16_000, 1280, 720, 30, false).unwrap();
+        assert_eq!(opening, 1920);
+        let now = Instant::now();
+        let mut rate = DelayRateController::new(16_000, now);
+        rate.start_at(opening);
+        rate.observe(now + 200 * MS, None, 0, opening, 0, false);
+        assert_eq!(rate.current(), opening);
+        rate.observe(now + 300 * MS, Some(1), opening, opening, 0, false);
+        assert_eq!(rate.current(), 3840);
+        rate.observe(now + 500 * MS, Some(26), opening, 3840, 0, false);
+        assert_eq!(rate.current(), 3840);
+        feed(&mut rate, now, 600, 1600, 1, 3840, 3840);
+        assert_eq!(rate.current(), 16_000);
     }
 
     #[test]

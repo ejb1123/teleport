@@ -181,6 +181,10 @@ impl Pipeline {
         Ok(())
     }
     #[cfg(target_os = "linux")]
+    pub fn try_opening_rate(&self, kbps: u32) -> bool {
+        ffmpeg_media::state(&self.0).is_some_and(|state| state.try_opening_rate(kbps))
+    }
+    #[cfg(target_os = "linux")]
     pub fn video_bitrate(&self) -> Result<u32> {
         if let Some(state) = ffmpeg_media::state(&self.0) {
             return Ok(state.bitrate());

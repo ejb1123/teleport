@@ -2786,6 +2786,20 @@ async fn run_session(
     );
     let mut rates = Rates::new(options, &info);
     let mut adaptive = !options.fixed_bitrate;
+    // Start only the first encoder at a probe rate. Reconfiguration and
+    // monitor switches on an established link keep their negotiated rate.
+    if adaptive
+        && let Some(opening) = crate::congestion::opening_rate(
+            members.limit(options.bitrate),
+            info.width,
+            info.height,
+            options.fps,
+            options.codec != protocol::VideoCodec::H264,
+        )
+        && pipeline.try_opening_rate(opening)
+    {
+        rates.opening = Some(opening);
+    }
     let mut last_feedback = Instant::now();
     let mut last_switch = Instant::now() - Duration::from_secs(1);
     let mut last_configure = Instant::now() - Duration::from_secs(1);
@@ -3532,13 +3546,20 @@ async fn run_session(
                 if adaptive && let Some(session) = members.leader_session() {
                     let stats = session.stats();
                     // Clients sending NetworkFeedback are rate-controlled from it.
-                    if rates.delay.is_none()
-                        && let (Some(rtt), Some(sent), Some(lost)) = (stats.rtt, stats.packets_sent, stats.packets_lost)
-                        && rates.network.observe(Instant::now(), rtt, sent, lost).is_some() {
+                    // Older clients never send NetworkFeedback. Release the
+                    // probe after one second even without transport stats.
+                    let expired = rates.started.elapsed() >= Duration::from_secs(1)
+                        && rates.opening.take().is_some();
+                    let changed = match (stats.rtt, stats.packets_sent, stats.packets_lost) {
+                        (Some(rtt), Some(sent), Some(lost)) if rates.delay.is_none() =>
+                            rates.network.observe(Instant::now(), rtt, sent, lost).is_some(),
+                        _ => false,
+                    };
+                    if expired || changed {
                         let bitrate = members.limit(rates.target());
                         if bitrate != pipeline.video_bitrate()? {
                             match pipeline.set_video_bitrate(bitrate) {
-                                Ok(()) => tracing::info!(bitrate, rtt_ms = rtt.as_millis() as u64, "adapted video bitrate to network"),
+                                Ok(()) => tracing::info!(bitrate, rtt_ms = ?stats.rtt.map(|rtt| rtt.as_millis() as u64), "adapted video bitrate to network"),
                                 Err(error) => { adaptive = false; tracing::warn!(%error, "encoder does not support live bitrate changes; retaining fixed bitrate"); }
                             }
                         }
@@ -3864,6 +3885,14 @@ async fn run_session(
                         };
                         last_configure = Instant::now();
                         initial_auto_bitrate = false;
+                        // The initial ClientDisplay often repeats the exact
+                        // request. Acknowledge it without resetting the probe.
+                        if rates.started.elapsed() < Duration::from_secs(1)
+                            && width == options.width && fps == options.fps && bitrate == options.bitrate
+                            && rates.encoded_size == (info.width, info.height) {
+                            members.desktop(&info)?;
+                            continue;
+                        }
                         // A bitrate-only change retargets the running encoder (in
                         // place, or reopened in the background): no capture restart,
                         // no gap. If any backend needs a restart, take the
@@ -4101,6 +4130,8 @@ struct Rates {
     /// Native width (0) can resolve to a new size once PipeWire reports caps.
     encoded_size: (u32, u32),
     adaptation: media::BitrateController,
+    /// Before the first client network report, or the legacy timeout.
+    opening: Option<u32>,
     network: media::NetworkRateController,
     delay: Option<crate::congestion::DelayRateController>,
     ladder: crate::congestion::Ladder,
@@ -4124,6 +4155,7 @@ impl Rates {
         Self {
             encoded_size: (info.width, info.height),
             adaptation: media::BitrateController::new(options.bitrate),
+            opening: None,
             network: media::NetworkRateController::new(options.bitrate, now),
             delay: None,
             ladder: crate::congestion::Ladder::new(
@@ -4159,7 +4191,10 @@ impl Rates {
             Some(delay) => delay.current(),
             None => self.network.current(),
         };
-        self.adaptation.current().min(network)
+        self.adaptation
+            .current()
+            .min(network)
+            .min(self.opening.unwrap_or(self.ceiling))
     }
 
     /// `Event::NetworkFeedback`; `encoded` is the encoder's cumulative output
@@ -4177,10 +4212,12 @@ impl Rates {
         let keyframe_bytes = sizes.key_bytes.saturating_sub(self.key_bytes);
         self.key_bytes = sizes.key_bytes;
         if self.delay.is_none() {
-            self.delay = Some(crate::congestion::DelayRateController::new(
-                self.ceiling,
-                self.started,
-            ));
+            let mut controller =
+                crate::congestion::DelayRateController::new(self.ceiling, self.started);
+            if let Some(opening) = self.opening.take() {
+                controller.start_at(opening);
+            }
+            self.delay = Some(controller);
         }
         let elapsed = now.duration_since(self.feedback_at).as_millis().max(1) as u64;
         // A restarted encoder counts from zero.
