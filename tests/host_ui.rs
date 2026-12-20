@@ -87,6 +87,7 @@ fn native_host_manager_configures_password_and_pairing() {
     let mut manager = Process(
         Command::new(&binary)
             .arg("host-manager")
+            .env("TELEPORT_THEME", "light")
             .env("HOME", home.path())
             .env("DISPLAY", &display)
             .env("SDL_VIDEODRIVER", "x11")
@@ -135,7 +136,7 @@ fn native_host_manager_configures_password_and_pairing() {
                 manager.0.try_wait().unwrap().is_none(),
                 "host manager exited before click at {x},{y}"
             );
-            painted_pixel(&connection, window, 29, 119, 0x24434b)
+            painted_pixel(&connection, window, 39, 124, 0xebeef4)
         });
         let position = connection
             .translate_coordinates(window, root, x, y)
@@ -236,7 +237,7 @@ fn native_host_manager_configures_password_and_pairing() {
 // SDL can replace its initial X window while constructing a software canvas.
 // Discover the rendered window, not merely the first transient matching title.
 fn painted_background(connection: &x11rb::rust_connection::RustConnection, window: u32) -> bool {
-    painted_pixel(connection, window, 900, 780, 0x0c121b)
+    painted_pixel(connection, window, 900, 780, 0xffffff)
 }
 fn painted_pixel(
     connection: &x11rb::rust_connection::RustConnection,

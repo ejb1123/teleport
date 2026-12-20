@@ -11,7 +11,7 @@ pub fn init() -> Result<(Sdl, VideoSubsystem)> {
     );
     // Separate native fullscreen Spaces can hide sibling monitor windows.
     // Borderless desktop fullscreen keeps all mapped displays in one session.
-    // SDL requires this hint before creating any windows (including launcher).
+    // SDL requires this hint before creating any SDL windows.
     #[cfg(target_os = "macos")]
     sdl2::hint::set_with_priority(
         "SDL_VIDEO_MAC_FULLSCREEN_SPACES",
@@ -57,7 +57,8 @@ pub fn init() -> Result<(Sdl, VideoSubsystem)> {
 /// The app icon for title bars, task switchers and docks that read the
 /// window's own icon: 64x64 RGBA, rendered from
 /// packaging/icons/dev.teleport.Teleport.svg.
-const ICON_RGBA: &[u8; 64 * 64 * 4] = include_bytes!("../packaging/icons/window-64.rgba");
+pub(crate) const ICON_RGBA: &[u8; 64 * 64 * 4] =
+    include_bytes!("../packaging/icons/window-64.rgba");
 
 pub fn set_icon(window: &mut Window) {
     let mut pixels = *ICON_RGBA;

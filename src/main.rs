@@ -1,4 +1,5 @@
 mod access;
+mod appearance;
 mod audio;
 mod bridge;
 #[cfg(target_os = "linux")]
@@ -346,6 +347,22 @@ fn main() -> Result<()> {
         Some(Command::Metrics { command }) => return metrics::run(command),
         command => Cli { command },
     };
+    // Winit prefers Wayland even when the advertised socket has gone away.
+    // Keep the X11 fallback for the launcher in a stale Wayland session.
+    #[cfg(target_os = "linux")]
+    if matches!(&cli.command, None | Some(Command::Launcher))
+        && std::env::var_os("DISPLAY").is_some()
+        && std::env::var_os("WAYLAND_SOCKET").is_none()
+        && let Some(name) = std::env::var_os("WAYLAND_DISPLAY")
+        && !std::env::var_os("XDG_RUNTIME_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default()
+            .join(name)
+            .exists()
+    {
+        // Safety: before starting any workers or initializing GStreamer.
+        unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+    }
     // The privacy-mode restore paths must work with nothing but the
     // compositor; they never touch media.
     #[cfg(target_os = "linux")]
@@ -381,7 +398,7 @@ fn main() -> Result<()> {
         }
         _ => {}
     }
-    // Power commands use no media either.
+    // The launcher and power commands do not use media.
     match cli.command {
         Some(Command::WakeListen(options)) => wake::listen(options),
         Some(Command::Wake(options)) => {
@@ -396,14 +413,17 @@ fn main() -> Result<()> {
 
 fn run(command: Option<Command>) -> Result<()> {
     let cli = Cli { command };
-    // Key diagnostics and enrollment do not use media or scan desktop plugins.
+    // The launcher and key diagnostics do not need media plugin discovery.
     // SDL is still linked: its load-time library selection is isolated by the
     // Linux package wrapper before this process starts.
-    if !matches!(&cli.command, Some(Command::SecurityKey { .. })) {
+    if !matches!(
+        &cli.command,
+        None | Some(Command::Launcher | Command::SecurityKey { .. })
+    ) {
         gstreamer::init()?;
     }
     let runtime = tokio::runtime::Runtime::new()?;
-    // SDL's macOS window/event loop must stay on the main OS thread.
+    // Native window event loops must stay on the main OS thread.
     match cli.command {
         Some(Command::LoginSystem {
             address,

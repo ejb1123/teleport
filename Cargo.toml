@@ -10,7 +10,13 @@ description = "Native Linux desktop sharing over Media over QUIC"
 cc = "1"
 pkg-config = "0.3"
 
+[profile.dev.package.egui_software_backend]
+opt-level = 3
+
 [dependencies]
+egui = "0.34"
+egui-winit = { version = "0.34", default-features = false, features = ["clipboard"] }
+egui_software_backend = "0.0.3"
 anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }

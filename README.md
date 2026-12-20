@@ -73,7 +73,9 @@ nix run . -- host --listen 0.0.0.0:4443 --pair
 ```
 
 In the client's launcher, **Add desktop** with the host's `address:4443`,
-then pair with the code. NixOS users can use the module instead
+then click **Connect** and choose **Pairing code**. Open **•••** on the desktop row for relay settings, sign-in and available power controls. **Stream settings** at the bottom applies to the next connection. The native egui launcher uses software rendering on macOS and Linux. It reads the system appearance on startup and focus, with an optional `TELEPORT_THEME=light` or `dark` override.
+
+NixOS users can use the module instead
 (`services.teleport-desktop`, see [docs/distribution.md](docs/distribution.md)),
 and there are AppImage, .deb, .rpm and Flatpak builds for other distributions.
 Detailed walkthroughs follow below.
@@ -330,7 +332,7 @@ or high-speed camera time input to photon. F8 opens with a rolling graph of
 frame time, latency and bitrate, and short warnings appear over the video
 when the network, decoder or host degrades (`--no-warnings` or the
 launcher's **Warnings off** hides them). `--record-metrics` (launcher
-**Advanced → Metrics: recording**) saves those numbers once a second to a
+**Advanced → Record session metrics**) saves those numbers once a second to a
 local file for `teleport metrics` to review later or for you to attach to a
 bug report; nothing is sent anywhere (see
 [recording metrics](docs/performance.md#recording-metrics)). `--pacing smooth` (launcher
@@ -427,7 +429,7 @@ Version 0.5.3 gives Linux VA/QSV decoders a bounded startup allowance (750 ms,
 with recovery thresholds of 60 compressed frames or 8 MiB). After repeated stalls, the session switches
 to the matching software decoder at a fresh keyframe without reconnecting or
 re-authenticating. F8 reports the decoder actually in use. You can also choose
-**Decoder: software** in the launcher's **Connection settings**. Software decoding
+**Decoder: software** in the launcher's **Stream settings**. Software decoding
 uses more CPU and is not a guarantee of sufficient throughput at every resolution.
 The underlying Arch VA stall has not been reproduced locally; this is a recovery
 and fallback fix, not a claim that the driver problem is solved. Mac decoder
@@ -571,7 +573,7 @@ served at a time. Private credentials are generated per host process.
 **Relay mode** (development): when the host's UDP port is not reachable, host and
 client can both connect out to a MoQ relay; every relayed session is end-to-end
 encrypted and authenticated against the pinned host identity. In the launcher,
-select a desktop and click **Relay** to save a relay URL, its fingerprint, key and a
+open **••• → Relay settings** on the desktop row to save a relay URL, its fingerprint, key and a
 route (**Direct, then relay** by default). Desktops with a relay show signed
 online/offline presence. Besides the self-hosted `teleport relay`, Cloudflare's
 MoQ relay works, still end-to-end encrypted: the public

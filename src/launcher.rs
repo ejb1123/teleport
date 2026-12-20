@@ -1,6 +1,7 @@
-//! Small native SDL connection manager; streaming runs in a separate native process.
+//! Native connection manager. Streaming runs in a separate process.
+mod view;
+use crate::profiles::Profile;
 use anyhow::{Context, Result};
-use sdl2::{event::Event, keyboard::Keycode, pixels::Color, rect::Rect};
 use std::{
     io::{BufRead, BufReader},
     path::PathBuf,
@@ -91,6 +92,7 @@ pub fn font_path() -> Result<PathBuf> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Home,
+    Settings,
     Add,
     Auth,
     Relay,
@@ -206,21 +208,6 @@ const SETTINGS_TABS: [(&str, &[usize]); 4] = [
     ("Advanced", &[3, 8, 11, 13, 12, 24]),
 ];
 
-/// A setting button's place on its tab: three per row under the tabs;
-/// `None` on other tabs.
-fn setting_rect(tab: usize, index: usize) -> Option<Rect> {
-    let slot = SETTINGS_TABS[tab].1.iter().position(|&i| i == index)?;
-    Some(Rect::new(
-        304 + (slot % 3) as i32 * 232,
-        500 + (slot / 3) as i32 * 44,
-        220,
-        36,
-    ))
-}
-
-fn settings_tab_rect(tab: usize) -> Rect {
-    Rect::new(304 + tab as i32 * 174, 452, 166, 36)
-}
 /// `--encoder-preset`; the first keeps the host's choice.
 const ENCODER_PRESETS: [(&str, &str); 4] = [
     ("Encoder: host default", ""),
@@ -296,6 +283,7 @@ struct StreamPreferences {
 
 impl StreamPreferences {
     /// Advance setting `index` (0 size, 1 rate, 2 bitrate) to its next choice.
+    #[cfg(test)]
     fn cycle(&mut self, index: usize) {
         let (choice, count) = match index {
             0 => (&mut self.resolution, RESOLUTIONS.len()),
@@ -404,17 +392,6 @@ impl Approval {
     }
 }
 
-fn approval_confirm_rect() -> Rect {
-    Rect::new(304, 560, 448, 44)
-}
-
-/// Connection settings buttons shown (the rest of the grid stays empty).
-const PREF_BUTTONS: usize = 25;
-/// The settings caption's top; the grid starts below it.
-const PREF_CAPTION_Y: i32 = 390;
-/// Top of the status panel, which the grid must stay above.
-const STATUS_Y: i32 = 716;
-
 #[derive(Default)]
 struct AgentConsent {
     address: String,
@@ -498,202 +475,136 @@ fn authenticated_profile(
     }
 }
 
-#[allow(non_snake_case)]
-pub fn run() -> Result<()> {
-    let CONNECT = Rect::new(304, 272, 448, 44);
-    let DISCONNECT = Rect::new(764, 272, 228, 44);
-    let NEW_HOST = Rect::new(16, 592, 224, 44);
-    let HOST_SETTINGS = Rect::new(16, 704, 224, 40);
-    let SETTINGS = Rect::new(304, 342, 220, 36);
-    let SIGN_IN = Rect::new(540, 342, 220, 36);
-    let RELAY = Rect::new(776, 342, 216, 36);
-    // Power row (G23), below the session buttons while settings are hidden.
-    let WAKE = Rect::new(304, 400, 220, 36);
-    let SLEEP = Rect::new(540, 400, 220, 36);
-    let RELAY_URL = Rect::new(304, 220, 688, 44);
-    let RELAY_PIN = Rect::new(304, 300, 688, 44);
-    let RELAY_KEY = Rect::new(304, 380, 688, 44);
-    let route_rect = |index: usize| Rect::new(304 + index as i32 * 232, 456, 220, 38);
-    let SAVE_RELAY = Rect::new(304, 520, 448, 44);
-    let CANCEL_RELAY = Rect::new(764, 520, 228, 44);
-    let FORGET_KEY = Rect::new(832, 346, 160, 28);
-    let NAME = Rect::new(304, 220, 688, 44);
-    let ADDRESS = Rect::new(304, 300, 688, 44);
-    let SAVE = Rect::new(304, 390, 448, 44);
-    let CANCEL_ADD = Rect::new(764, 390, 228, 44);
-    let USERNAME = Rect::new(304, 300, 688, 44);
-    let SECRET = Rect::new(304, 380, 688, 44);
-    let AUTH = Rect::new(304, 460, 448, 44);
-    let CANCEL_AUTH = Rect::new(764, 460, 228, 44);
-    let APPROVE = approval_confirm_rect();
-    let REJECT = Rect::new(764, 560, 228, 44);
-    debug_assert!(!APPROVE.has_intersection(AUTH));
-    let mode_rect = |index: usize| Rect::new(304 + index as i32 * 174, 220, 166, 38);
-    // Settings on the current tab; the others are off-screen (never hit).
-    let pref_rect = |tab: usize, index: usize| {
-        setting_rect(tab, index).unwrap_or(Rect::new(-1000, -1000, 1, 1))
-    };
-    let (sdl, video) = crate::windowing::init()?;
-    let ttf = sdl2::ttf::init().map_err(anyhow::Error::msg)?;
-    let font = ttf
-        .load_font(font_path()?, 16)
-        .map_err(anyhow::Error::msg)?;
-    let title_font = ttf
-        .load_font(font_path()?, 30)
-        .map_err(anyhow::Error::msg)?;
-    let small_font = ttf
-        .load_font(font_path()?, 13)
-        .map_err(anyhow::Error::msg)?;
-    let window = video
-        .window("Teleport", 1040, 832)
-        .position_centered()
-        .allow_highdpi()
-        .resizable()
-        .build()?;
-    let window = crate::windowing::with_icon(window);
-    let mut canvas = crate::windowing::software(window)?;
-    canvas.set_logical_size(1040, 832)?;
-    let textures = canvas.texture_creator();
-    let mut events = sdl.event_pump().map_err(anyhow::Error::msg)?;
-    video.text_input().start();
-    let mut profiles = crate::profiles::load()?;
-    let mut selected = profiles.last().cloned();
-    let mut page = Page::Home;
-    let mut mode = AuthMode::Linux;
-    let mut name = String::new();
-    let mut address = String::new();
-    let mut username = String::new();
-    let mut secret = Zeroizing::new(String::new());
-    let mut focused = 0usize;
-    let mut select_all = false;
-    let mut host_offset = profiles.len().saturating_sub(7);
-    let mut status =
-        "Add a desktop with its name and address. Sign in when you connect.".to_owned();
-    let mut worker: Option<WorkerReceiver> = None;
-    let mut approval: Option<Approval> = None;
-    let mut ephemeral: Option<tempfile::TempDir> = None;
-    let mut child: Option<Child> = None;
-    let mut progress: Option<std::sync::mpsc::Receiver<String>> = None;
-    let mut connect_requested = false;
-    let mut auth_requested = false;
-    let mut settings = false;
-    let mut stream = StreamPreferences::default();
-    let mut codec = 0usize;
-    let mut chroma_444 = 0usize;
-    let mut ten_bit = 0usize;
-    let mut relative_mouse = 0usize;
-    let mut settings_tab = 0usize;
-    let mut scroll_direction = 0usize;
-    let mut scroll_speed = 0usize;
-    let mut encoder_preset = 0usize;
-    let mut host_display = 0usize;
-    let mut gamepad_type = 0usize;
-    let mut microphone = 0usize;
-    let mut audio_quality = 0usize;
-    let mut swap_ctrl_cmd = false;
-    let mut keep_local = 0usize;
-    let mut hdr = false;
-    let mut decoder = DecoderPreference::default();
-    let mut clipboard = false;
-    let mut mute = false;
-    // On-screen network, decoder and host warnings (`--no-warnings` when off).
-    let mut overlay_warnings = true;
-    // Record each session's metrics to a file (`--record-metrics`).
-    let mut record_metrics = false;
-    // Frame pacing: lowest latency (default) or smooth (`--pacing smooth`).
-    let mut smooth_pacing = false;
-    let mut agent_consent = AgentConsent::default();
-    let mut relay_url = String::new();
-    let mut relay_pin = String::new();
-    let mut relay_key = Zeroizing::new(String::new());
-    let mut relay_route = crate::relay::Route::Auto;
-    let mut relay_forget_key = false;
-    let mut presence = crate::presence::Monitor::new();
-    let mut presence_profiles = String::new();
-    // A Wake or Sleep request in the background, reporting status lines.
-    let mut power: Option<std::sync::mpsc::Receiver<String>> = None;
-    // Sleep needs a second click within a few seconds.
-    let mut sleep_armed: Option<(String, std::time::Instant)> = None;
-    let started = std::time::Instant::now();
-    // The text field that keyboard input edits on the current page.
-    macro_rules! active_field {
-        () => {
-            match (page, focused) {
-                (Page::Add, 0) => &mut name,
-                (Page::Add, _) => &mut address,
-                (Page::Relay, 0) => &mut relay_url,
-                (Page::Relay, 1) => &mut relay_pin,
-                (Page::Relay, _) => &mut *relay_key,
-                (_, 0) if matches!(mode, AuthMode::Linux | AuthMode::Teleport) => &mut username,
-                _ => &mut *secret,
-            }
-        };
+struct Launcher {
+    profiles: Vec<Profile>,
+    selected: Option<Profile>,
+    page: Page,
+    mode: AuthMode,
+    name: String,
+    address: String,
+    username: String,
+    secret: Zeroizing<String>,
+    status: String,
+    worker: Option<WorkerReceiver>,
+    approval: Option<Approval>,
+    ephemeral: Option<tempfile::TempDir>,
+    child: Option<Child>,
+    progress: Option<std::sync::mpsc::Receiver<String>>,
+    connect_requested: bool,
+    auth_requested: bool,
+    stream: StreamPreferences,
+    codec: usize,
+    chroma_444: usize,
+    ten_bit: usize,
+    relative_mouse: usize,
+    settings_tab: usize,
+    scroll_direction: usize,
+    scroll_speed: usize,
+    encoder_preset: usize,
+    host_display: usize,
+    gamepad_type: usize,
+    microphone: usize,
+    audio_quality: usize,
+    swap_ctrl_cmd: bool,
+    keep_local: usize,
+    hdr: bool,
+    decoder: DecoderPreference,
+    clipboard: bool,
+    mute: bool,
+    overlay_warnings: bool,
+    record_metrics: bool,
+    smooth_pacing: bool,
+    agent_consent: AgentConsent,
+    relay_url: String,
+    relay_pin: String,
+    relay_key: Zeroizing<String>,
+    relay_route: crate::relay::Route,
+    relay_forget_key: bool,
+    presence: crate::presence::Monitor,
+    presence_profiles: String,
+    power: Option<std::sync::mpsc::Receiver<String>>,
+    sleep_armed: Option<(String, std::time::Instant)>,
+    focus: bool,
+    last_height: f32,
+}
+impl Launcher {
+    fn new(profiles: Vec<Profile>) -> Self {
+        Self {
+            selected: profiles.last().cloned(),
+            profiles,
+            page: Page::Home,
+            mode: AuthMode::Linux,
+            name: String::new(),
+            address: String::new(),
+            username: String::new(),
+            secret: Zeroizing::new(String::new()),
+            status: String::new(),
+            worker: None,
+            approval: None,
+            ephemeral: None,
+            child: None,
+            progress: None,
+            connect_requested: false,
+            auth_requested: false,
+            stream: StreamPreferences::default(),
+            codec: 0usize,
+            chroma_444: 0usize,
+            ten_bit: 0usize,
+            relative_mouse: 0usize,
+            settings_tab: 0usize,
+            scroll_direction: 0usize,
+            scroll_speed: 0usize,
+            encoder_preset: 0usize,
+            host_display: 0usize,
+            gamepad_type: 0usize,
+            microphone: 0usize,
+            audio_quality: 0usize,
+            swap_ctrl_cmd: false,
+            keep_local: 0usize,
+            hdr: false,
+            decoder: DecoderPreference::default(),
+            clipboard: false,
+            mute: false,
+            overlay_warnings: true,
+            record_metrics: false,
+            smooth_pacing: false,
+            agent_consent: AgentConsent::default(),
+            relay_url: String::new(),
+            relay_pin: String::new(),
+            relay_key: Zeroizing::new(String::new()),
+            relay_route: crate::relay::Route::Auto,
+            relay_forget_key: false,
+            presence: crate::presence::Monitor::new(),
+            presence_profiles: String::new(),
+            power: None,
+            sleep_armed: None,
+            focus: false,
+            last_height: 0.0,
+        }
     }
-    // Save the relay form for the selected desktop (an empty URL removes it).
-    macro_rules! save_relay {
-        () => {
-            if let Some(target) = selected.as_ref().map(|p| p.address.clone()) {
-                let update = if relay_url.trim().is_empty() {
-                    None
-                } else {
-                    Some(crate::profiles::RelayUpdate {
-                        url: relay_url.trim().to_owned(),
-                        fingerprint: Some(relay_pin.trim().to_owned()),
-                        key: if relay_key.trim().is_empty() {
-                            if relay_forget_key {
-                                crate::profiles::RelayKey::Clear
-                            } else {
-                                crate::profiles::RelayKey::Keep
-                            }
-                        } else {
-                            crate::profiles::RelayKey::Set(Zeroizing::new(std::mem::take(
-                                &mut *relay_key,
-                            )))
-                        },
-                        route: relay_route,
-                    })
-                };
-                let removing = update.is_none();
-                match crate::profiles::set_relay(&target, update, &mut profiles) {
-                    Ok(profile) => {
-                        selected = Some(profile);
-                        page = Page::Home;
-                        status = if removing {
-                            "Relay removed. This desktop connects directly.".into()
-                        } else {
-                            "Relay settings saved. The relay key is stored in a private file."
-                                .into()
-                        };
-                    }
-                    Err(error) => status = format!("Could not save relay settings: {error:#}"),
-                }
-                relay_key.zeroize();
-            }
-        };
-    }
-
-    'ui: loop {
+    fn poll(&mut self) -> Result<()> {
         // Follow relay presence for saved desktops in the background; only
         // restart the watches when the saved desktops change.
-        let current = serde_json::to_string(&profiles).unwrap_or_default();
-        if current != presence_profiles {
-            presence.follow(presence_targets(&profiles));
-            presence_profiles = current;
+        let current = serde_json::to_string(&self.profiles).unwrap_or_default();
+        if current != self.presence_profiles {
+            self.presence.follow(presence_targets(&self.profiles));
+            self.presence_profiles = current;
         }
-        agent_consent.select(
-            selected
+        self.agent_consent.select(
+            self.selected
                 .as_ref()
                 .map_or("", |profile| profile.address.as_str()),
         );
-        if let Some(receiver) = &worker {
+        if let Some(receiver) = &self.worker {
             match receiver.try_recv() {
                 Ok((host, outcome)) => {
-                    worker = None;
+                    self.worker = None;
                     let result: Result<()> = (|| {
                         match outcome {
                             WorkerResult::Observed(result) => {
                                 let fingerprint = result?;
-                                if let Some(pin) = profiles
+                                if let Some(pin) = self
+                                    .profiles
                                     .iter()
                                     .find(|p| p.address == host)
                                     .context("desktop missing")?
@@ -703,11 +614,12 @@ pub fn run() -> Result<()> {
                                         pin.eq_ignore_ascii_case(&fingerprint),
                                         "HOST IDENTITY CHANGED: saved trust was not replaced"
                                     );
-                                    auth_requested = true;
+                                    self.auth_requested = true;
                                 } else {
-                                    status = "Verify the host fingerprint, then approve or cancel."
-                                        .into();
-                                    approval = Some(Approval {
+                                    self.status =
+                                        "Verify the host fingerprint, then approve or cancel."
+                                            .into();
+                                    self.approval = Some(Approval {
                                         address: host,
                                         fingerprint,
                                         pairing: None,
@@ -716,10 +628,11 @@ pub fn run() -> Result<()> {
                                 }
                             }
                             WorkerResult::Authenticated(session, result) => {
-                                secret.zeroize();
+                                self.secret.zeroize();
                                 let mut pairing = result?;
                                 pairing.validate()?;
-                                let pin = profiles
+                                let pin = self
+                                    .profiles
                                     .iter()
                                     .find(|p| p.address == host)
                                     .context("desktop missing")?
@@ -731,24 +644,25 @@ pub fn run() -> Result<()> {
                                             "HOST IDENTITY CHANGED: saved trust was not replaced"
                                         );
                                     }
-                                    selected = Some(authenticated_profile(
+                                    self.selected = Some(authenticated_profile(
                                         &host,
                                         &pairing,
                                         session,
-                                        &mut profiles,
-                                        &mut ephemeral,
+                                        &mut self.profiles,
+                                        &mut self.ephemeral,
                                     )?);
                                     pairing.zeroize_secrets();
-                                    page = Page::Home;
-                                    connect_requested = true;
+                                    self.page = Page::Home;
+                                    self.connect_requested = true;
                                 } else {
                                     anyhow::ensure!(
                                         !session,
                                         "Linux password login requires prior host approval"
                                     );
-                                    status = "Verify the host fingerprint, then approve or cancel."
-                                        .into();
-                                    approval = Some(Approval {
+                                    self.status =
+                                        "Verify the host fingerprint, then approve or cancel."
+                                            .into();
+                                    self.approval = Some(Approval {
                                         address: host,
                                         fingerprint: pairing.fingerprint.clone(),
                                         pairing: Some(pairing),
@@ -760,609 +674,88 @@ pub fn run() -> Result<()> {
                         Ok(())
                     })();
                     if let Err(error) = result {
-                        secret.zeroize();
-                        status = format!("Connection blocked: {error}");
+                        self.secret.zeroize();
+                        self.status = format!("Connection blocked: {error}");
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    worker = None;
-                    secret.zeroize();
-                    status = "Connection worker stopped. Try again.".into();
+                    self.worker = None;
+                    self.secret.zeroize();
+                    self.status = "Connection worker stopped. Try again.".into();
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        if let Some(receiver) = &progress {
+        if let Some(receiver) = &self.progress {
             while let Ok(message) = receiver.try_recv() {
-                status = message;
+                self.status = message;
             }
         }
-        if let Some(receiver) = &power {
+        if let Some(receiver) = &self.power {
             loop {
                 match receiver.try_recv() {
-                    Ok(message) => status = message,
+                    Ok(message) => self.status = message,
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        power = None;
+                        self.power = None;
                         break;
                     }
                 }
             }
         }
-        if let Some(process) = child.as_mut()
+        if let Some(process) = self.child.as_mut()
             && let Some(exit) = process.try_wait()?
         {
-            child = None;
-            progress = None;
+            self.child = None;
+            self.progress = None;
             // The session may have saved the host's wake info (G23).
             if let Ok(loaded) = crate::profiles::load() {
-                profiles = loaded;
-                if ephemeral.is_none() {
-                    selected = profiles
+                self.profiles = loaded;
+                if self.ephemeral.is_none() {
+                    self.selected = self
+                        .profiles
                         .iter()
-                        .find(|p| selected.as_ref().is_some_and(|s| s.address == p.address))
+                        .find(|p| {
+                            self.selected
+                                .as_ref()
+                                .is_some_and(|s| s.address == p.address)
+                        })
                         .cloned();
                 }
             }
-            if ephemeral.take().is_some() {
-                selected = profiles
+            if self.ephemeral.take().is_some() {
+                self.selected = self
+                    .profiles
                     .iter()
-                    .find(|p| selected.as_ref().is_some_and(|s| s.address == p.address))
+                    .find(|p| {
+                        self.selected
+                            .as_ref()
+                            .is_some_and(|s| s.address == p.address)
+                    })
                     .cloned();
             }
-            agent_consent.clear();
+            self.agent_consent.clear();
             if exit.success() {
-                status = "Disconnected. Your desktop is saved for next time.".into();
+                self.status = "Disconnected. Your desktop is saved for next time.".into();
             } else {
-                page = Page::Auth;
-                status = "Connection failed. Check the network, or sign in again. Saved identity remains pinned.".into();
+                self.page = Page::Auth;
+                self.status = "Connection failed. Check the network, or sign in again. Saved identity remains pinned.".into();
             }
         }
-        for event in events.poll_iter() {
-            if matches!(event, Event::Quit { .. }) {
-                break 'ui;
-            }
-            if let Some(pending) = approval.as_ref() {
-                if let Event::MouseButtonDown {
-                    x,
-                    y,
-                    mouse_btn: sdl2::mouse::MouseButton::Left,
-                    clicks,
-                    ..
-                } = event
-                {
-                    if !pending.accepts_click(clicks) {
-                        continue;
-                    }
-                    if hit(REJECT, x, y) {
-                        approval = None;
-                        secret.zeroize();
-                        status = "Host approval cancelled. No new trust was saved.".into();
-                    } else if hit(APPROVE, x, y) {
-                        let host = pending.address.clone();
-                        let pin = pending.fingerprint.clone();
-                        match crate::profiles::approve_fingerprint(&host, &pin, &mut profiles) {
-                            Ok(profile) => {
-                                selected = Some(profile);
-                                let mut pending = approval.take().unwrap();
-                                if let Some(mut pairing) = pending.pairing.take() {
-                                    match authenticated_profile(
-                                        &host,
-                                        &pairing,
-                                        false,
-                                        &mut profiles,
-                                        &mut ephemeral,
-                                    ) {
-                                        Ok(profile) => {
-                                            selected = Some(profile);
-                                            page = Page::Home;
-                                            connect_requested = true;
-                                        }
-                                        Err(error) => {
-                                            status = format!("Could not save access: {error}")
-                                        }
-                                    }
-                                    pairing.zeroize_secrets();
-                                } else {
-                                    auth_requested = true;
-                                }
-                            }
-                            Err(error) => {
-                                approval = None;
-                                secret.zeroize();
-                                status = format!("Connection blocked: {error}");
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-            if worker.is_some() {
-                continue;
-            }
-            match event {
-                Event::KeyDown {
-                    keycode: Some(Keycode::Escape),
-                    ..
-                } => {
-                    page = Page::Home;
-                    secret.zeroize();
-                    relay_key.zeroize();
-                }
-                Event::KeyDown {
-                    keycode: Some(Keycode::Tab),
-                    ..
-                } if page != Page::Home => {
-                    focused = if page == Page::Relay {
-                        (focused + 1) % 3
-                    } else {
-                        1 - focused.min(1)
-                    };
-                    select_all = false;
-                }
-                Event::KeyDown {
-                    keycode: Some(Keycode::A),
-                    keymod,
-                    ..
-                } if shortcut(keymod) => select_all = true,
-                Event::TextInput { text, .. } if page != Page::Home => {
-                    let field: &mut String = active_field!();
-                    if select_all {
-                        field.zeroize();
-                        select_all = false;
-                    }
-                    if page == Page::Auth && mode == AuthMode::Code {
-                        append_code(field, &text);
-                    } else if field.len() + text.len() <= 2048 {
-                        field.push_str(&text);
-                    }
-                }
-                Event::KeyDown {
-                    keycode: Some(Keycode::Backspace),
-                    ..
-                } if page != Page::Home => {
-                    let field: &mut String = active_field!();
-                    if select_all {
-                        field.zeroize();
-                        select_all = false;
-                    } else {
-                        field.pop();
-                    }
-                }
-                Event::KeyDown {
-                    keycode: Some(Keycode::V),
-                    keymod,
-                    ..
-                } if shortcut(keymod) && page != Page::Home => {
-                    if let Ok(text) = video.clipboard().clipboard_text() {
-                        let field: &mut String = active_field!();
-                        if text.len() <= 2048 {
-                            field.zeroize();
-                            if page == Page::Auth && mode == AuthMode::Code {
-                                append_code(field, &text);
-                            } else {
-                                field.push_str(&text);
-                            }
-                            select_all = false;
-                        }
-                    }
-                }
-                Event::DropFile { filename, .. } if page == Page::Auth => {
-                    mode = AuthMode::File;
-                    *secret = filename;
-                    focused = 1;
-                }
-                Event::KeyDown {
-                    keycode: Some(Keycode::Return | Keycode::KpEnter),
-                    ..
-                } => match page {
-                    Page::Home => connect_requested = true,
-                    Page::Auth => auth_requested = true,
-                    Page::Relay => save_relay!(),
-                    Page::Add => match crate::profiles::save_desktop(
-                        name.trim(),
-                        address.trim(),
-                        &mut profiles,
-                    ) {
-                        Ok(profile) => {
-                            agent_consent.select(&profile.address);
-                            selected = Some(profile);
-                            page = Page::Home;
-                            host_offset = profiles.len().saturating_sub(7);
-                            status = "Desktop saved. Click Connect to sign in.".into();
-                        }
-                        Err(error) => status = format!("Could not add desktop: {error}"),
-                    },
-                },
-                Event::MouseWheel { y, .. } if page == Page::Home => {
-                    if y < 0 {
-                        host_offset = (host_offset + 1).min(profiles.len().saturating_sub(7));
-                    } else {
-                        host_offset = host_offset.saturating_sub(1);
-                    }
-                }
-                Event::MouseButtonDown {
-                    x,
-                    y,
-                    mouse_btn: sdl2::mouse::MouseButton::Left,
-                    clicks: 1,
-                    ..
-                } => {
-                    select_all = false;
-                    match page {
-                        Page::Relay => {
-                            for (index, rect) in
-                                [RELAY_URL, RELAY_PIN, RELAY_KEY].into_iter().enumerate()
-                            {
-                                if hit(rect, x, y) {
-                                    focused = index;
-                                }
-                            }
-                            for (index, value) in [
-                                crate::relay::Route::Auto,
-                                crate::relay::Route::Direct,
-                                crate::relay::Route::Relay,
-                            ]
-                            .into_iter()
-                            .enumerate()
-                            {
-                                if hit(route_rect(index), x, y) {
-                                    relay_route = value;
-                                }
-                            }
-                            if hit(FORGET_KEY, x, y) {
-                                relay_forget_key = !relay_forget_key;
-                                if relay_forget_key {
-                                    relay_key.zeroize();
-                                }
-                            }
-                            if hit(CANCEL_RELAY, x, y) {
-                                page = Page::Home;
-                                relay_key.zeroize();
-                            }
-                            if hit(SAVE_RELAY, x, y) {
-                                save_relay!();
-                            }
-                        }
-                        Page::Add => {
-                            if hit(NAME, x, y) {
-                                focused = 0;
-                            }
-                            if hit(ADDRESS, x, y) {
-                                focused = 1;
-                            }
-                            if hit(CANCEL_ADD, x, y) {
-                                page = Page::Home;
-                            }
-                            if hit(SAVE, x, y) {
-                                match crate::profiles::save_desktop(
-                                    name.trim(),
-                                    address.trim(),
-                                    &mut profiles,
-                                ) {
-                                    Ok(profile) => {
-                                        agent_consent.select(&profile.address);
-                                        selected = Some(profile);
-                                        page = Page::Home;
-                                        host_offset = profiles.len().saturating_sub(7);
-                                        status = "Desktop saved. Click Connect to sign in.".into();
-                                    }
-                                    Err(error) => {
-                                        status = format!("Could not add desktop: {error}")
-                                    }
-                                }
-                            }
-                        }
-                        Page::Auth => {
-                            if hit(USERNAME, x, y) {
-                                focused = 0;
-                            }
-                            if hit(SECRET, x, y) {
-                                focused = 1;
-                            }
-                            if hit(AUTH, x, y) {
-                                auth_requested = true;
-                            }
-                            if hit(CANCEL_AUTH, x, y) {
-                                page = Page::Home;
-                                secret.zeroize();
-                            }
-                            for (index, value) in [
-                                AuthMode::Linux,
-                                AuthMode::Teleport,
-                                AuthMode::Code,
-                                AuthMode::File,
-                            ]
-                            .into_iter()
-                            .enumerate()
-                            {
-                                if hit(mode_rect(index), x, y) {
-                                    mode = value;
-                                    secret.zeroize();
-                                    focused =
-                                        if matches!(mode, AuthMode::Linux | AuthMode::Teleport) {
-                                            0
-                                        } else {
-                                            1
-                                        };
-                                }
-                            }
-                        }
-                        Page::Home => {
-                            if hit(NEW_HOST, x, y) && child.is_none() {
-                                agent_consent.clear();
-                                page = Page::Add;
-                                name.clear();
-                                address.clear();
-                                focused = 0;
-                            }
-                            for (index, profile) in
-                                profiles.iter().enumerate().skip(host_offset).take(7)
-                            {
-                                if hit(
-                                    Rect::new(16, 146 + (index - host_offset) as i32 * 60, 224, 52),
-                                    x,
-                                    y,
-                                ) && child.is_none()
-                                {
-                                    selected = Some(profile.clone());
-                                    ephemeral = None;
-                                    agent_consent.clear();
-                                }
-                            }
-                            if hit(CONNECT, x, y) && child.is_none() {
-                                connect_requested = true;
-                            }
-                            if hit(SIGN_IN, x, y) && child.is_none() && selected.is_some() {
-                                page = Page::Auth;
-                                secret.zeroize();
-                                focused = 0;
-                            }
-                            if hit(RELAY, x, y)
-                                && child.is_none()
-                                && let Some(profile) = &selected
-                            {
-                                let saved = profile.relay.as_ref();
-                                relay_url = saved.map_or_else(String::new, |r| r.url.clone());
-                                relay_pin = saved
-                                    .and_then(|r| r.fingerprint.clone())
-                                    .unwrap_or_default();
-                                relay_key.zeroize();
-                                relay_route = saved.map_or(crate::relay::Route::Auto, |r| r.route);
-                                relay_forget_key = false;
-                                page = Page::Relay;
-                                focused = 0;
-                            }
-                            if hit(SETTINGS, x, y) {
-                                settings = !settings;
-                            }
-                            if !settings
-                                && power.is_none()
-                                && child.is_none()
-                                && let Some(profile) = selected.clone()
-                                && let Some(wake) = profile.wake.clone()
-                            {
-                                if hit(WAKE, x, y) && wake.mac().is_some() {
-                                    sleep_armed = None;
-                                    let (sender, receiver) = std::sync::mpsc::channel();
-                                    let profile = profile.clone();
-                                    let all = profiles.clone();
-                                    std::thread::spawn(move || {
-                                        let label = profile.label().to_owned();
-                                        let report = |text: String| {
-                                            let _ = sender.send(text);
-                                        };
-                                        let outcome = tokio::runtime::Builder::new_current_thread()
-                                            .enable_all()
-                                            .build()
-                                            .map_err(anyhow::Error::from)
-                                            .and_then(|runtime| {
-                                                runtime.block_on(crate::wake::wake_saved(
-                                                    profile,
-                                                    all,
-                                                    std::time::Duration::from_secs(120),
-                                                    report,
-                                                ))
-                                            });
-                                        let _ = sender.send(match outcome {
-                                            Ok(true) => format!("{label} is awake. Connect when ready."),
-                                            Ok(false) => format!("{label} did not answer within 2 minutes. Check Wake-on-LAN in its firmware and network card ({}).", crate::docs::page("wake-and-unattended.md")),
-                                            Err(error) => format!("Could not wake {label}: {error:#}"),
-                                        });
-                                    });
-                                    power = Some(receiver);
-                                    status = "Sending Wake-on-LAN...".into();
-                                }
-                                if hit(SLEEP, x, y) && wake.suspend {
-                                    let now = std::time::Instant::now();
-                                    let confirmed =
-                                        sleep_armed.take().is_some_and(|(address, at)| {
-                                            address == profile.address
-                                                && now.duration_since(at)
-                                                    < std::time::Duration::from_secs(5)
-                                        });
-                                    if confirmed {
-                                        let (sender, receiver) = std::sync::mpsc::channel();
-                                        let asking =
-                                            format!("Asking {} to sleep...", profile.label());
-                                        let profile = profile.clone();
-                                        std::thread::spawn(move || {
-                                            let label = profile.label().to_owned();
-                                            let outcome =
-                                                crate::host_command::Target::saved(&profile)
-                                                    .and_then(|target| {
-                                                        tokio::runtime::Builder::new_current_thread(
-                                                        )
-                                                        .enable_all()
-                                                        .build()?
-                                                        .block_on(crate::host_command::send(
-                                                            &target,
-                                                            &crate::host_command::Command::Suspend,
-                                                        ))
-                                                    });
-                                            let _ = sender.send(match outcome {
-                                                Ok(reply) if reply.ok => format!(
-                                                    "{label}: {}. Wake it from here later.",
-                                                    reply.message
-                                                ),
-                                                Ok(reply) => {
-                                                    format!("{label} refused: {}", reply.message)
-                                                }
-                                                Err(error) => {
-                                                    format!("Could not reach {label}: {error:#}")
-                                                }
-                                            });
-                                        });
-                                        power = Some(receiver);
-                                        status = asking;
-                                    } else {
-                                        sleep_armed = Some((profile.address.clone(), now));
-                                        status = format!(
-                                            "Click Sleep again within 5 seconds to suspend {}.",
-                                            profile.label()
-                                        );
-                                    }
-                                }
-                            }
-                            if hit(DISCONNECT, x, y)
-                                && let Some(mut process) = child.take()
-                            {
-                                let _ = process.kill();
-                                let _ = process.wait();
-                                progress = None;
-                                if ephemeral.take().is_some() {
-                                    selected = profiles
-                                        .iter()
-                                        .find(|p| {
-                                            selected
-                                                .as_ref()
-                                                .is_some_and(|s| s.address == p.address)
-                                        })
-                                        .cloned();
-                                }
-                                agent_consent.clear();
-                                status = "Disconnected.".into();
-                            }
-                            if settings && child.is_none() {
-                                for tab in 0..SETTINGS_TABS.len() {
-                                    if hit(settings_tab_rect(tab), x, y) {
-                                        settings_tab = tab;
-                                    }
-                                }
-                                for index in 0..3 {
-                                    if hit(pref_rect(settings_tab, index), x, y) {
-                                        stream.cycle(index);
-                                    }
-                                }
-                                if hit(pref_rect(settings_tab, 22), x, y) {
-                                    scroll_direction =
-                                        (scroll_direction + 1) % SCROLL_DIRECTION.len();
-                                }
-                                if hit(pref_rect(settings_tab, 23), x, y) {
-                                    scroll_speed = (scroll_speed + 1) % SCROLL_SPEED.len();
-                                }
-                                if hit(pref_rect(settings_tab, 24), x, y) {
-                                    record_metrics = !record_metrics;
-                                }
-                                if hit(pref_rect(settings_tab, 9), x, y) {
-                                    stream.vsync = !stream.vsync;
-                                }
-                                if hit(pref_rect(settings_tab, 10), x, y) {
-                                    relative_mouse = (relative_mouse + 1) % RELATIVE_MOUSE.len();
-                                }
-                                if hit(pref_rect(settings_tab, 11), x, y) {
-                                    encoder_preset = (encoder_preset + 1) % ENCODER_PRESETS.len();
-                                }
-                                if hit(pref_rect(settings_tab, 12), x, y) {
-                                    overlay_warnings = !overlay_warnings;
-                                }
-                                if hit(pref_rect(settings_tab, 13), x, y) {
-                                    host_display = (host_display + 1) % HOST_DISPLAY.len();
-                                }
-                                if hit(pref_rect(settings_tab, 14), x, y) {
-                                    smooth_pacing = !smooth_pacing;
-                                }
-                                if hit(pref_rect(settings_tab, 15), x, y) {
-                                    gamepad_type = (gamepad_type + 1) % GAMEPAD_TYPES.len();
-                                }
-                                if hit(pref_rect(settings_tab, 16), x, y) {
-                                    microphone = (microphone + 1) % MICROPHONE.len();
-                                }
-                                if hit(pref_rect(settings_tab, 17), x, y) {
-                                    audio_quality = (audio_quality + 1) % AUDIO_QUALITY.len();
-                                }
-                                if hit(pref_rect(settings_tab, 18), x, y) {
-                                    swap_ctrl_cmd = !swap_ctrl_cmd;
-                                }
-                                if hit(pref_rect(settings_tab, 19), x, y) {
-                                    keep_local = (keep_local + 1) % KEEP_LOCAL.len();
-                                }
-                                if hit(pref_rect(settings_tab, 20), x, y) {
-                                    chroma_444 = (chroma_444 + 1) % CHROMA_444.len();
-                                }
-                                if hit(pref_rect(settings_tab, 21), x, y) {
-                                    ten_bit = (ten_bit + 1) % TEN_BIT.len();
-                                }
-                                if hit(pref_rect(settings_tab, 3), x, y) {
-                                    codec = (codec + 1) % CODECS.len();
-                                    if CODECS[codec].1 != "h265" {
-                                        hdr = false;
-                                    }
-                                }
-                                if hit(pref_rect(settings_tab, 4), x, y)
-                                    && cfg!(target_os = "macos")
-                                {
-                                    hdr = !hdr;
-                                    if hdr {
-                                        codec = 2;
-                                    }
-                                }
-                                if hit(pref_rect(settings_tab, 5), x, y) {
-                                    clipboard = !clipboard;
-                                }
-                                if hit(pref_rect(settings_tab, 6), x, y) {
-                                    mute = !mute;
-                                }
-                                if hit(pref_rect(settings_tab, 8), x, y) {
-                                    decoder.toggle();
-                                }
-                                if hit(pref_rect(settings_tab, 7), x, y) {
-                                    let target = selected
-                                        .as_ref()
-                                        .map_or("", |profile| profile.address.as_str());
-                                    agent_consent.click(target, std::time::Instant::now());
-                                    if agent_consent.awaiting_for(target, std::time::Instant::now())
-                                    {
-                                        status = "This host can request signatures with your SSH keys. Click Confirm SSH again to allow this session.".into();
-                                    }
-                                }
-                            }
-                            if hit(HOST_SETTINGS, x, y) && cfg!(target_os = "linux") {
-                                match Command::new(crate::self_exe()?).arg("host-manager").spawn() {
-                                    Ok(mut process) => {
-                                        std::thread::spawn(move || {
-                                            let _ = process.wait();
-                                        });
-                                    }
-                                    Err(error) => {
-                                        status = format!("Could not open host settings: {error}")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if auth_requested && worker.is_none() && approval.is_none() && child.is_none() {
-            auth_requested = false;
-            if let Some(profile) = selected.clone() {
+        Ok(())
+    }
+    fn submit(&mut self) -> Result<()> {
+        if self.auth_requested
+            && self.worker.is_none()
+            && self.approval.is_none()
+            && self.child.is_none()
+        {
+            self.auth_requested = false;
+            if let Some(profile) = self.selected.clone() {
                 let host = profile.address.clone();
                 let result: Result<()> = (|| {
                     let pin = profile.trusted_fingerprint()?;
-                    if mode == AuthMode::Linux && pin.is_none() {
+                    if self.mode == AuthMode::Linux && pin.is_none() {
                         let (sender, receiver) = std::sync::mpsc::channel();
                         std::thread::spawn(move || {
                             let result = tokio::runtime::Builder::new_multi_thread()
@@ -1375,22 +768,22 @@ pub fn run() -> Result<()> {
                                 });
                             let _ = sender.send((host, WorkerResult::Observed(result)));
                         });
-                        worker = Some(receiver);
-                        status =
+                        self.worker = Some(receiver);
+                        self.status =
                             "Reading the host certificate. No password is sent before approval."
                                 .into();
                         return Ok(());
                     }
                     anyhow::ensure!(
-                        !secret.is_empty(),
+                        !self.secret.is_empty(),
                         "enter a password, pairing code, or file path"
                     );
-                    if matches!(mode, AuthMode::Linux | AuthMode::Teleport) {
-                        anyhow::ensure!(!username.trim().is_empty(), "enter your username");
+                    if matches!(self.mode, AuthMode::Linux | AuthMode::Teleport) {
+                        anyhow::ensure!(!self.username.trim().is_empty(), "enter your username");
                     }
-                    let user = username.trim().to_owned();
-                    let credential = Zeroizing::new(std::mem::take(&mut *secret));
-                    let auth_mode = mode;
+                    let user = self.username.trim().to_owned();
+                    let credential = Zeroizing::new(std::mem::take(&mut *self.secret));
+                    let auth_mode = self.mode;
                     let (sender, receiver) = std::sync::mpsc::channel();
                     std::thread::spawn(move || {
                         let result = tokio::runtime::Builder::new_multi_thread()
@@ -1424,20 +817,24 @@ pub fn run() -> Result<()> {
                             WorkerResult::Authenticated(auth_mode == AuthMode::Linux, result),
                         ));
                     });
-                    worker = Some(receiver);
-                    status =
+                    self.worker = Some(receiver);
+                    self.status =
                         "Authenticating. Touch your security key if this host requires it.".into();
                     Ok(())
                 })();
                 if let Err(error) = result {
-                    secret.zeroize();
-                    status = format!("Sign-in blocked: {error}");
+                    self.secret.zeroize();
+                    self.status = format!("Sign-in blocked: {error}");
                 }
             }
         }
-        if connect_requested && worker.is_none() && approval.is_none() && child.is_none() {
-            connect_requested = false;
-            if let Some(profile) = selected.as_ref() {
+        if self.connect_requested
+            && self.worker.is_none()
+            && self.approval.is_none()
+            && self.child.is_none()
+        {
+            self.connect_requested = false;
+            if let Some(profile) = self.selected.as_ref() {
                 if let Some(credential) = &profile.pairing_file {
                     let result: Result<Child> = (|| {
                         profile
@@ -1451,66 +848,67 @@ pub fn run() -> Result<()> {
                             .arg("--pairing-file")
                             .arg(credential)
                             .arg("--codec")
-                            .arg(CODECS[codec].1)
+                            .arg(CODECS[self.codec].1)
                             .arg("--chroma-444")
-                            .arg(CHROMA_444[chroma_444].1)
+                            .arg(CHROMA_444[self.chroma_444].1)
                             .arg("--ten-bit")
-                            .arg(TEN_BIT[ten_bit].1)
+                            .arg(TEN_BIT[self.ten_bit].1)
                             .arg("--relative-mouse")
-                            .arg(RELATIVE_MOUSE[relative_mouse].1)
+                            .arg(RELATIVE_MOUSE[self.relative_mouse].1)
                             .arg("--scroll-direction")
-                            .arg(SCROLL_DIRECTION[scroll_direction].1)
+                            .arg(SCROLL_DIRECTION[self.scroll_direction].1)
                             .arg("--scroll-speed")
-                            .arg(SCROLL_SPEED[scroll_speed].1)
+                            .arg(SCROLL_SPEED[self.scroll_speed].1)
                             .arg("--dynamic-range")
-                            .arg(if hdr { "hdr10" } else { "sdr" });
-                        stream.apply(&mut command);
-                        if !ENCODER_PRESETS[encoder_preset].1.is_empty() {
+                            .arg(if self.hdr { "hdr10" } else { "sdr" });
+                        self.stream.apply(&mut command);
+                        if !ENCODER_PRESETS[self.encoder_preset].1.is_empty() {
                             command
                                 .arg("--encoder-preset")
-                                .arg(ENCODER_PRESETS[encoder_preset].1);
+                                .arg(ENCODER_PRESETS[self.encoder_preset].1);
                         }
-                        if !HOST_DISPLAY[host_display].1.is_empty() {
-                            command.arg(HOST_DISPLAY[host_display].1);
+                        if !HOST_DISPLAY[self.host_display].1.is_empty() {
+                            command.arg(HOST_DISPLAY[self.host_display].1);
                         }
                         command
                             .arg("--gamepad-type")
-                            .arg(GAMEPAD_TYPES[gamepad_type].1);
-                        command.args(MICROPHONE[microphone].1);
-                        command.args(AUDIO_QUALITY[audio_quality].1);
-                        if swap_ctrl_cmd {
+                            .arg(GAMEPAD_TYPES[self.gamepad_type].1);
+                        command.args(MICROPHONE[self.microphone].1);
+                        command.args(AUDIO_QUALITY[self.audio_quality].1);
+                        if self.swap_ctrl_cmd {
                             command.arg("--swap-ctrl-cmd");
                         }
-                        command.args(KEEP_LOCAL[keep_local].1);
-                        decoder.apply(&mut command);
+                        command.args(KEEP_LOCAL[self.keep_local].1);
+                        self.decoder.apply(&mut command);
                         // The session window is titled after the desktop.
                         if !profile.name.trim().is_empty() {
                             command.arg("--title").arg(profile.name.trim());
                         }
                         apply_relay(profile, &mut command)?;
-                        if clipboard {
+                        if self.clipboard {
                             command.arg("--clipboard");
                         }
-                        if mute {
+                        if self.mute {
                             command.arg("--mute");
                         }
-                        if !overlay_warnings {
+                        if !self.overlay_warnings {
                             command.arg("--no-warnings");
                         }
-                        if record_metrics {
+                        if self.record_metrics {
                             command.arg("--record-metrics");
                         }
-                        if smooth_pacing {
+                        if self.smooth_pacing {
                             command.args(["--pacing", "smooth"]);
                         }
                         // A Linux-password sign-in yields a single-use ticket
                         // (kept in the ephemeral directory): retrying it after a
                         // drop can only be rejected, so that session ends and the
                         // user signs in again instead.
-                        let single_use = ephemeral
+                        let single_use = self
+                            .ephemeral
                             .as_ref()
                             .is_some_and(|directory| credential.starts_with(directory.path()));
-                        if agent_consent.enabled_for(&profile.address) {
+                        if self.agent_consent.enabled_for(&profile.address) {
                             command.arg("--forward-ssh-agent");
                         } else if !single_use {
                             // Survive Wi-Fi drops and host restarts. Agent
@@ -1541,709 +939,230 @@ pub fn run() -> Result<()> {
                                     }
                                 }
                             });
-                            progress = Some(receiver);
-                            child = Some(process);
-                            page = Page::Home;
-                            status = "Connecting with the saved host identity...".into();
+                            self.progress = Some(receiver);
+                            self.child = Some(process);
+                            self.page = Page::Home;
+                            self.status = "Connecting with the saved host identity...".into();
                         }
                         Err(error) => {
-                            status = format!("Connection blocked: {error}");
-                            page = Page::Auth;
+                            self.status = format!("Connection blocked: {error}");
+                            self.page = Page::Auth;
                         }
                     }
                 } else {
-                    page = Page::Auth;
-                    focused = 0;
-                    status = "Choose how to sign in. Passwords are never saved.".into();
+                    self.page = Page::Auth;
+                    self.focus = true;
+                    self.status = "Choose how to sign in. Passwords are never saved.".into();
                 }
             } else {
-                status = "Add or select a desktop first.".into();
+                self.status = "Add or select a desktop first.".into();
             }
-        }
-
-        canvas.set_draw_color(Color::RGB(12, 18, 27));
-        canvas.clear();
-        let mouse = events.mouse_state();
-        let (w, h) = canvas.window().size();
-        let scale = (w as f32 / 1040.0).min(h as f32 / 832.0).max(0.001);
-        let pointer = (
-            ((mouse.x() as f32 - (w as f32 - 1040.0 * scale) / 2.0) / scale) as i32,
-            ((mouse.y() as f32 - (h as f32 - 832.0 * scale) / 2.0) / scale) as i32,
-        );
-        let mut ui = Painter {
-            canvas: &mut canvas,
-            textures: &textures,
-            font: &font,
-            pointer,
-        };
-        ui.panel(Rect::new(0, 0, 256, 832), Color::RGB(17, 25, 36))?;
-        ui.text(&title_font, "teleport", 24, 30, 210, INK)?;
-        ui.text(&small_font, "YOUR DESKTOPS", 24, 118, 210, MUTED)?;
-        for (index, profile) in profiles.iter().enumerate().skip(host_offset).take(7) {
-            let rect = Rect::new(16, 146 + (index - host_offset) as i32 * 60, 224, 52);
-            ui.button(
-                rect,
-                "",
-                page == Page::Home && worker.is_none() && approval.is_none(),
-                false,
-            )?;
-            let active = selected
-                .as_ref()
-                .is_some_and(|p| p.address == profile.address);
-            if active {
-                ui.panel(Rect::new(rect.x(), rect.y() + 6, 3, 40), ACCENT)?;
-            }
-            ui.text(&font, profile.label(), 28, rect.y() + 6, 194, INK)?;
-            ui.text(&small_font, &profile.address, 28, rect.y() + 30, 186, MUTED)?;
-            if presence_shown(profile) {
-                ui.presence(
-                    Rect::new(rect.x() + 210, rect.y() + 21, 10, 10),
-                    presence.state(&profile.address),
-                )?;
-            }
-        }
-        if profiles.is_empty() {
-            ui.text(&font, "No desktops yet", 24, 160, 210, INK)?;
-        }
-        ui.button(
-            NEW_HOST,
-            "+ Add desktop",
-            page == Page::Home && child.is_none(),
-            true,
-        )?;
-        if cfg!(target_os = "linux") {
-            ui.button(HOST_SETTINGS, "Host settings", page == Page::Home, false)?;
-        }
-        ui.text(&small_font, "Native. Encrypted.", 24, 780, 210, MUTED)?;
-        ui.text(&title_font, "Your desktops", 284, 30, 700, INK)?;
-        ui.text(
-            &font,
-            "Save an address now. Sign in when you connect.",
-            284,
-            78,
-            700,
-            MUTED,
-        )?;
-        ui.panel(Rect::new(280, 124, 736, 580), Color::RGB(20, 30, 43))?;
-        let caret = started.elapsed().as_millis() % 1000 < 500;
-        if let Some(pending) = &approval {
-            ui.text(&title_font, "Approve this desktop?", 304, 164, 688, INK)?;
-            ui.text(&font, &pending.address, 304, 220, 688, INK)?;
-            ui.text(
-                &small_font,
-                "FIRST CONTACT - SHA-256 HOST FINGERPRINT",
-                304,
-                276,
-                688,
-                ACCENT,
-            )?;
-            ui.text(&font, &pending.fingerprint[..32], 304, 312, 688, INK)?;
-            ui.text(&font, &pending.fingerprint[32..], 304, 344, 688, INK)?;
-            ui.text(
-                &font,
-                "Compare this fingerprint using trusted SSH or the host's screen.",
-                304,
-                400,
-                688,
-                INK,
-            )?;
-            ui.text(
-                &small_font,
-                "An observed certificate alone does not prove who owns this desktop.",
-                304,
-                430,
-                688,
-                MUTED,
-            )?;
-            ui.button(APPROVE, "Approve fingerprint and continue", true, true)?;
-            ui.button(REJECT, "Cancel", true, false)?;
-        } else {
-            match page {
-                Page::Relay => {
-                    ui.text(&title_font, "Relay", 304, 148, 688, INK)?;
-                    if let Some(profile) = &selected {
-                        ui.text(&small_font, profile.label(), 420, 162, 572, MUTED)?;
-                    }
-                    ui.text(&small_font, "RELAY URL", 304, 194, 688, MUTED)?;
-                    ui.field(
-                        RELAY_URL,
-                        &relay_url,
-                        "moqt://relay.example:4444 (empty: no relay)",
-                        focused == 0,
-                        select_all && focused == 0,
-                        caret,
-                    )?;
-                    ui.text(
-                        &small_font,
-                        "RELAY FINGERPRINT (SELF-HOSTED RELAYS)",
-                        304,
-                        274,
-                        688,
-                        MUTED,
-                    )?;
-                    ui.field(
-                        RELAY_PIN,
-                        &relay_pin,
-                        "Printed by teleport relay; empty for a provider relay",
-                        focused == 1,
-                        select_all && focused == 1,
-                        caret,
-                    )?;
-                    ui.text(&small_font, "RELAY KEY", 304, 354, 688, MUTED)?;
-                    let has_key = selected
-                        .as_ref()
-                        .and_then(|p| p.relay.as_ref())
-                        .is_some_and(|r| r.key_file.is_some());
-                    let masked = "*".repeat(relay_key.chars().count().min(256));
-                    ui.field(
-                        RELAY_KEY,
-                        &masked,
-                        if has_key && relay_forget_key {
-                            "Saved key will be removed"
-                        } else if has_key {
-                            "Saved key kept (type to replace)"
-                        } else {
-                            "Relay access key (if the relay has one)"
-                        },
-                        focused == 2,
-                        select_all && focused == 2,
-                        caret,
-                    )?;
-                    if has_key {
-                        ui.button(
-                            FORGET_KEY,
-                            if relay_forget_key {
-                                "Keep saved key"
-                            } else {
-                                "Forget saved key"
-                            },
-                            true,
-                            false,
-                        )?;
-                    }
-                    ui.text(&small_font, "CONNECT", 304, 434, 688, MUTED)?;
-                    for (index, (value, label)) in [
-                        (crate::relay::Route::Auto, "Direct, then relay"),
-                        (crate::relay::Route::Direct, "Direct only"),
-                        (crate::relay::Route::Relay, "Relay only"),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        ui.button(route_rect(index), label, true, relay_route == value)?;
-                    }
-                    ui.button(SAVE_RELAY, "Save relay settings", true, true)?;
-                    ui.button(CANCEL_RELAY, "Cancel", true, false)?;
-                    ui.text(
-                        &small_font,
-                        "Relayed sessions are end-to-end encrypted and verify this desktop's pinned identity.",
-                        304,
-                        584,
-                        688,
-                        MUTED,
-                    )?;
-                    ui.text(
-                        &small_font,
-                        "The key is saved in a private file. Clear the URL and save to remove the relay.",
-                        304,
-                        606,
-                        688,
-                        MUTED,
-                    )?;
-                }
-                Page::Add => {
-                    ui.text(&title_font, "Add desktop", 304, 148, 688, INK)?;
-                    ui.text(&small_font, "NAME", 304, 194, 688, MUTED)?;
-                    ui.field(
-                        NAME,
-                        &name,
-                        "My Linux desktop",
-                        focused == 0,
-                        select_all && focused == 0,
-                        caret,
-                    )?;
-                    ui.text(&small_font, "ADDRESS", 304, 274, 688, MUTED)?;
-                    ui.field(
-                        ADDRESS,
-                        &address,
-                        "desktop.local:4443",
-                        focused == 1,
-                        select_all && focused == 1,
-                        caret,
-                    )?;
-                    ui.button(SAVE, "Save desktop", true, true)?;
-                    ui.button(CANCEL_ADD, "Cancel", true, false)?;
-                    ui.text(
-                        &font,
-                        "No password or pairing code is needed to save a desktop.",
-                        304,
-                        470,
-                        688,
-                        MUTED,
-                    )?;
-                }
-                Page::Auth => {
-                    ui.text(&title_font, "Sign in to your desktop", 304, 148, 688, INK)?;
-                    if let Some(profile) = &selected {
-                        ui.text(&small_font, &profile.address, 304, 192, 688, MUTED)?;
-                    }
-                    for (index, (value, label)) in [
-                        (AuthMode::Linux, "Linux account"),
-                        (AuthMode::Teleport, "Teleport account"),
-                        (AuthMode::Code, "Pairing code"),
-                        (AuthMode::File, "Pairing file"),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        ui.button(mode_rect(index), label, worker.is_none(), mode == value)?;
-                    }
-                    if matches!(mode, AuthMode::Linux | AuthMode::Teleport) {
-                        ui.text(&small_font, "USERNAME", 304, 274, 688, MUTED)?;
-                        ui.field(
-                            USERNAME,
-                            &username,
-                            if mode == AuthMode::Linux {
-                                "Linux username, for example ej"
-                            } else {
-                                "Teleport username"
-                            },
-                            focused == 0,
-                            select_all && focused == 0,
-                            caret,
-                        )?;
-                    } else {
-                        ui.text(
-                            &font,
-                            if mode == AuthMode::Code {
-                                "Enter the six-digit code displayed by the host."
-                            } else {
-                                "Choose a private pairing file from a trusted source."
-                            },
-                            304,
-                            310,
-                            688,
-                            MUTED,
-                        )?;
-                    }
-                    let masked = "*".repeat(secret.chars().count().min(256));
-                    ui.field(
-                        SECRET,
-                        if matches!(mode, AuthMode::Linux | AuthMode::Teleport) {
-                            &masked
-                        } else {
-                            &secret
-                        },
-                        match mode {
-                            AuthMode::Linux => "Current Linux password",
-                            AuthMode::Teleport => "Teleport password",
-                            AuthMode::Code => "Six-digit pairing code",
-                            AuthMode::File => "Path to pairing file",
-                        },
-                        focused == 1,
-                        select_all && focused == 1,
-                        caret,
-                    )?;
-                    ui.button(
-                        AUTH,
-                        if worker.is_some() {
-                            "Please wait..."
-                        } else {
-                            "Continue"
-                        },
-                        worker.is_none(),
-                        true,
-                    )?;
-                    ui.button(CANCEL_AUTH, "Cancel", worker.is_none(), false)?;
-                    ui.text(&small_font,if mode==AuthMode::Linux{"Linux login is session-only. We remember the desktop, never the password."}else{"Successful pairing saves device access. Your password is never stored."},304,550,688,MUTED)?;
-                }
-                Page::Home => {
-                    ui.text(
-                        &title_font,
-                        selected
-                            .as_ref()
-                            .map_or("Ready when you are", |p| p.label()),
-                        304,
-                        156,
-                        688,
-                        INK,
-                    )?;
-                    let subtitle = match &selected {
-                        None => "Add your first desktop to get started.".to_owned(),
-                        Some(p) if presence_shown(p) => format!(
-                            "{}   ·   {}",
-                            p.address,
-                            match presence.state(&p.address) {
-                                crate::presence::State::Online => "Online via relay",
-                                crate::presence::State::Offline if wakeable(p) => {
-                                    "Asleep or off · Wake available"
-                                }
-                                crate::presence::State::Offline => "Offline",
-                                crate::presence::State::Unknown => "Status unknown",
-                            }
-                        ),
-                        Some(p) => p.address.clone(),
-                    };
-                    ui.text(&font, &subtitle, 304, 212, 688, MUTED)?;
-                    if !settings && let Some(wake) = selected.as_ref().and_then(|p| p.wake.as_ref())
-                    {
-                        let idle = power.is_none() && child.is_none();
-                        ui.button(WAKE, "Wake", idle && wake.mac().is_some(), false)?;
-                        ui.button(SLEEP, "Sleep", idle && wake.suspend, false)?;
-                        ui.text(&small_font, &wake.summary(), 304, 446, 688, MUTED)?;
-                        if !wake.suspend {
-                            ui.text(
-                                &small_font,
-                                "Sleep needs the host's --allow-suspend (NixOS allowSuspend).",
-                                304,
-                                466,
-                                688,
-                                MUTED,
-                            )?;
-                        }
-                    }
-                    ui.button(
-                        CONNECT,
-                        if child.is_some() {
-                            "Session running"
-                        } else {
-                            "Connect"
-                        },
-                        selected.is_some() && child.is_none() && worker.is_none(),
-                        true,
-                    )?;
-                    ui.button(DISCONNECT, "Disconnect", child.is_some(), false)?;
-                    ui.button(
-                        SETTINGS,
-                        if settings {
-                            "Hide settings"
-                        } else {
-                            "Connection settings"
-                        },
-                        true,
-                        false,
-                    )?;
-                    ui.button(
-                        SIGN_IN,
-                        "Sign in again",
-                        selected.is_some() && child.is_none(),
-                        false,
-                    )?;
-                    ui.button(
-                        RELAY,
-                        if selected.as_ref().is_some_and(|p| p.relay.is_some()) {
-                            "Relay: on"
-                        } else {
-                            "Relay"
-                        },
-                        selected.is_some() && child.is_none(),
-                        false,
-                    )?;
-                    if settings {
-                        ui.text(
-                            &small_font,
-                            "STREAM SETTINGS · Match follows this window and display. VSync on stops tearing on fixed-refresh screens.",
-                            304,
-                            PREF_CAPTION_Y,
-                            688,
-                            MUTED,
-                        )?;
-                        let [resolution_label, frame_rate_label, quality_label] = stream.labels();
-                        let labels: [&str; PREF_BUTTONS] = [
-                            resolution_label,
-                            frame_rate_label,
-                            quality_label,
-                            CODECS[codec].0,
-                            if hdr { "HDR preview" } else { "SDR" },
-                            if clipboard {
-                                "Clipboard on"
-                            } else {
-                                "Clipboard off"
-                            },
-                            if mute { "Audio muted" } else { "Audio on" },
-                            if agent_consent.enabled_for(
-                                selected
-                                    .as_ref()
-                                    .map_or("", |profile| profile.address.as_str()),
-                            ) {
-                                "SSH agent on"
-                            } else if agent_consent.awaiting_for(
-                                selected
-                                    .as_ref()
-                                    .map_or("", |profile| profile.address.as_str()),
-                                std::time::Instant::now(),
-                            ) {
-                                "Confirm SSH"
-                            } else {
-                                "SSH agent off"
-                            },
-                            decoder.label(),
-                            if stream.vsync {
-                                "VSync on"
-                            } else {
-                                "VSync off (VRR)"
-                            },
-                            RELATIVE_MOUSE[relative_mouse].0,
-                            ENCODER_PRESETS[encoder_preset].0,
-                            if overlay_warnings {
-                                "Warnings on"
-                            } else {
-                                "Warnings off"
-                            },
-                            HOST_DISPLAY[host_display].0,
-                            if smooth_pacing {
-                                "Pacing: smooth"
-                            } else {
-                                "Pacing: lowest latency"
-                            },
-                            GAMEPAD_TYPES[gamepad_type].0,
-                            MICROPHONE[microphone].0,
-                            AUDIO_QUALITY[audio_quality].0,
-                            if swap_ctrl_cmd {
-                                "Ctrl/Cmd swapped"
-                            } else {
-                                "Ctrl/Cmd as is"
-                            },
-                            KEEP_LOCAL[keep_local].0,
-                            CHROMA_444[chroma_444].0,
-                            TEN_BIT[ten_bit].0,
-                            SCROLL_DIRECTION[scroll_direction].0,
-                            SCROLL_SPEED[scroll_speed].0,
-                            if record_metrics {
-                                "Metrics: recording"
-                            } else {
-                                "Metrics off"
-                            },
-                        ];
-                        for (tab, (name, _)) in SETTINGS_TABS.iter().enumerate() {
-                            ui.button(
-                                settings_tab_rect(tab),
-                                name,
-                                child.is_none(),
-                                tab == settings_tab,
-                            )?;
-                        }
-                        for (index, label) in labels.into_iter().enumerate() {
-                            if let Some(rect) = setting_rect(settings_tab, index) {
-                                ui.button(
-                                    rect,
-                                    label,
-                                    child.is_none() && (index != 4 || cfg!(target_os = "macos")),
-                                    false,
-                                )?;
-                            }
-                        }
-                    } else {
-                        ui.text(
-                            &font,
-                            "Your connection stays native and encrypted.",
-                            304,
-                            438,
-                            688,
-                            MUTED,
-                        )?;
-                        ui.text(&small_font,"Resolution, video quality, clipboard and SSH sharing are in Connection settings.",304,474,688,MUTED)?;
-                    }
-                }
-            }
-        }
-        ui.panel(Rect::new(280, STATUS_Y, 736, 70), Color::RGB(17, 37, 44))?;
-        let surface = small_font.render(&status).blended_wrapped(INK, 688)?;
-        let texture = textures.create_texture_from_surface(&surface)?;
-        let height = surface.height().min(54);
-        ui.canvas
-            .copy(
-                &texture,
-                Some(Rect::new(0, 0, surface.width(), height)),
-                Rect::new(304, 726, surface.width(), height),
-            )
-            .map_err(anyhow::Error::msg)?;
-        canvas.present();
-        // Queued input preceding the first actual presentation cannot consent.
-        if let Some(pending) = approval.as_mut() {
-            pending.presented = true;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    secret.zeroize();
-    if ephemeral.is_some()
-        && let Some(mut process) = child.take()
-    {
-        let _ = process.kill();
-        let _ = process.wait();
-    }
-    Ok(())
-}
-const INK: Color = Color::RGB(231, 240, 246);
-const MUTED: Color = Color::RGB(146, 166, 185);
-const ACCENT: Color = Color::RGB(91, 223, 201);
-const ONLINE: Color = Color::RGB(98, 214, 120);
-const OFFLINE: Color = Color::RGB(96, 108, 124);
-
-fn hit(rect: Rect, x: i32, y: i32) -> bool {
-    rect.contains_point((x, y))
-}
-fn shortcut(modifiers: sdl2::keyboard::Mod) -> bool {
-    modifiers.intersects(
-        sdl2::keyboard::Mod::LCTRLMOD
-            | sdl2::keyboard::Mod::RCTRLMOD
-            | sdl2::keyboard::Mod::LGUIMOD
-            | sdl2::keyboard::Mod::RGUIMOD,
-    )
-}
-
-struct Painter<'a, 'ttf> {
-    canvas: &'a mut sdl2::render::Canvas<sdl2::video::Window>,
-    textures: &'a sdl2::render::TextureCreator<sdl2::video::WindowContext>,
-    font: &'a sdl2::ttf::Font<'ttf, 'static>,
-    pointer: (i32, i32),
-}
-
-impl Painter<'_, '_> {
-    fn panel(&mut self, rect: Rect, color: Color) -> Result<()> {
-        self.canvas.set_draw_color(color);
-        self.canvas.fill_rect(rect).map_err(anyhow::Error::msg)
-    }
-
-    fn text(
-        &mut self,
-        font: &sdl2::ttf::Font<'_, '_>,
-        text: &str,
-        x: i32,
-        y: i32,
-        max_width: u32,
-        color: Color,
-    ) -> Result<()> {
-        if text.is_empty() {
-            return Ok(());
-        }
-        let mut visible = text.to_owned();
-        if font.size_of(&visible)?.0 > max_width {
-            while !visible.is_empty() && font.size_of(&format!("{visible}…"))?.0 > max_width {
-                visible.pop();
-            }
-            visible.push('…');
-        }
-        let surface = font.render(&visible).blended(color)?;
-        let texture = self.textures.create_texture_from_surface(&surface)?;
-        self.canvas
-            .copy(
-                &texture,
-                None,
-                Rect::new(x, y, surface.width(), surface.height()),
-            )
-            .map_err(anyhow::Error::msg)
-    }
-
-    /// Online: filled accent; offline: filled grey; unknown: outline only.
-    fn presence(&mut self, rect: Rect, state: crate::presence::State) -> Result<()> {
-        match state {
-            crate::presence::State::Online => self.panel(rect, ONLINE),
-            crate::presence::State::Offline => self.panel(rect, OFFLINE),
-            crate::presence::State::Unknown => {
-                self.canvas.set_draw_color(MUTED);
-                self.canvas.draw_rect(rect).map_err(anyhow::Error::msg)
-            }
-        }
-    }
-
-    fn button(&mut self, rect: Rect, text: &str, enabled: bool, primary: bool) -> Result<()> {
-        let hovered = enabled && rect.contains_point(self.pointer);
-        let color = if !enabled {
-            Color::RGB(30, 40, 52)
-        } else if primary {
-            if hovered {
-                Color::RGB(109, 239, 217)
-            } else {
-                ACCENT
-            }
-        } else if hovered {
-            Color::RGB(51, 70, 89)
-        } else {
-            Color::RGB(34, 49, 66)
-        };
-        self.panel(rect, color)?;
-        let ink = if !enabled {
-            MUTED
-        } else if primary {
-            Color::RGB(12, 36, 39)
-        } else {
-            INK
-        };
-        let width = self
-            .font
-            .size_of(text)?
-            .0
-            .min(rect.width().saturating_sub(24));
-        self.text(
-            self.font,
-            text,
-            rect.x() + ((rect.width() - width) / 2) as i32,
-            rect.y() + ((rect.height() as i32 - self.font.height()) / 2),
-            rect.width().saturating_sub(24),
-            ink,
-        )
-    }
-
-    fn field(
-        &mut self,
-        rect: Rect,
-        value: &str,
-        placeholder: &str,
-        focused: bool,
-        selected: bool,
-        caret: bool,
-    ) -> Result<()> {
-        self.panel(rect, Color::RGB(10, 19, 29))?;
-        self.canvas.set_draw_color(if focused {
-            ACCENT
-        } else {
-            Color::RGB(51, 68, 85)
-        });
-        self.canvas.draw_rect(rect).map_err(anyhow::Error::msg)?;
-        if selected {
-            self.panel(
-                Rect::new(
-                    rect.x() + 10,
-                    rect.y() + 8,
-                    rect.width() - 20,
-                    rect.height() - 16,
-                ),
-                Color::RGB(37, 85, 105),
-            )?;
-        }
-        let mut visible = value.to_owned();
-        while !visible.is_empty() && self.font.size_of(&visible)?.0 > rect.width() - 32 {
-            visible.remove(0);
-        }
-        self.text(
-            self.font,
-            if value.is_empty() {
-                placeholder
-            } else {
-                &visible
-            },
-            rect.x() + 12,
-            rect.y() + ((rect.height() as i32 - self.font.height()) / 2),
-            rect.width() - 24,
-            if value.is_empty() { MUTED } else { INK },
-        )?;
-        if focused && caret {
-            let width = self.font.size_of(&visible)?.0;
-            self.panel(
-                Rect::new(
-                    rect.x() + 12 + width as i32,
-                    rect.y() + 10,
-                    2,
-                    rect.height() - 20,
-                ),
-                ACCENT,
-            )?;
         }
         Ok(())
     }
+    fn save_relay(&mut self) {
+        if let Some(target) = self.selected.as_ref().map(|p| p.address.clone()) {
+            let update = if self.relay_url.trim().is_empty() {
+                None
+            } else {
+                Some(crate::profiles::RelayUpdate {
+                    url: self.relay_url.trim().to_owned(),
+                    fingerprint: Some(self.relay_pin.trim().to_owned()),
+                    key: if self.relay_key.trim().is_empty() {
+                        if self.relay_forget_key {
+                            crate::profiles::RelayKey::Clear
+                        } else {
+                            crate::profiles::RelayKey::Keep
+                        }
+                    } else {
+                        crate::profiles::RelayKey::Set(Zeroizing::new(std::mem::take(
+                            &mut *self.relay_key,
+                        )))
+                    },
+                    route: self.relay_route,
+                })
+            };
+            let removing = update.is_none();
+            match crate::profiles::set_relay(&target, update, &mut self.profiles) {
+                Ok(profile) => {
+                    self.selected = Some(profile);
+                    self.page = Page::Home;
+                    self.status = if removing {
+                        "Relay removed. This desktop connects directly.".into()
+                    } else {
+                        "Relay settings saved. The relay key is stored in a private file.".into()
+                    };
+                }
+                Err(error) => self.status = format!("Could not save relay settings: {error:#}"),
+            }
+            self.relay_key.zeroize();
+        }
+    }
+    fn approve(&mut self) {
+        let Some(pending) = self.approval.as_ref() else {
+            return;
+        };
+        let host = pending.address.clone();
+        let pin = pending.fingerprint.clone();
+        match crate::profiles::approve_fingerprint(&host, &pin, &mut self.profiles) {
+            Ok(profile) => {
+                self.selected = Some(profile);
+                let mut pending = self.approval.take().unwrap();
+                if let Some(mut pairing) = pending.pairing.take() {
+                    match authenticated_profile(
+                        &host,
+                        &pairing,
+                        false,
+                        &mut self.profiles,
+                        &mut self.ephemeral,
+                    ) {
+                        Ok(profile) => {
+                            self.selected = Some(profile);
+                            self.page = Page::Home;
+                            self.connect_requested = true;
+                        }
+                        Err(error) => self.status = format!("Could not save access: {error}"),
+                    }
+                    pairing.zeroize_secrets();
+                } else {
+                    self.auth_requested = true;
+                }
+            }
+            Err(error) => {
+                self.approval = None;
+                self.secret.zeroize();
+                self.status = format!("Connection blocked: {error}");
+            }
+        }
+    }
+    fn open_relay(&mut self) {
+        if let Some(profile) = &self.selected {
+            let saved = profile.relay.as_ref();
+            self.relay_url = saved.map_or_else(String::new, |r| r.url.clone());
+            self.relay_pin = saved
+                .and_then(|r| r.fingerprint.clone())
+                .unwrap_or_default();
+            self.relay_key.zeroize();
+            self.relay_route = saved.map_or(crate::relay::Route::Auto, |r| r.route);
+            self.relay_forget_key = false;
+            self.page = Page::Relay;
+            self.focus = true;
+        }
+    }
+    fn disconnect(&mut self) {
+        if let Some(mut process) = self.child.take() {
+            let _ = process.kill();
+            let _ = process.wait();
+            self.progress = None;
+            if self.ephemeral.take().is_some() {
+                self.selected = self
+                    .profiles
+                    .iter()
+                    .find(|p| {
+                        self.selected
+                            .as_ref()
+                            .is_some_and(|s| s.address == p.address)
+                    })
+                    .cloned();
+            }
+            self.agent_consent.clear();
+            self.status = "Disconnected.".into();
+        }
+    }
+    fn power(&mut self, suspend: bool) {
+        if self.power.is_none()
+            && self.child.is_none()
+            && let Some(profile) = self.selected.clone()
+            && let Some(wake) = profile.wake.clone()
+        {
+            if !suspend && wake.mac().is_some() {
+                self.sleep_armed = None;
+                let (sender, receiver) = std::sync::mpsc::channel();
+
+                let all = self.profiles.clone();
+                std::thread::spawn(move || {
+                    let label = profile.label().to_owned();
+                    let report = |text: String| {
+                        let _ = sender.send(text);
+                    };
+                    let outcome = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(anyhow::Error::from)
+                        .and_then(|runtime| {
+                            runtime.block_on(crate::wake::wake_saved(
+                                profile,
+                                all,
+                                std::time::Duration::from_secs(120),
+                                report,
+                            ))
+                        });
+                    let _ = sender.send(match outcome {
+                                            Ok(true) => format!("{label} is awake. Connect when ready."),
+                                            Ok(false) => format!("{label} did not answer within 2 minutes. Check Wake-on-LAN in its firmware and network card ({}).", crate::docs::page("wake-and-unattended.md")),
+                                            Err(error) => format!("Could not wake {label}: {error:#}"),
+                                        });
+                });
+                self.power = Some(receiver);
+                self.status = "Sending Wake-on-LAN...".into();
+            } else if suspend && wake.suspend {
+                let now = std::time::Instant::now();
+                let confirmed = self.sleep_armed.take().is_some_and(|(target, at)| {
+                    target == profile.address
+                        && now.duration_since(at) < std::time::Duration::from_secs(5)
+                });
+                if confirmed {
+                    let (sender, receiver) = std::sync::mpsc::channel();
+                    let asking = format!("Asking {} to sleep...", profile.label());
+
+                    std::thread::spawn(move || {
+                        let label = profile.label().to_owned();
+                        let outcome =
+                            crate::host_command::Target::saved(&profile).and_then(|target| {
+                                tokio::runtime::Builder::new_current_thread()
+                                    .enable_all()
+                                    .build()?
+                                    .block_on(crate::host_command::send(
+                                        &target,
+                                        &crate::host_command::Command::Suspend,
+                                    ))
+                            });
+                        let _ = sender.send(match outcome {
+                            Ok(reply) if reply.ok => {
+                                format!("{label}: {}. Wake it from here later.", reply.message)
+                            }
+                            Ok(reply) => {
+                                format!("{label} refused: {}", reply.message)
+                            }
+                            Err(error) => {
+                                format!("Could not reach {label}: {error:#}")
+                            }
+                        });
+                    });
+                    self.power = Some(receiver);
+                    self.status = asking;
+                } else {
+                    self.sleep_armed = Some((profile.address.clone(), now));
+                    self.status = format!(
+                        "Click Sleep again within 5 seconds to suspend {}.",
+                        profile.label()
+                    );
+                }
+            }
+        }
+    }
 }
 
+impl Drop for Launcher {
+    fn drop(&mut self) {
+        if self.ephemeral.is_some() {
+            self.disconnect();
+        }
+    }
+}
+pub fn run() -> Result<()> {
+    view::run(Launcher::new(crate::profiles::load()?))
+}
 fn append_code(code: &mut String, text: &str) {
     // Do not silently convert arbitrary clipboard text into a valid code.
     if text
@@ -2429,11 +1348,7 @@ mod tests {
         assert!(approval.accepts_click(1));
         assert!(!approval.accepts_click(2));
         assert!(!approval.accepts_click(3));
-        let submit = sdl2::rect::Rect::new(304, 460, 448, 44);
-        assert!(!super::approval_confirm_rect().has_intersection(submit));
-        assert!(!super::approval_confirm_rect().contains_point((500, 480)));
     }
-
     #[test]
     fn ssh_consent_and_pending_confirmation_are_bound_to_exact_address() {
         let mut consent = super::AgentConsent::default();
@@ -2494,41 +1409,16 @@ mod tests {
         assert!(!path.exists());
         Ok(())
     }
-    #[test]
-    fn every_setting_is_on_one_tab_above_the_status_panel() {
-        use super::{SETTINGS_TABS, setting_rect, settings_tab_rect};
-        let mut seen = vec![0; super::PREF_BUTTONS];
-        for (tab, (_, settings)) in SETTINGS_TABS.iter().enumerate() {
-            // Three rows of three at most: the third ends at y 624.
-            assert!(settings.len() <= 9, "tab {tab} is crowded");
-            let tab_rect = settings_tab_rect(tab);
-            assert!(tab_rect.right() <= 1016);
-            for &index in *settings {
-                seen[index] += 1;
-                let rect = setting_rect(tab, index).unwrap();
-                // Below the tabs, above the status panel (y 716), on screen.
-                assert!(rect.y() > tab_rect.bottom() && rect.bottom() < 716);
-                assert!(rect.right() <= 1016);
-                for &other in *settings {
-                    if other != index {
-                        assert!(!rect.has_intersection(setting_rect(tab, other).unwrap()));
-                    }
-                }
-            }
-        }
-        assert!(seen.iter().all(|&count| count == 1), "{seen:?}");
-    }
 
     #[test]
-    fn hit_testing_excludes_margins_and_adjacent_controls() {
-        let button = sdl2::rect::Rect::new(304, 272, 448, 44);
-        assert!(super::hit(button, 304, 272));
-        assert!(super::hit(button, 751, 315));
-        assert!(!super::hit(button, 303, 272));
-        assert!(!super::hit(button, 752, 272));
-        assert!(!super::hit(button, 304, 316));
+    fn every_setting_is_on_one_tab() {
+        let mut indices = super::SETTINGS_TABS
+            .iter()
+            .flat_map(|(_, tab)| tab.iter().copied())
+            .collect::<Vec<_>>();
+        indices.sort_unstable();
+        assert_eq!(indices, (0..25).collect::<Vec<_>>());
     }
-
     #[test]
     fn code_entry_is_bounded_and_normalizes_separators() {
         let mut code = String::new();

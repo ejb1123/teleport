@@ -17,8 +17,8 @@ route's), and whether Wake-on-LAN by magic packet is armed there (`ethtool`
 desktop's profile (`wake` in `profiles.json`), but only for the saved
 desktop whose pin matches the identity the session authenticated.
 
-The launcher then shows an offline desktop as **Asleep or off · Wake
-available**, with **Wake** and **Sleep** buttons and the Wake-on-LAN state.
+The launcher offers **Wake** for an offline desktop with a saved network card.
+Open **•••** to see Wake-on-LAN status and the available power controls.
 **Wake**:
 
 1. sends the magic packet (102 bytes: six `0xff`, then the MAC sixteen

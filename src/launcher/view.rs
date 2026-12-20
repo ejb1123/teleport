@@ -1,0 +1,1217 @@
+use super::*;
+use crate::presence::State;
+use egui::{
+    Align2, Button, Color32, FontId, Rect, RichText, Sense, Stroke, TextEdit, Ui, pos2, vec2,
+};
+use egui_software_backend::{App, SoftwareBackend, SoftwareBackendAppConfiguration};
+const BLUE: Color32 = Color32::from_rgb(36, 99, 232);
+const WIDTH: f32 = 640.;
+const ROW: f32 = 82.;
+const HEADER: f32 = 56.;
+const FOOT: f32 = 62.;
+
+pub(super) fn run(mut launcher: Launcher) -> Result<()> {
+    let height = launcher.height();
+    launcher.last_height = height;
+    let mut app = Some(launcher);
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("Teleport")
+        .with_inner_size([WIDTH, height])
+        .with_min_inner_size([600., 260.])
+        .with_icon(egui::IconData {
+            rgba: crate::windowing::ICON_RGBA.to_vec(),
+            width: 64,
+            height: 64,
+        });
+    let config = SoftwareBackendAppConfiguration::new().viewport_builder(viewport);
+    egui_software_backend::run_app_with_software_backend(config, move |ctx| {
+        configure(&ctx, crate::appearance::dark_mode());
+        // This backend redraws immediately for delayed repaint requests. Use
+        // a timer for asynchronous session and presence updates instead.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut interval = None;
+            loop {
+                let update = match interval {
+                    None => rx.recv().ok(),
+                    Some(delay) => match rx.recv_timeout(delay) {
+                        Ok(next) => Some(next),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            ctx.request_repaint();
+                            continue;
+                        }
+                    },
+                };
+                let Some(next) = update else {
+                    break;
+                };
+                interval = next;
+            }
+        });
+        Desktop {
+            launcher: app.take().expect("one launcher window"),
+            timer: tx,
+            interval: None,
+        }
+    })
+    .map_err(|error| anyhow::anyhow!("Could not open Teleport: {error:?}"))
+}
+
+fn configure(ctx: &egui::Context, dark: bool) {
+    ctx.set_theme(if dark {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    });
+    ctx.global_style_mut(|style| {
+        let v = &mut style.visuals;
+        v.panel_fill = if dark {
+            Color32::from_rgb(31, 32, 36)
+        } else {
+            Color32::WHITE
+        };
+        v.override_text_color = Some(if dark {
+            Color32::from_gray(242)
+        } else {
+            Color32::from_rgb(33, 35, 42)
+        });
+        v.text_cursor.blink = false;
+        v.selection.bg_fill = BLUE;
+        v.selection.stroke = Stroke::new(1_f32, BLUE);
+        v.widgets.inactive.bg_fill = if dark {
+            Color32::from_gray(53)
+        } else {
+            Color32::from_rgb(242, 244, 248)
+        };
+        v.widgets.inactive.weak_bg_fill = v.widgets.inactive.bg_fill;
+        v.widgets.inactive.bg_stroke = Stroke::new(
+            1_f32,
+            if dark {
+                Color32::from_gray(98)
+            } else {
+                Color32::from_gray(198)
+            },
+        );
+        v.widgets.hovered.expansion = 0.;
+        v.widgets.active.expansion = 0.;
+        style.spacing.interact_size.y = 32.;
+        style.spacing.button_padding = vec2(12., 6.);
+        style
+            .text_styles
+            .insert(egui::TextStyle::Button, FontId::proportional(15.));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, FontId::proportional(15.));
+    });
+}
+fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect::from_min_size(pos2(x, y), vec2(w, h))
+}
+fn muted(ui: &Ui) -> Color32 {
+    if ui.visuals().dark_mode {
+        Color32::from_gray(184)
+    } else {
+        Color32::from_rgb(96, 101, 113)
+    }
+}
+fn line(ui: &Ui, y: f32, inset: f32) {
+    ui.painter().hline(
+        inset..=ui.max_rect().right() - inset,
+        y,
+        Stroke::new(
+            1_f32,
+            if ui.visuals().dark_mode {
+                Color32::from_gray(66)
+            } else {
+                Color32::from_gray(230)
+            },
+        ),
+    );
+}
+fn text(ui: &Ui, x: f32, y: f32, label: &str, size: f32, color: Color32) {
+    ui.painter().text(
+        pos2(x, y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(size),
+        color,
+    );
+}
+fn button(ui: &mut Ui, r: Rect, label: &str, primary: bool) -> egui::Response {
+    let b = if primary {
+        Button::new(RichText::new(label).color(Color32::WHITE)).fill(BLUE)
+    } else {
+        Button::new(label)
+    };
+    ui.place(
+        r,
+        b.min_size(r.size()).stroke(Stroke::NONE).corner_radius(7),
+    )
+}
+fn field(
+    ui: &mut Ui,
+    y: f32,
+    label: &str,
+    hint: &str,
+    value: &mut String,
+    secret: bool,
+    focus: bool,
+) {
+    text(ui, 24., y - 16., label, 14., muted(ui));
+    let r = rect(24., y, ui.max_rect().width() - 48., 40.);
+    let edit = TextEdit::singleline(value)
+        .hint_text(hint)
+        .password(secret)
+        .id_salt(label)
+        .margin(vec2(10., 10.))
+        .min_size(r.size())
+        .desired_width(r.width() - 20.);
+    let response = ui.place(r, edit);
+    if focus {
+        response.request_focus();
+    }
+    if secret && let Some(mut state) = TextEdit::load_state(ui.ctx(), response.id) {
+        // Never make a password from an earlier sign-in available via Undo.
+        state.clear_undoer();
+        state.store(ui.ctx(), response.id);
+    }
+    if !(response.has_focus() || focus) {
+        ui.painter().rect_stroke(
+            r,
+            5,
+            Stroke::new(
+                1_f32,
+                if ui.visuals().dark_mode {
+                    Color32::from_gray(100)
+                } else {
+                    Color32::from_gray(199)
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+    } else {
+        ui.painter()
+            .rect_stroke(r, 5, Stroke::new(2_f32, BLUE), egui::StrokeKind::Inside);
+    }
+}
+
+struct Desktop {
+    launcher: Launcher,
+    timer: std::sync::mpsc::Sender<Option<Duration>>,
+    interval: Option<Duration>,
+}
+impl App for Desktop {
+    fn ui(&mut self, ui: &mut Ui, _: &mut SoftwareBackend) {
+        let app = &mut self.launcher;
+        let old = (
+            app.page,
+            app.approval.is_some(),
+            app.child.is_some(),
+            app.worker.is_some(),
+        );
+        if let Err(err) = app.poll() {
+            app.status = err.to_string();
+        }
+        app.draw(ui);
+        if let Err(err) = app.submit() {
+            app.status = err.to_string();
+        }
+        if old
+            != (
+                app.page,
+                app.approval.is_some(),
+                app.child.is_some(),
+                app.worker.is_some(),
+            )
+        {
+            ui.ctx().request_repaint();
+        }
+        let interval = if app.worker.is_some() || app.power.is_some() {
+            Some(Duration::from_millis(100))
+        } else if app.child.is_some() {
+            Some(Duration::from_millis(500))
+        } else if app.profiles.iter().any(presence_shown) || app.agent_consent.pending.is_some() {
+            Some(Duration::from_secs(1))
+        } else {
+            None
+        };
+        if interval != self.interval {
+            self.interval = interval;
+            let _ = self.timer.send(interval);
+        }
+    }
+}
+
+impl Launcher {
+    fn height(&self) -> f32 {
+        if self.approval.is_some() {
+            return 432.;
+        }
+        match self.page {
+            Page::Home => HEADER + FOOT + ROW * self.profiles.len().clamp(2, 7) as f32,
+            Page::Add => 350.,
+            Page::Auth => 432.,
+            Page::Relay => 516.,
+            Page::Settings => 566.,
+        }
+    }
+    fn draw(&mut self, root: &mut Ui) {
+        let height = self.height();
+        if height != self.last_height {
+            root.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::MinInnerSize(vec2(
+                    600.,
+                    if self.approval.is_some() || self.page == Page::Auth {
+                        420.
+                    } else {
+                        260.
+                    },
+                )));
+            root.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(
+                    root.max_rect().width(),
+                    height,
+                )));
+            self.last_height = height;
+        }
+        if root.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::WindowFocused(true)))
+        }) {
+            configure(root.ctx(), crate::appearance::dark_mode());
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(root.visuals().panel_fill))
+            .show_inside(root, |ui| {
+                let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                if self.approval.is_some() {
+                    self.confirm(ui, esc);
+                    return;
+                }
+                if self.page == Page::Home {
+                    self.home(ui);
+                    return;
+                }
+                if esc && self.worker.is_none() && !egui::Popup::is_any_open(ui.ctx()) {
+                    self.cancel();
+                    return;
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("forms")
+                    .show(ui, |ui| {
+                        ui.set_min_height(height);
+                        let offset = ui.min_rect().min;
+                        // Form controls use local coordinates inside the scroll area.
+                        ui.scope_builder(
+                            egui::UiBuilder::new().max_rect(rect(
+                                offset.x,
+                                offset.y,
+                                ui.available_width(),
+                                height,
+                            )),
+                            |ui| {
+                                self.form(ui);
+                            },
+                        );
+                    });
+            });
+    }
+    fn cancel(&mut self) {
+        self.page = Page::Home;
+        self.secret.zeroize();
+        self.relay_key.zeroize();
+        self.status.clear();
+        self.focus = false;
+    }
+    fn choose(&mut self, index: usize) {
+        let profile = &self.profiles[index];
+        self.agent_consent.select(&profile.address);
+        self.selected = Some(profile.clone());
+        self.ephemeral = None;
+    }
+    fn home(&mut self, ui: &mut Ui) {
+        let w = ui.max_rect().width();
+        let foot = ui.max_rect().bottom() - FOOT;
+        let ink = ui.visuals().text_color();
+        let dim = muted(ui);
+        let idle = self.child.is_none();
+        text(ui, 23., 28., "Teleport", 19., ink);
+        if idle
+            && ui
+                .place(
+                    rect(w - 156., 10., 140., 36.),
+                    Button::new("+  Add desktop").frame(false),
+                )
+                .clicked()
+        {
+            self.agent_consent.clear();
+            self.name.clear();
+            self.address.clear();
+            self.status.clear();
+            self.page = Page::Add;
+            self.focus = true;
+        }
+        line(ui, HEADER, 0.);
+        if self.profiles.is_empty() {
+            text(ui, 26., HEADER + 58., "No desktops yet", 20., ink);
+            text(
+                ui,
+                26.,
+                HEADER + 90.,
+                "Add a desktop by name and address. Sign in when you connect.",
+                15.,
+                dim,
+            );
+        }
+        let list = rect(0., HEADER, w, foot - HEADER);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("desktops")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.;
+                    for index in 0..self.profiles.len() {
+                        let (row, _) =
+                            ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+                        let profile = &self.profiles[index];
+                        let selected = self
+                            .selected
+                            .as_ref()
+                            .is_some_and(|p| p.address == profile.address);
+                        let running = selected && !idle;
+                        let state = if running {
+                            State::Online
+                        } else {
+                            self.presence.state(&profile.address)
+                        };
+                        let wake = state == State::Offline && wakeable(profile);
+                        let y = row.center().y;
+                        let right = row.right() - 20.;
+                        if index > 0 {
+                            line(ui, row.top(), 22.);
+                        }
+                        let paint = ui.painter().clone();
+                        paint.rect_stroke(
+                            rect(24., y - 12., 28., 19.),
+                            3,
+                            Stroke::new(1.8_f32, if selected { BLUE } else { dim }),
+                            egui::StrokeKind::Inside,
+                        );
+                        paint.line_segment(
+                            [pos2(38., y + 7.), pos2(38., y + 12.)],
+                            Stroke::new(2_f32, dim),
+                        );
+                        paint.hline(31.0..=45., y + 12., Stroke::new(2_f32, dim));
+                        let title = rect(68., y - 29., right - 340., 58.);
+                        let active = ui
+                            .interact(title, ui.id().with(&profile.address), Sense::click())
+                            .on_hover_text(&profile.address)
+                            .clicked();
+                        for (value, size, dy, color) in [
+                            (profile.label(), 17., -12., ink),
+                            (profile.address.as_str(), 14., 11., dim),
+                        ] {
+                            let mut job = egui::text::LayoutJob::simple_singleline(
+                                value.to_owned(),
+                                FontId::proportional(size),
+                                color,
+                            );
+                            job.wrap.max_width = title.width();
+                            job.wrap.max_rows = 1;
+                            job.wrap.break_anywhere = true;
+                            let galley = paint.layout_job(job);
+                            paint.galley(
+                                pos2(title.left(), y + dy - galley.size().y / 2.),
+                                galley,
+                                color,
+                            );
+                        }
+                        if running || presence_shown(profile) {
+                            let dot = pos2(right - 241., y);
+                            let color = match state {
+                                State::Online => Color32::from_rgb(32, 177, 112),
+                                State::Offline => Color32::from_gray(141),
+                                State::Unknown => dim,
+                            };
+                            if state == State::Unknown {
+                                paint.circle_stroke(dot, 4., Stroke::new(1_f32, dim));
+                            } else {
+                                paint.circle_filled(dot, 4., color);
+                            }
+                            text(
+                                ui,
+                                dot.x + 11.,
+                                y,
+                                if running { "In use" } else { state.label() },
+                                14.,
+                                dim,
+                            );
+                        }
+                        let action = if running {
+                            "Disconnect"
+                        } else if wake {
+                            "Wake"
+                        } else {
+                            "Connect"
+                        };
+                        let mut command = None;
+                        if (idle || running)
+                            && button(
+                                ui,
+                                rect(right - 149., y - 18., 105., 36.),
+                                action,
+                                idle && !wake,
+                            )
+                            .clicked()
+                        {
+                            command = Some(action);
+                        }
+                        if idle {
+                            let dots = ui.place(
+                                rect(right - 38., y - 18., 38., 36.),
+                                Button::new("•••").frame(false),
+                            );
+                            egui::Popup::menu(&dots)
+                                .align(egui::RectAlign::BOTTOM_END)
+                                .show(|ui| {
+                                    ui.set_min_width(165.);
+                                    for (label, show) in [
+                                        ("Sign in again", true),
+                                        ("Relay settings", true),
+                                        ("Connect", wake),
+                                        ("Wake", !wake && wakeable(profile)),
+                                        ("Sleep", profile.wake.as_ref().is_some_and(|w| w.suspend)),
+                                    ] {
+                                        if show && ui.button(label).clicked() {
+                                            command = Some(label);
+                                            ui.close();
+                                        }
+                                    }
+                                    if let Some(info) = &profile.wake {
+                                        ui.separator();
+                                        ui.set_max_width(245.);
+                                        ui.small(info.summary());
+                                    }
+                                });
+                        }
+                        if running && command.is_some() {
+                            self.disconnect();
+                        } else if idle && (active || command.is_some()) {
+                            self.choose(index);
+                            match command {
+                                Some("Connect") => self.connect_requested = true,
+                                Some("Wake") => self.power(false),
+                                Some("Sleep") => self.power(true),
+                                Some("Sign in again") => {
+                                    self.page = Page::Auth;
+                                    self.focus = true;
+                                    self.secret.zeroize();
+                                    self.status.clear();
+                                }
+                                Some("Relay settings") => {
+                                    self.status.clear();
+                                    self.open_relay();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                });
+        });
+        ui.painter().rect_filled(
+            rect(0., foot, w, FOOT),
+            0,
+            if ui.visuals().dark_mode {
+                Color32::from_gray(42)
+            } else {
+                Color32::from_rgb(246, 247, 249)
+            },
+        );
+        line(ui, foot, 0.);
+        if idle
+            && ui
+                .place(
+                    rect(12., foot + 12., 158., 38.),
+                    Button::new("⚙  Stream settings").frame(false),
+                )
+                .clicked()
+        {
+            self.page = Page::Settings;
+            self.status.clear();
+        }
+        if cfg!(target_os = "linux")
+            && ui
+                .place(
+                    rect(172., foot + 12., 124., 38.),
+                    Button::new("Host settings").frame(false),
+                )
+                .clicked()
+        {
+            match crate::self_exe().and_then(|exe| Command::new(exe).arg("host-manager").spawn()) {
+                Ok(mut child) => {
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                }
+                Err(e) => self.status = format!("Could not open host settings: {e}"),
+            }
+        }
+        let [size, rate, _] = self.stream.labels();
+        let summary = format!("{size}   ·   {rate}");
+        let left = if cfg!(target_os = "linux") {
+            300.
+        } else {
+            177.
+        };
+        let label = &self.status;
+        if self.status.is_empty() {
+            ui.painter().text(
+                pos2(w - 22., foot + FOOT / 2.),
+                Align2::RIGHT_CENTER,
+                &summary,
+                FontId::proportional(14.),
+                dim,
+            );
+        } else {
+            ui.place(
+                rect(left, foot + 5., w - left - 22., 52.),
+                egui::Label::new(RichText::new(label).color(dim).size(14.))
+                    .halign(egui::Align::Max)
+                    .wrap(),
+            )
+            .on_hover_text(label);
+        }
+        if idle
+            && self.page == Page::Home
+            && !egui::Popup::is_any_open(ui.ctx())
+            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+            && self.selected.is_some()
+        {
+            self.connect_requested = true;
+        }
+    }
+
+    fn confirm(&mut self, ui: &mut Ui, esc: bool) {
+        let p = self.approval.as_mut().unwrap();
+        let w = ui.max_rect().width();
+        let ink = ui.visuals().text_color();
+        text(ui, 24., 36., "Approve this desktop?", 23., ink);
+        text(ui, 24., 78., &p.address, 16., ink);
+        text(ui, 24., 127., "SHA-256 host fingerprint", 15., muted(ui));
+        for (i, part) in [&p.fingerprint[..32], &p.fingerprint[32..]]
+            .iter()
+            .enumerate()
+        {
+            ui.painter().text(
+                pos2(24., 162. + i as f32 * 28.),
+                Align2::LEFT_CENTER,
+                part,
+                FontId::monospace(18.),
+                ink,
+            );
+        }
+        text(
+            ui,
+            24.,
+            239.,
+            "Compare this fingerprint over trusted SSH or on the host screen.",
+            15.,
+            ink,
+        );
+        text(
+            ui,
+            24.,
+            267.,
+            "Only approve if both fingerprints match.",
+            15.,
+            muted(ui),
+        );
+        let bottom = 358.;
+        let ok = button(
+            ui,
+            rect(24., bottom, w - 194., 42.),
+            "Approve fingerprint and continue",
+            true,
+        );
+        let reject = button(ui, rect(w - 158., bottom, 134., 42.), "Cancel", false);
+        let clicks = if ok.double_clicked() || ok.triple_clicked() {
+            2
+        } else {
+            1
+        };
+        let approve = ok.clicked_by(egui::PointerButton::Primary) && p.accepts_click(clicks);
+        p.presented = true;
+        if esc || reject.clicked() {
+            self.approval = None;
+            self.secret.zeroize();
+            self.status = "Approval cancelled. No trust was saved.".into();
+        } else if approve {
+            self.approve();
+        }
+    }
+    fn form(&mut self, ui: &mut Ui) {
+        let y = ui.max_rect().top();
+        let w = ui.max_rect().width();
+        let title = match self.page {
+            Page::Settings => "Stream settings",
+            Page::Add => "Add desktop",
+            Page::Auth => "Sign in",
+            Page::Relay => "Relay settings",
+            _ => return,
+        };
+        let ink = ui.visuals().text_color();
+        text(ui, 24., y + 32., title, 22., ink);
+        if self.page == Page::Settings {
+            if button(ui, rect(w - 112., y + 15., 88., 35.), "Done", true).clicked() {
+                self.cancel();
+                return;
+            }
+            self.settings(ui, y);
+            return;
+        }
+        if self.page != Page::Add
+            && let Some(profile) = &self.selected
+        {
+            ui.place(
+                rect(200., y + 14., w - 224., 36.),
+                egui::Label::new(RichText::new(&profile.address).color(muted(ui))).truncate(),
+            );
+        }
+        line(ui, y + 62., 0.);
+        let focus = std::mem::take(&mut self.focus);
+        let busy = self.worker.is_some();
+        if busy {
+            ui.disable();
+        }
+        let (submit, top, tip) = match self.page {
+            Page::Add => {
+                field(
+                    ui,
+                    y + 104.,
+                    "Name",
+                    "Studio PC",
+                    &mut self.name,
+                    false,
+                    focus,
+                );
+                field(
+                    ui,
+                    y + 180.,
+                    "Address",
+                    "desktop.local:4443",
+                    &mut self.address,
+                    false,
+                    false,
+                );
+                ("Save desktop", 242., "Sign in when you connect.")
+            }
+            Page::Relay => {
+                use crate::relay::Route;
+                field(
+                    ui,
+                    y + 104.,
+                    "Relay URL",
+                    "moqt://relay.example:4444",
+                    &mut self.relay_url,
+                    false,
+                    focus,
+                );
+                field(
+                    ui,
+                    y + 180.,
+                    "Relay fingerprint",
+                    "Leave blank for a provider relay",
+                    &mut self.relay_pin,
+                    false,
+                    false,
+                );
+                let saved = self
+                    .selected
+                    .as_ref()
+                    .and_then(|p| p.relay.as_ref())
+                    .is_some_and(|r| r.key_file.is_some());
+                if self.relay_forget_key {
+                    self.relay_key.zeroize();
+                }
+                ui.add_enabled_ui(!self.relay_forget_key, |ui| {
+                    field(
+                        ui,
+                        y + 256.,
+                        "Relay key",
+                        if saved {
+                            "Leave blank to keep saved key"
+                        } else {
+                            "Optional"
+                        },
+                        &mut self.relay_key,
+                        true,
+                        false,
+                    );
+                });
+                if saved {
+                    ui.place(
+                        rect(w - 210., y + 224., 186., 28.),
+                        egui::Checkbox::new(&mut self.relay_forget_key, "Remove saved key"),
+                    );
+                }
+                for (i, (route, label)) in [
+                    (Route::Auto, "Direct, then relay"),
+                    (Route::Direct, "Direct only"),
+                    (Route::Relay, "Relay only"),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let step = (w - 40.) / 3.;
+                    if button(
+                        ui,
+                        rect(24. + i as f32 * step, y + 322., step - 8., 36.),
+                        label,
+                        self.relay_route == *route,
+                    )
+                    .clicked()
+                    {
+                        self.relay_route = *route;
+                    }
+                }
+                (
+                    "Save settings",
+                    389.,
+                    "Clear the URL and save to remove the relay. Keys are saved in a private file.",
+                )
+            }
+            Page::Auth => {
+                if !busy
+                    && let Some(path) =
+                        ui.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
+                {
+                    self.mode = AuthMode::File;
+                    self.secret.zeroize();
+                    *self.secret = path.display().to_string();
+                }
+                let mut reset = focus;
+                for (i, (mode, label)) in [
+                    (AuthMode::Linux, "Linux account"),
+                    (AuthMode::Teleport, "Teleport account"),
+                    (AuthMode::Code, "Pairing code"),
+                    (AuthMode::File, "Pairing file"),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let step = (w - 40.) / 4.;
+                    if button(
+                        ui,
+                        rect(24. + i as f32 * step, y + 80., step - 8., 36.),
+                        label,
+                        self.mode == *mode,
+                    )
+                    .clicked()
+                    {
+                        self.mode = *mode;
+                        self.secret.zeroize();
+                        reset = true;
+                        self.status.clear();
+                    }
+                }
+                let account = matches!(self.mode, AuthMode::Linux | AuthMode::Teleport);
+                if account {
+                    field(
+                        ui,
+                        y + 158.,
+                        "Username",
+                        "Username",
+                        &mut self.username,
+                        false,
+                        reset,
+                    );
+                } else {
+                    text(
+                        ui,
+                        24.,
+                        y + 176.,
+                        if self.mode == AuthMode::File {
+                            "Drop a trusted pairing file here or enter its path."
+                        } else {
+                            "Enter the six-digit code shown by the host."
+                        },
+                        15.,
+                        muted(ui),
+                    );
+                }
+                let label = match self.mode {
+                    AuthMode::File => "Pairing file path",
+                    AuthMode::Code => "Pairing code",
+                    _ => "Password",
+                };
+                field(
+                    ui,
+                    y + 234.,
+                    label,
+                    label,
+                    &mut self.secret,
+                    account,
+                    reset && !account,
+                );
+                (
+                    if busy { "Please wait…" } else { "Continue" },
+                    295.,
+                    "Passwords are never saved.",
+                )
+            }
+            _ => return,
+        };
+        let submit_clicked = button(ui, rect(24., y + top, w - 194., 40.), submit, true).clicked();
+        let cancel = button(ui, rect(w - 158., y + top, 134., 40.), "Cancel", false).clicked();
+        if cancel {
+            self.cancel();
+            return;
+        }
+        if !busy && (submit_clicked || ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+            match self.page {
+                Page::Add => match crate::profiles::save_desktop(
+                    self.name.trim(),
+                    self.address.trim(),
+                    &mut self.profiles,
+                ) {
+                    Ok(profile) => {
+                        self.agent_consent.select(&profile.address);
+                        self.selected = Some(profile);
+                        self.cancel();
+                    }
+                    Err(e) => self.status = format!("Could not add desktop: {e}"),
+                },
+                Page::Auth => {
+                    if self.mode == AuthMode::Code {
+                        let mut code = String::new();
+                        append_code(&mut code, &self.secret);
+                        self.secret.zeroize();
+                        *self.secret = code;
+                    }
+                    self.auth_requested = true;
+                }
+                Page::Relay => self.save_relay(),
+                _ => {}
+            }
+        }
+        let msg = if self.status.is_empty() {
+            tip
+        } else {
+            &self.status
+        };
+        ui.place(
+            rect(24., y + top + 48., w - 48., 54.),
+            egui::Label::new(RichText::new(msg).color(muted(ui)).size(14.)).wrap(),
+        );
+    }
+
+    fn settings(&mut self, ui: &mut Ui, y: f32) {
+        let w = ui.max_rect().width();
+        for (i, (label, _)) in SETTINGS_TABS.iter().enumerate() {
+            let step = (w - 40.) / 4.;
+            if button(
+                ui,
+                rect(24. + step * i as f32, y + 66., step - 8., 36.),
+                label,
+                self.settings_tab == i,
+            )
+            .clicked()
+            {
+                self.settings_tab = i;
+                self.status.clear();
+            }
+        }
+        for (slot, &index) in SETTINGS_TABS[self.settings_tab].1.iter().enumerate() {
+            let cy = y + 133. + slot as f32 * 48.;
+            line(ui, cy + 24., 24.);
+            let value = rect(w - 294., cy - 17., 270., 34.);
+            macro_rules! select {
+                ($title:expr,$var:expr,$list:expr) => {{
+                    text(ui, 24., cy, $title, 15., ui.visuals().text_color());
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(value), |ui| {
+                        egui::ComboBox::from_id_salt(index)
+                            .width(270.)
+                            .selected_text($list[$var].0)
+                            .show_ui(ui, |ui| {
+                                for (i, (label, _)) in $list.iter().enumerate() {
+                                    ui.selectable_value(&mut $var, i, *label);
+                                }
+                            });
+                    });
+                }};
+            }
+            macro_rules! toggle {
+                ($title:expr,$var:expr) => {{
+                    text(ui, 24., cy, $title, 15., ui.visuals().text_color());
+                    ui.place(
+                        rect(w - 62., cy - 16., 38., 32.),
+                        egui::Checkbox::without_text(&mut $var),
+                    );
+                }};
+            }
+            match index {
+                0 => select!("Resolution", self.stream.resolution, RESOLUTIONS),
+                1 => select!("Frame rate", self.stream.frame_rate, FRAME_RATES),
+                2 => select!("Bitrate", self.stream.quality, QUALITIES),
+                3 => {
+                    select!("Video codec", self.codec, CODECS);
+                    if CODECS[self.codec].1 != "h265" {
+                        self.hdr = false;
+                    }
+                }
+                4 => {
+                    ui.add_enabled_ui(cfg!(target_os = "macos"), |ui| {
+                        text(
+                            ui,
+                            24.,
+                            cy,
+                            "HDR preview (macOS)",
+                            15.,
+                            ui.visuals().text_color(),
+                        );
+                        ui.place(
+                            rect(w - 62., cy - 16., 38., 32.),
+                            egui::Checkbox::without_text(&mut self.hdr),
+                        );
+                    });
+                    if self.hdr {
+                        self.codec = 2;
+                    }
+                }
+                5 => toggle!("Share clipboard", self.clipboard),
+                6 => toggle!("Mute desktop audio", self.mute),
+                7 => {
+                    let target = self.selected.as_ref().map_or("", |p| p.address.as_str());
+                    let now = std::time::Instant::now();
+                    let waiting = self.agent_consent.awaiting_for(target, now);
+                    text(
+                        ui,
+                        24.,
+                        cy,
+                        "SSH agent forwarding",
+                        15.,
+                        ui.visuals().text_color(),
+                    );
+                    if !target.is_empty()
+                        && button(
+                            ui,
+                            value,
+                            if waiting {
+                                "Confirm SSH"
+                            } else if self.agent_consent.enabled_for(target) {
+                                "Disable for this session"
+                            } else {
+                                "Enable for this session"
+                            },
+                            waiting,
+                        )
+                        .clicked()
+                    {
+                        self.agent_consent.click(target, now);
+                    }
+                    if waiting || self.agent_consent.awaiting_for(target, now) {
+                        self.status = format!(
+                            "{target} can request signatures with your SSH keys. Click Confirm SSH to allow this session."
+                        );
+                    } else {
+                        self.status = if target.is_empty() {
+                            "Select a desktop to enable SSH forwarding.".into()
+                        } else {
+                            format!("Sharing with {target}")
+                        };
+                    }
+                }
+                8 => {
+                    text(ui, 24., cy, "Decoder", 15., ui.visuals().text_color());
+                    if button(ui, value, self.decoder.label(), false).clicked() {
+                        self.decoder.toggle();
+                    }
+                }
+                9 => toggle!("VSync", self.stream.vsync),
+                10 => select!("Mouse capture", self.relative_mouse, RELATIVE_MOUSE),
+                11 => select!("Encoder preset", self.encoder_preset, ENCODER_PRESETS),
+                12 => toggle!("Show warnings", self.overlay_warnings),
+                13 => select!("Host display", self.host_display, HOST_DISPLAY),
+                14 => toggle!("Smooth frame pacing", self.smooth_pacing),
+                15 => select!("Gamepad", self.gamepad_type, GAMEPAD_TYPES),
+                16 => select!("Microphone", self.microphone, MICROPHONE),
+                17 => select!("Audio quality", self.audio_quality, AUDIO_QUALITY),
+                18 => toggle!("Swap Ctrl and Command", self.swap_ctrl_cmd),
+                19 => select!("Keep key local", self.keep_local, KEEP_LOCAL),
+                20 => select!("Full chroma", self.chroma_444, CHROMA_444),
+                21 => select!("10-bit video", self.ten_bit, TEN_BIT),
+                22 => select!("Scroll direction", self.scroll_direction, SCROLL_DIRECTION),
+                23 => select!("Scroll speed", self.scroll_speed, SCROLL_SPEED),
+                24 => toggle!("Record session metrics", self.record_metrics),
+                _ => unreachable!(),
+            }
+        }
+        ui.place(
+            rect(24., y + 500., w - 48., 60.),
+            egui::Label::new(RichText::new(&self.status).color(muted(ui))).wrap(),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn sample() -> Launcher {
+        Launcher::new(
+            ["Studio PC", "Workstation", "Living room"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| Profile {
+                    name: name.to_string(),
+                    address: format!("192.168.1.{}:4443", 12 + i * 11),
+                    pairing_file: None,
+                    fingerprint: None,
+                    relay: None,
+                    wake: None,
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn render_views() {
+        use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
+        let mut app = sample();
+        for (i, page) in [
+            Page::Home,
+            Page::Auth,
+            Page::Settings,
+            Page::Relay,
+            Page::Add,
+            Page::Home,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ctx = egui::Context::default();
+            configure(&ctx, i == 5);
+            app.page = page;
+            app.focus = true;
+            let h = app.height();
+            let mut renderer = EguiSoftwareRender::new(ColorFieldOrder::Rgba);
+            let mut pixels = vec![[0u8; 4]; 640 * h as usize];
+            for _ in 0..2 {
+                let out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(rect(0., 0., 640., h)),
+                        ..Default::default()
+                    },
+                    |ui| app.draw(ui),
+                );
+                let primitives = ctx.tessellate(out.shapes, out.pixels_per_point);
+                renderer.render(
+                    &mut BufferMutRef::new(&mut pixels, 640, h as _),
+                    &primitives,
+                    &out.textures_delta,
+                    out.pixels_per_point,
+                );
+            }
+            assert!(pixels.iter().any(|p| p[..3] == [36, 99, 232]));
+            assert_eq!(
+                &pixels[0][..3],
+                if i == 5 {
+                    &[31, 32, 36]
+                } else {
+                    &[255, 255, 255]
+                }
+            );
+        }
+    }
+    fn frame(ctx: &egui::Context, app: &mut Launcher, events: Vec<egui::Event>) {
+        let input = egui::RawInput {
+            screen_rect: Some(rect(0., 0., WIDTH, app.height())),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| app.draw(ui));
+    }
+    fn click(ctx: &egui::Context, app: &mut Launcher, x: f32, y: f32) {
+        let pos = pos2(x, y);
+        frame(ctx, app, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(
+                ctx,
+                app,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                }],
+            );
+        }
+        frame(ctx, app, vec![]);
+    }
+    #[test]
+    fn approval_requires_its_own_click() {
+        let ctx = egui::Context::default();
+        let mut app = sample();
+        app.page = Page::Auth;
+        app.approval = Some(Approval {
+            address: "studio:4443".into(),
+            fingerprint: "ab".repeat(32),
+            pairing: None,
+            presented: false,
+        });
+        click(&ctx, &mut app, 220., 315.);
+        assert!(app.approval.is_some());
+        click(&ctx, &mut app, 550., 375.);
+        assert!(app.approval.is_none());
+        assert!(!app.auth_requested);
+    }
+
+    #[test]
+    fn row_actions_and_settings() {
+        let ctx = egui::Context::default();
+        configure(&ctx, false);
+        let mut app = sample();
+        click(&ctx, &mut app, 520., 97.);
+        assert!(app.connect_requested);
+        assert_eq!(app.selected.as_ref().unwrap().name, "Studio PC");
+        app.submit().unwrap();
+        assert!(app.page == Page::Auth);
+        click(&ctx, &mut app, 390., 98.);
+        assert!(app.mode == AuthMode::Code);
+        frame(&ctx, &mut app, vec![egui::Event::Text("123456".into())]);
+        assert_eq!(app.secret.as_str(), "123456");
+        click(&ctx, &mut app, 552., 313.);
+        assert!(app.secret.is_empty());
+        click(&ctx, &mut app, 600., 97.);
+        click(&ctx, &mut app, 510., 170.);
+        assert!(app.page == Page::Relay);
+        frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Text("moqt://example".into())],
+        );
+        assert_eq!(app.relay_url, "moqt://example");
+        for input in ["pin", "key"] {
+            frame(
+                &ctx,
+                &mut app,
+                vec![egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                }],
+            );
+            frame(&ctx, &mut app, vec![egui::Event::Text(input.into())]);
+        }
+        assert_eq!(app.relay_pin, "pin");
+        assert_eq!(app.relay_key.as_str(), "key");
+        click(&ctx, &mut app, 543., 411.);
+        click(&ctx, &mut app, 75., 333.);
+        assert!(app.page == Page::Settings);
+        click(&ctx, &mut app, 597., 325.);
+        assert!(app.stream.vsync);
+    }
+}

@@ -1,7 +1,7 @@
 //! Native local host settings. Passwords never enter process arguments or logs.
 use crate::host_admin::{self, Request, Response};
 use anyhow::{Context, Result};
-use sdl2::{event::Event, keyboard::Keycode, pixels::Color, rect::Rect};
+use sdl2::{event::Event, keyboard::Keycode, rect::Rect};
 use std::{
     sync::mpsc,
     time::{Duration, Instant},
@@ -87,6 +87,7 @@ pub fn run() -> Result<()> {
     let window = crate::windowing::with_icon(window);
     let mut canvas = crate::windowing::software(window)?;
     canvas.set_logical_size(1260, 800)?;
+    let mut theme = crate::appearance::Theme::system();
     let textures = canvas.texture_creator();
     let mut events = sdl.event_pump().map_err(anyhow::Error::msg)?;
     video.text_input().start();
@@ -194,6 +195,10 @@ pub fn run() -> Result<()> {
         let mut action = None;
         for event in events.poll_iter() {
             match event {
+                Event::Window {
+                    win_event: sdl2::event::WindowEvent::FocusGained,
+                    ..
+                } => theme = crate::appearance::Theme::system(),
                 Event::Quit { .. }
                 | Event::KeyDown {
                     keycode: Some(Keycode::Escape),
@@ -445,15 +450,19 @@ pub fn run() -> Result<()> {
                 let _ = sender.send((result, state, background));
             });
         }
-        canvas.set_draw_color(Color::RGB(12, 18, 27));
+        canvas.set_draw_color(theme.background);
         canvas.clear();
+        canvas.set_draw_color(theme.surface);
+        canvas
+            .fill_rect(Rect::new(920, 0, 340, 800))
+            .map_err(anyhow::Error::msg)?;
         let mut text = |label: &str, x: i32, y: i32, width: u32| -> Result<()> {
             if label.is_empty() {
                 return Ok(());
             }
             let surface = font
                 .render(label)
-                .blended(Color::RGB(220, 230, 238))
+                .blended(theme.ink)
                 .map_err(anyhow::Error::msg)?;
             let texture = textures.create_texture_from_surface(&surface)?;
             let source = Rect::new(0, 0, surface.width().min(width), surface.height());
@@ -466,7 +475,7 @@ pub fn run() -> Result<()> {
                 .map_err(anyhow::Error::msg)?;
             Ok(())
         };
-        text("TELEPORT / HOST SETTINGS", 28, 26, 864)?;
+        text("Teleport   /   Host settings", 28, 26, 864)?;
         text(
             &format!("User service: {service_state}    •    Local controls only"),
             28,
@@ -496,7 +505,7 @@ pub fn run() -> Result<()> {
             864,
         )?;
         text(
-            "HOST IDENTITY / verify this fingerprint on new clients",
+            "Host identity   ·   Verify this fingerprint on new clients",
             28,
             180,
             864,
@@ -529,12 +538,7 @@ pub fn run() -> Result<()> {
             372,
             864,
         )?;
-        text(
-            "OPTIONAL ONE-TIME PAIRING / expires in 5 minutes",
-            28,
-            392,
-            864,
-        )?;
+        text("One-time pairing   ·   Expires in 5 minutes", 28, 392, 864)?;
         // Guests watch this screen: secrets stay hidden while one is connected.
         let guest_watching = status.as_ref().is_some_and(|s| {
             s.sessions
@@ -555,7 +559,7 @@ pub fn run() -> Result<()> {
         }
         text(
             &format!(
-                "MANAGED DEVICES ({}) / legacy imported credentials are preserved",
+                "Managed devices ({})   ·   Legacy imported credentials are preserved",
                 status.as_ref().map_or(0, |s| s.devices.len())
             ),
             28,
@@ -657,9 +661,9 @@ pub fn run() -> Result<()> {
         text(&message, 28, 752, 864)?;
         for (index, field) in fields.iter().enumerate() {
             canvas.set_draw_color(if index == focused {
-                Color::RGB(91, 223, 201)
+                theme.accent
             } else {
-                Color::RGB(58, 77, 91)
+                theme.border
             });
             canvas.draw_rect(*field).map_err(anyhow::Error::msg)?;
             let label = if index == 0 {
@@ -670,7 +674,7 @@ pub fn run() -> Result<()> {
             if !label.is_empty() {
                 let surface = font
                     .render(&label)
-                    .blended(Color::RGB(220, 230, 238))
+                    .blended(theme.ink)
                     .map_err(anyhow::Error::msg)?;
                 let texture = textures.create_texture_from_surface(&surface)?;
                 let width = surface.width().min(field.width() - 16);
@@ -684,15 +688,15 @@ pub fn run() -> Result<()> {
             }
         }
         for (rect, label) in buttons {
-            canvas.set_draw_color(if pending.is_some() {
-                Color::RGB(32, 43, 53)
+            let fill = if pending.is_some() {
+                theme.surface
             } else {
-                Color::RGB(36, 67, 75)
-            });
-            canvas.fill_rect(rect).map_err(anyhow::Error::msg)?;
+                theme.hover
+            };
+            crate::appearance::rounded(&mut canvas, rect, fill, 7)?;
             let surface = font
                 .render(label)
-                .blended(Color::RGB(220, 230, 238))
+                .blended(theme.ink)
                 .map_err(anyhow::Error::msg)?;
             let texture = textures.create_texture_from_surface(&surface)?;
             canvas
