@@ -9,7 +9,7 @@ use ashpd::desktop::{
     screencast::{CursorMode, Screencast, SourceType},
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
     os::fd::{AsRawFd, OwnedFd},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -43,10 +43,14 @@ fn test_pattern(monitor: usize) -> String {
 }
 
 pub struct Capture {
+    /// Active monitor's input coordinate space, in portal logical units.
     pub width: u32,
     pub height: u32,
     pub name: &'static str,
+    /// Video pixel dimensions, falling back to logical size until source caps arrive.
     pub monitors: Vec<Monitor>,
+    /// Saved once a physical screencast has reported its pixel dimensions.
+    logical_sizes: BTreeMap<usize, (u32, u32)>,
     pub active_monitor: usize,
     backend: Backend,
     keys: BTreeSet<u16>,
@@ -431,6 +435,69 @@ pub struct MonitorSource {
 }
 
 impl Capture {
+    fn input_size(&self, index: usize) -> Result<(u32, u32)> {
+        let monitor = self
+            .monitors
+            .get(index)
+            .context("monitor index is out of range")?;
+        Ok(self
+            .logical_sizes
+            .get(&index)
+            .copied()
+            .unwrap_or((monitor.width, monitor.height)))
+    }
+
+    /// A scaled desktop's portal size describes pointer input, not video.
+    /// Use the PipeWire source pad before any conversion or encoder scaling.
+    /// Reopening a portal creates a fresh Capture and invalidates these sizes.
+    pub fn learn_video_size(&mut self, index: usize, pipeline: &crate::media::Pipeline) -> bool {
+        use gstreamer::prelude::*;
+        if !self.is_portal()
+            || self.logical_sizes.contains_key(&index)
+            || self.monitors.get(index).is_none_or(|m| m.virtual_display)
+        {
+            return false;
+        }
+        let Some(caps) = pipeline
+            .0
+            .by_name(&crate::pw_cursor::source_name(index))
+            .and_then(|source| source.static_pad("src"))
+            .and_then(|pad| pad.current_caps())
+        else {
+            return false;
+        };
+        self.record_video_size(index, &caps)
+    }
+
+    fn record_video_size(&mut self, index: usize, caps: &gstreamer::CapsRef) -> bool {
+        let Some((width, height)) = caps.structure(0).and_then(|s| {
+            Some((
+                u32::try_from(s.get::<i32>("width").ok()?).ok()?,
+                u32::try_from(s.get::<i32>("height").ok()?).ok()?,
+            ))
+        }) else {
+            return false;
+        };
+        if crate::protocol::validate_video_size(width, height).is_err() {
+            return false;
+        }
+        let monitor = &mut self.monitors[index];
+        let logical = (monitor.width, monitor.height);
+        self.logical_sizes.entry(index).or_insert(logical);
+        if logical == (width, height) {
+            return false;
+        }
+        tracing::info!(
+            index,
+            ?logical,
+            width,
+            height,
+            "using PipeWire pixel dimensions for video"
+        );
+        (monitor.width, monitor.height) = (width, height);
+        true
+    }
+
     pub async fn monitor_source(
         &self,
         index: usize,
@@ -491,12 +558,9 @@ impl Capture {
 
     pub async fn monitor_motion(&self, index: usize, x: f64, y: f64) -> Result<()> {
         Event::MonitorMotion { index, x, y }.validate()?;
-        let monitor = self
-            .monitors
-            .get(index)
-            .context("monitor index is out of range")?;
-        let x = x * (monitor.width - 1) as f64;
-        let y = y * (monitor.height - 1) as f64;
+        let (width, height) = self.input_size(index)?;
+        let x = x * (width - 1) as f64;
+        let y = y * (height - 1) as f64;
         match &self.backend {
             Backend::Portal { .. } => {
                 let (proxy, session, node) = self
@@ -588,6 +652,7 @@ impl Capture {
             width: 1280,
             height: 720,
             name: "test",
+            logical_sizes: BTreeMap::new(),
             monitors: vec![
                 Monitor {
                     id: 0,
@@ -775,11 +840,7 @@ impl Capture {
 
     /// Switching updates capture and input coordinates; callers must rebuild the video pipeline.
     pub async fn select_monitor(&mut self, index: usize) -> Result<()> {
-        let monitor = self
-            .monitors
-            .get(index)
-            .context("monitor index is out of range")?;
-        let (width, height) = (monitor.width, monitor.height);
+        let (width, height) = self.input_size(index)?;
         self.release_all().await;
         self.refresh_source(index).await?;
         self.active_monitor = index;
@@ -1754,6 +1815,45 @@ mod tests {
             )),
             MonitorFailure::Other
         );
+    }
+
+    #[tokio::test]
+    async fn portal_pixels_drive_video_while_input_stays_logical() -> Result<()> {
+        gstreamer::init()?;
+        let mut capture = Capture::open("test").await?;
+        capture.monitors[0].width = 1920;
+        capture.monitors[0].height = 1080;
+        capture.select_monitor(0).await?;
+        let missing: gstreamer::Caps = "video/x-raw".parse()?;
+        assert!(!capture.record_video_size(0, &missing));
+        let invalid: gstreamer::Caps = "video/x-raw,width=-1,height=2160".parse()?;
+        assert!(!capture.record_video_size(0, &invalid));
+        assert!(capture.logical_sizes.is_empty());
+        let caps: gstreamer::Caps =
+            "video/x-raw(memory:DMABuf),format=DMA_DRM,width=3840,height=2160".parse()?;
+        assert!(capture.record_video_size(0, &caps));
+        assert!(!capture.record_video_size(0, &caps));
+        let monitor = &capture.monitors[0];
+        assert_eq!((monitor.width, monitor.height), (3840, 2160));
+        let choice = crate::protocol::negotiate(
+            &crate::protocol::ClientDisplay {
+                width: 3840,
+                height: 2160,
+                refresh_mhz: 60_000,
+                ..Default::default()
+            },
+            (monitor.width, monitor.height),
+            monitor.refresh_mhz,
+            crate::protocol::MAX_FPS,
+        );
+        assert_eq!((choice.width, choice.bitrate), (0, 29_859));
+        assert_eq!((capture.width, capture.height), (1920, 1080));
+        capture.select_monitor(1).await?;
+        assert_eq!(capture.input_size(0)?, (1920, 1080));
+        assert_eq!((capture.width, capture.height), (720, 1280));
+        capture.select_monitor(0).await?;
+        assert_eq!((capture.width, capture.height), (1920, 1080));
+        Ok(())
     }
 
     #[tokio::test]

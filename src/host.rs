@@ -289,8 +289,7 @@ pub struct Options {
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=1440))]
     pub guest_idle_minutes: u64,
     /// Total video bitrate for all sessions in kbit/s (0: no cap). The
-    /// shared encoder runs at most at this divided by the number of
-    /// sessions, so each gets an equal share.
+    /// budget is divided across sessions and active video streams.
     #[arg(long, default_value_t = 0, value_parser = parse_bitrate)]
     pub bandwidth_cap: u32,
     /// Seconds a guest waits for the host's approval before it is denied.
@@ -1444,6 +1443,8 @@ struct Members {
     order: Vec<crate::guests::SessionId>,
     arbiter: crate::guests::Arbiter,
     policy: crate::guests::Policy,
+    /// The primary plus distinct auxiliary tracks, each available to every viewer.
+    video_streams: usize,
     /// Approval requests shown to owners' clients.
     announced: std::collections::BTreeSet<crate::guests::SessionId>,
     /// Sessions whose updates track failed: removed by the loop.
@@ -1463,6 +1464,7 @@ impl Members {
             order: Vec::new(),
             arbiter: crate::guests::Arbiter::default(),
             policy,
+            video_streams: 1,
             announced: Default::default(),
             failed: Vec::new(),
             primary: None,
@@ -1803,6 +1805,16 @@ impl Members {
         }
     }
 
+    fn stream_share(&self) -> Option<u32> {
+        self.policy
+            .share(self.sessions.len().max(1) * self.video_streams)
+    }
+
+    fn auxiliary_limit(&self, requested: u32) -> u32 {
+        self.stream_share()
+            .map_or(requested, |share| share.min(requested))
+    }
+
     /// The encoder bitrate allowed for `target` (the leader's): every other
     /// session's own rate control, each pulling it down to a quarter at
     /// most (one bad link must not ruin everyone's picture; that session
@@ -1817,7 +1829,7 @@ impl Members {
                 limit = limit.min(rates.target().max(target / 4));
             }
         }
-        if let Some(share) = self.policy.share(self.sessions.len()) {
+        if let Some(share) = self.stream_share() {
             limit = limit.min(share);
         }
         limit.max(protocol::MIN_BITRATE.min(target))
@@ -2437,7 +2449,10 @@ async fn run_session(
         None
     };
     let mut video_start_group = 0;
-    if options.bitrate == 0 {
+    // Until the first configuration, a native stream may still need the
+    // host's automatic pixel budget recalculated from the PipeWire caps.
+    let mut initial_auto_bitrate = options.bitrate == 0;
+    if initial_auto_bitrate {
         let size = desktop(options, capture, video_start_group)?;
         options.bitrate =
             protocol::high_rate_bitrate(DEFAULT_BITRATE, size.width, size.height, options.fps);
@@ -2730,6 +2745,7 @@ async fn run_session(
     // The session that asked for the auxiliary monitor streams (the leader
     // when it did): their restarts are reported to it.
     let mut monitor_viewer = first_id;
+    let mut budget_shape = (members.sessions.len(), 1);
     // Privacy mode for this session: dropping it (however the session ends)
     // turns the monitors back on while the virtual output still exists.
     let mut privacy: Option<crate::privacy::Privacy> = None;
@@ -2764,6 +2780,31 @@ async fn run_session(
         if members.sessions.is_empty() {
             tracing::info!("last session left");
             return Ok(None);
+        }
+        // A departed viewer cannot close its auxiliary tracks. Retire them
+        // here, including after kicks and failed update channels.
+        if !monitor_streams.is_empty() && !members.sessions.contains_key(&monitor_viewer) {
+            while_starting(
+                retire(std::mem::take(&mut monitor_streams)),
+                &mut events,
+                capture,
+                &mut members,
+            )
+            .await?;
+        }
+        let shape = (members.sessions.len(), monitor_streams.len() + 1);
+        if shape != budget_shape {
+            budget_shape = shape;
+            members.video_streams = shape.1;
+            if members.policy.bandwidth_cap.is_some() {
+                // Opening a stream reserved its share before startup. When a
+                // stream or session leaves, return the freed capacity.
+                if let Err(error) =
+                    rebalance_video(&pipeline, rates.target(), &mut monitor_streams, &members)
+                {
+                    tracing::warn!(%error, "could not restore video bitrate after a stream change");
+                }
+            }
         }
         // A guest who may type could use the forwarded agent like any
         // program of the host user: forwarding ends.
@@ -2962,7 +3003,8 @@ async fn run_session(
             capture.release_all().await;
             // Stop the dead PipeWire stream before opening the new session.
             while_starting(retire(pipeline), &mut events, capture, &mut members).await?;
-            for index in std::mem::take(&mut monitor_streams).into_keys() {
+            let stopped = std::mem::take(&mut monitor_streams);
+            for &index in stopped.keys() {
                 members.to(
                     monitor_viewer,
                     Update::MonitorStreamStopped {
@@ -2972,6 +3014,7 @@ async fn run_session(
                     },
                 )?;
             }
+            while_starting(retire(stopped), &mut events, capture, &mut members).await?;
             // Waking displays hotplug for a few seconds; until they are back the
             // compositor has nothing to share, so keep retrying. Input heartbeats
             // are buffered meanwhile and QUIC keep-alives run on other threads.
@@ -3079,6 +3122,14 @@ async fn run_session(
                     members.send_access();
                     let info = desktop(options, capture, video_start_group)?;
                     let system_login = member.system_login();
+                    if let Err(error) = reserve_video_share(&pipeline, &monitor_streams, &members.policy, members.sessions.len() + 1, members.video_streams) {
+                        tracing::warn!(%error, "session cannot fit within the video bandwidth cap");
+                        member.close();
+                        budget_shape = (0, 0);
+                        continue;
+                    }
+                    // Also restore the old targets if admission fails.
+                    budget_shape = (0, 0);
                     if members.join(member, &shared, &info, options, hub, &sender, &departures_sender).is_some() {
                         unlock_after_system_login(options, system_login).await;
                         // The new session starts at the next keyframe, not
@@ -3210,9 +3261,10 @@ async fn run_session(
                     continue;
                 }
                 if let Some(requested) = client_display {
-                    // The portal states no refresh rate, but the running
-                    // screencast does (KWin caps it at the monitor's).
+                    // The portal states logical dimensions. Read pixels from
+                    // the running screencast before sizing the encoder.
                     let active = capture.active_monitor;
+                    capture.learn_video_size(active, &pipeline);
                     if capture.monitors[active].refresh_mhz == 0
                         && let Some(refresh) = pipeline.source_refresh_mhz()
                     {
@@ -3226,6 +3278,16 @@ async fn run_session(
                     // `Update::Desktop`.
                     if let Some(leader) = members.leader() {
                         events.deferred.push_back((leader, Event::ConfigureVideo { width: choice.width, fps: choice.fps, bitrate: choice.bitrate }));
+                    }
+                } else if options.width == 0 && let Some(leader) = members.leader() {
+                    let resolved = desktop(options, capture, video_start_group)?;
+                    if rates.encoded_size != (resolved.width, resolved.height) {
+                        let bitrate = if initial_auto_bitrate {
+                            protocol::high_rate_bitrate(DEFAULT_BITRATE, resolved.width, resolved.height, options.fps)
+                        } else {
+                            options.bitrate
+                        };
+                        events.deferred.push_back((leader, Event::ConfigureVideo { width: 0, fps: options.fps, bitrate }));
                     }
                 }
             },
@@ -3243,6 +3305,13 @@ async fn run_session(
                     tracing::warn!(error = format!("{error:#}"), "capture pipeline failed");
                     portal_lost = true;
                     continue;
+                }
+                // A CPU pipeline can report caps after the initial display
+                // request. Retry until the source has negotiated its size.
+                if capture.learn_video_size(capture.active_monitor, &pipeline)
+                    && (client_display.is_some() || options.width == 0)
+                {
+                    display_pending = true;
                 }
                 // Revocation, permission changes, idle guests; the session list.
                 if access_check.elapsed() >= ACCESS_CHECK_INTERVAL {
@@ -3288,10 +3357,34 @@ async fn run_session(
                         }
                     }
                 }
+                // Auxiliary sources negotiate independently. Reopen only the
+                // ones whose encoder actually needs a different output size.
+                let resized: Vec<_> = monitor_streams.iter().filter_map(|(&index, stream)| {
+                    if !capture.learn_video_size(index, &stream.pipeline) {
+                        return None;
+                    }
+                    let old = &stream.desktop;
+                    let next = desktop_for_monitor(options, capture, index, old.video_start_group).ok()?;
+                    ((next.width, next.height) != (old.width, old.height)).then_some(index)
+                }).collect();
+                for index in resized {
+                    if let Some(old) = monitor_streams.remove(&index) {
+                        while_starting(retire(old), &mut events, capture, &mut members).await?;
+                    }
+                    match monitor_encoder(options, capture, index, &monitor_tracks[index], &mut events, &mut members).await {
+                        Ok(stream) => {
+                            members.to(monitor_viewer, Update::MonitorStream { index, desktop: stream.desktop.clone() })?;
+                            if long_gop { stream.pipeline.set_key_interval(options.fps.saturating_mul(LONG_KEY_INTERVAL_SECONDS)); }
+                            monitor_streams.insert(index, stream);
+                        }
+                        Err(error) => members.to(monitor_viewer, Update::MonitorStreamStopped { index, reason: format!("Monitor resize failed: {error}"), requested: false })?,
+                    }
+                }
                 let failed: Vec<_> = monitor_streams.iter().filter_map(|(&index, stream)| stream.pipeline.error().err().map(|error| (index, error))).collect();
                 for (index, error) in failed {
-                    monitor_streams.remove(&index);
-                    capture.release_all().await;
+                    if let Some(stream) = monitor_streams.remove(&index) {
+                        while_starting(retire(stream), &mut events, capture, &mut members).await?;
+                    }
                     members.to(monitor_viewer, Update::MonitorStreamStopped { index, reason: format!("Monitor stream stopped: {error}"), requested: false })?;
                 }
                 if let Some(audio) = &audio { audio.error()?; }
@@ -3341,7 +3434,7 @@ async fn run_session(
                         }
                     }
                     let kbps = members.limit(rates.target());
-                    rates.ladder.set_policy_ceiling(members.policy.share(members.sessions.len()));
+                    rates.ladder.set_policy_ceiling(members.stream_share());
                     if rates.delay.is_some() && let Some(step) = rates.ladder.observe(Instant::now(), kbps) {
                         // Restart capture and encoder at the new step, as for
                         // ConfigureVideo, but keep the rate controllers: the
@@ -3357,6 +3450,7 @@ async fn run_session(
                         pipeline = while_starting(start_encoder(options, capture.pipeline_source_for_range(options.dynamic_range)?, (info.width, info.height), options.fps, kbps, &video), &mut events, capture, &mut members).await?;
                         session_video(&pipeline, options.fps, long_gop);
                         encoder_metrics = pipeline.encoder_metrics()?;
+                        rates.encoded_size = (info.width, info.height);
                         (rates.encoded_bytes, rates.key_bytes) = (0, 0);
                         members.desktop(&info)?;
                     }
@@ -3406,6 +3500,13 @@ async fn run_session(
                             members.to(from, Update::MonitorStreamStopped { index, reason: "Monitor unavailable or four additional streams already active".into(), requested: false })?;
                             continue;
                         }
+                        let next_count = monitor_streams.len() + 2;
+                        budget_shape = (0, 0);
+                        if let Err(error) = reserve_video_share(&pipeline, &monitor_streams, &members.policy, members.sessions.len(), next_count) {
+                            members.to(from, Update::MonitorStreamStopped { index, reason: format!("Monitor unavailable: {error}"), requested: false })?;
+                            continue;
+                        }
+                        members.video_streams = next_count;
                         match monitor_encoder(options, capture, index, &monitor_tracks[index], &mut events, &mut members).await {
                             Ok(stream) => {
                                 members.to(from, Update::MonitorStream { index, desktop: stream.desktop.clone() })?;
@@ -3418,14 +3519,21 @@ async fn run_session(
                     Event::MonitorMotion { index, x, y } => {
                         if monitor_streams.contains_key(&index)
                             && let Err(error) = capture.monitor_motion(index, x, y).await {
-                            monitor_streams.remove(&index);
-                            capture.release_all().await;
+                            if let Some(stream) = monitor_streams.remove(&index) {
+                                while_starting(retire(stream), &mut events, capture, &mut members).await?;
+                            }
                             members.to(monitor_viewer, Update::MonitorStreamStopped { index, reason: format!("Monitor input unavailable: {error}"), requested: false })?;
                         }
                     }
-                    // Auxiliary streams currently use fixed bitrate. Their
-                    // congestion must never adapt the independent primary.
-                    Event::MonitorFeedback { .. } => {}
+                    Event::MonitorFeedback { index, queue_ms, dropped_groups } => {
+                        if !options.fixed_bitrate && from == monitor_viewer
+                            && let Some(stream) = monitor_streams.get_mut(&index)
+                            && let Some(target) = stream.rate.observe(Instant::now(), queue_ms, dropped_groups)
+                            && let Err(error) = stream.pipeline.set_video_bitrate(target)
+                        {
+                            tracing::warn!(%error, index, "auxiliary encoder could not adapt its bitrate");
+                        }
+                    }
                     Event::ClientFeatures { keyframe_requests , pointer_datagrams, local_cursor, rumble: plays_rumble, cursor_positions: wants_positions, frame_timing, privacy: wants_privacy, virtual_monitor: wants_virtual, gamepad_lights, guests, microphone: wants_microphone, video_formats } => {
                         let is_leader = members.is_leader(from);
                         let first_declaration = members.sessions.get(&from).is_some_and(|s| !s.features.declared);
@@ -3645,10 +3753,13 @@ async fn run_session(
                             }
                         };
                         last_configure = Instant::now();
+                        initial_auto_bitrate = false;
                         // A bitrate-only change retargets the running encoder (in
                         // place, or reopened in the background): no capture restart,
-                        // no gap. Auxiliary monitors keep their fixed bitrate.
-                        if width == options.width && fps == options.fps && pipeline.set_video_bitrate(members.limit(bitrate)).is_ok() {
+                        // no gap. If any backend needs a restart, take the
+                        // normal reconfigure path for all active monitors.
+                        if width == options.width && fps == options.fps && rates.encoded_size == (info.width, info.height) && pipeline.set_video_bitrate(members.limit(bitrate)).is_ok()
+                            && monitor_streams.values_mut().all(|stream| stream.configure(bitrate, members.auxiliary_limit(bitrate)).is_ok()) {
                             *options = requested;
                             rates = Rates::new(options, &info);
                             adaptive = !options.fixed_bitrate;
@@ -3877,6 +3988,8 @@ fn session_video(pipeline: &media::Pipeline, fps: u32, long_gop: bool) {
 /// network (client delay feedback, or the host's QUIC RTT for clients that
 /// send none), and the resolution/FPS ladder under the negotiated stream.
 struct Rates {
+    /// Native width (0) can resolve to a new size once PipeWire reports caps.
+    encoded_size: (u32, u32),
     adaptation: media::BitrateController,
     network: media::NetworkRateController,
     delay: Option<crate::congestion::DelayRateController>,
@@ -3899,6 +4012,7 @@ impl Rates {
         options.stepped_down = None;
         let now = Instant::now();
         Self {
+            encoded_size: (info.width, info.height),
             adaptation: media::BitrateController::new(options.bitrate),
             network: media::NetworkRateController::new(options.bitrate, now),
             delay: None,
@@ -4113,11 +4227,106 @@ impl CursorFeed {
     }
 }
 
+/// Reserve the new equal share before another output starts. Refuse an
+/// addition if it would make the minimum target impossible, or if a running
+/// backend cannot lower its target. The loop restores targets after a refusal.
+fn reserve_video_share(
+    primary: &media::Pipeline,
+    monitors: &BTreeMap<usize, MonitorEncoder>,
+    policy: &crate::guests::Policy,
+    sessions: usize,
+    streams: usize,
+) -> Result<()> {
+    let Some(share) = video_share(policy.bandwidth_cap, sessions, streams)? else {
+        return Ok(());
+    };
+    for pipeline in std::iter::once(primary).chain(monitors.values().map(|s| &s.pipeline)) {
+        if pipeline.video_bitrate()? > share {
+            pipeline.set_video_bitrate(share)?;
+        }
+    }
+    Ok(())
+}
+
+fn video_share(cap: Option<u32>, sessions: usize, streams: usize) -> Result<Option<u32>> {
+    let Some(cap) = cap else { return Ok(None) };
+    let share = cap / sessions.max(1) as u32 / streams.max(1) as u32;
+    ensure!(
+        share >= protocol::MIN_BITRATE,
+        "bandwidth cap too low for another video stream"
+    );
+    Ok(Some(share))
+}
+
+fn rebalance_video(
+    primary: &media::Pipeline,
+    target: u32,
+    monitors: &mut BTreeMap<usize, MonitorEncoder>,
+    members: &Members,
+) -> Result<()> {
+    let target = members.limit(target);
+    if primary.video_bitrate()? != target {
+        primary.set_video_bitrate(target)?;
+    }
+    for stream in monitors.values_mut() {
+        let requested = stream.desktop.bitrate;
+        stream.configure(requested, members.auxiliary_limit(requested))?;
+    }
+    Ok(())
+}
+
+struct MonitorRate {
+    controller: media::BitrateController,
+    ceiling: u32,
+    last_feedback: Option<Instant>,
+}
+
+impl MonitorRate {
+    fn new(ceiling: u32) -> Self {
+        Self {
+            controller: media::BitrateController::new(ceiling),
+            ceiling,
+            last_feedback: None,
+        }
+    }
+
+    fn observe(&mut self, now: Instant, queue_ms: u32, dropped_groups: u32) -> Option<u32> {
+        if self
+            .last_feedback
+            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(900))
+        {
+            return None;
+        }
+        self.last_feedback = Some(now);
+        self.controller.observe(queue_ms, dropped_groups)
+    }
+}
+
 struct MonitorEncoder {
     // Declaration order deliberately stops the pipeline before closing its fd.
     pipeline: media::Pipeline,
     _source: crate::capture::MonitorSource,
     desktop: Desktop,
+    rate: MonitorRate,
+}
+
+impl MonitorEncoder {
+    fn configure(&mut self, requested: u32, ceiling: u32) -> Result<()> {
+        let changed = self.rate.ceiling != ceiling;
+        let target = if changed {
+            ceiling
+        } else {
+            self.rate.controller.current()
+        };
+        if self.pipeline.video_bitrate()? != target {
+            self.pipeline.set_video_bitrate(target)?;
+        }
+        if changed {
+            self.rate = MonitorRate::new(ceiling);
+        }
+        self.desktop.bitrate = requested;
+        Ok(())
+    }
 }
 
 async fn monitor_encoder(
@@ -4136,7 +4345,7 @@ async fn monitor_encoder(
             source.pipeline.clone(),
             (info.width, info.height),
             options.fps,
-            options.bitrate,
+            members.auxiliary_limit(options.bitrate),
             track,
         ),
         events,
@@ -4147,6 +4356,7 @@ async fn monitor_encoder(
     Ok(MonitorEncoder {
         pipeline,
         _source: source,
+        rate: MonitorRate::new(members.auxiliary_limit(options.bitrate)),
         desktop: info,
     })
 }
@@ -4658,6 +4868,32 @@ async fn ordered_group(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cap_accounts_for_each_screen_and_viewer() -> Result<()> {
+        assert_eq!(video_share(None, 4, 5)?, None);
+        assert_eq!(video_share(Some(10_000), 1, 2)?, Some(5_000));
+        assert_eq!(video_share(Some(10_000), 2, 3)?, Some(1_666));
+        assert_eq!(video_share(Some(10_000), 4, 5)?, Some(500));
+        assert!(video_share(Some(9_999), 4, 5).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn auxiliary_feedback_is_independent_and_rate_limited() {
+        let now = Instant::now();
+        let mut screen = MonitorRate::new(8_000);
+        assert_eq!(screen.observe(now, 100, 0), Some(6_000));
+        assert_eq!(screen.observe(now, 100, 0), None);
+        assert_eq!(
+            screen.observe(now + Duration::from_secs(1), 0, 2),
+            Some(4_500)
+        );
+        for second in 2..=20 {
+            screen.observe(now + Duration::from_secs(second), 0, 0);
+        }
+        assert_eq!(screen.controller.current(), 8_000);
+    }
 
     /// A client that subscribes the moment it sees `desktop` announced finds
     /// every track, however slowly the host creates them (smoke.rs failed with

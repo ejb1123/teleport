@@ -193,9 +193,11 @@ request. Revoking a device while it waits keeps it out.
   or the user's graphical session from logind for the user service).
 - **Idle kick:** guests without keyboard, mouse or gamepad input for that
   long are disconnected. Owners never are.
-- **Bandwidth cap:** one encoder serves every session, so the host sends
-  `bitrate × sessions`. With a cap the encoder runs at most at
-  `cap / sessions`.
+- **Bandwidth cap** divides the total target by the number of connected
+  sessions and distinct video streams, including additional displays. The
+  host refuses another output if each would get less than 500 kbit/s. This
+  limits encoder targets. Actual traffic includes keyframe bursts, audio
+  and transport overhead.
 
 ## Sharing one stream
 

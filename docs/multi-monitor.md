@@ -45,11 +45,14 @@ windows; use **Use all displays** after the new layout settles. Remote monitor
 hotplug/re-enumeration is not implemented.
 
 Additional streams are created on demand. Each uses the requested resolution,
-FPS, codec, dynamic range, and **per-stream** bitrate. Auxiliary encoders currently
-use fixed targets; primary adaptation remains enabled unless the host disables
-it. Several 20 Mbps streams may therefore require substantially more than
-20 Mbps total bandwidth and multiple hardware encoder/decoder sessions. Audio
-plays only once. Linux NV12 and opt-in macOS GPU-surface presentation are preserved.
+FPS, codec, dynamic range and **per-stream** bitrate. Auxiliary encoders
+reduce their own bitrate under decoder pressure and recover on clean
+feedback unless the host selects fixed bitrate. Changing the requested
+bitrate affects all active streams. With `--bandwidth-cap`, each encoder
+gets at most the cap divided by viewers and active streams. For example,
+one viewer with two displays and a 10 Mbps host cap gets up to 5 Mbps
+per display. Closing a display returns its share. Without a cap, each
+display may consume the full requested bitrate. Audio plays only once.
 
 ## Verification
 

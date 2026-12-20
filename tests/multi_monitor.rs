@@ -68,6 +68,16 @@ async fn video_frame(track: &mut moq_net::track::Subscriber, floor: u64) -> Resu
 #[tokio::test]
 #[ignore = "requires local UDP sockets and GStreamer software encoder"]
 async fn independent_monitors_share_one_authenticated_session_and_restart_safely() -> Result<()> {
+    monitor_session(0).await
+}
+
+#[tokio::test]
+#[ignore = "requires local UDP sockets and GStreamer software encoder"]
+async fn bandwidth_budget_is_shared_and_reclaimed_when_a_monitor_closes() -> Result<()> {
+    monitor_session(10_000).await
+}
+
+async fn monitor_session(cap: u32) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let pairing_path = temp.path().join("pairing.json");
     let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
@@ -87,6 +97,8 @@ async fn independent_monitors_share_one_authenticated_session_and_restart_safely
                 "30",
                 "--bitrate",
                 "20000",
+                "--bandwidth-cap",
+                &cap.to_string(),
                 "--listen",
                 &address,
                 "--pairing-file",
@@ -267,13 +279,68 @@ async fn independent_monitors_share_one_authenticated_session_and_restart_safely
             host_us: None,
         }
     ));
-    assert!(matches!(
-        update(&mut updates).await?,
-        protocol::Update::Telemetry {
-            bitrate: 40_000,
-            ..
+    let protocol::Update::Telemetry { bitrate, .. } = update(&mut updates).await? else {
+        anyhow::bail!("missing bitrate telemetry")
+    };
+    assert_eq!(bitrate, if cap == 0 { 40_000 } else { cap / 2 });
+    if cap != 0 {
+        send(
+            &mut input,
+            &mut sequence,
+            protocol::Event::MonitorStream {
+                index: 1,
+                enabled: false,
+            },
+        )?;
+        loop {
+            match update(&mut updates).await? {
+                protocol::Update::MonitorStreamStopped {
+                    index: 1,
+                    requested: true,
+                    ..
+                } => break,
+                protocol::Update::Telemetry { .. } => continue,
+                other => anyhow::bail!("unexpected update {other:?}"),
+            }
         }
-    ));
+        let protocol::Update::Telemetry { bitrate, .. } = update(&mut updates).await? else {
+            anyhow::bail!("no telemetry after closing second display");
+        };
+        assert_eq!(bitrate, cap);
+    } else {
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        // A rate-only change must update the existing auxiliary encoder
+        // without rebuilding its pipeline. Ask again for its current metadata.
+        send(
+            &mut input,
+            &mut sequence,
+            protocol::Event::ConfigureVideo {
+                width: 320,
+                fps: 30,
+                bitrate: 8000,
+            },
+        )?;
+        send(
+            &mut input,
+            &mut sequence,
+            protocol::Event::MonitorStream {
+                index: 1,
+                enabled: true,
+            },
+        )?;
+        loop {
+            match update(&mut updates).await? {
+                protocol::Update::MonitorStream { desktop, .. } => {
+                    assert_eq!(desktop.bitrate, 8000);
+                    assert_eq!(desktop.video_start_group, resized.video_start_group);
+                    break;
+                }
+                protocol::Update::Desktop { desktop } => assert_eq!(desktop.bitrate, 8000),
+                protocol::Update::Telemetry { .. } => continue,
+                other => anyhow::bail!("unexpected update {other:?}"),
+            }
+        }
+    }
     send(&mut input, &mut sequence, protocol::Event::ReleaseAll)?;
     drop(session);
     Ok(())
