@@ -3350,11 +3350,10 @@ async fn run_session(
                         options.stepped_down = (rates.ladder.level() > 0).then_some(protocol::SteppedDown { width: top.width, fps: top.fps, kbps });
                         (options.width, options.fps) = if rates.ladder.level() == 0 { rates.negotiated } else { (step.width, step.fps) };
                         tracing::info!(width = step.width, fps = step.fps, kbps, level = rates.ladder.level(), "stepped video for available bitrate");
-                        capture.release_all().await;
                         while_starting(retire(pipeline), &mut events, capture, &mut members).await?;
                         video_start_group = video_barrier(&video)?;
                         let info = desktop(options, capture, video_start_group)?;
-                        capture.select_monitor(capture.active_monitor).await?;
+                        capture.refresh_monitor().await?;
                         pipeline = while_starting(start_encoder(options, capture.pipeline_source_for_range(options.dynamic_range)?, (info.width, info.height), options.fps, kbps, &video), &mut events, capture, &mut members).await?;
                         session_video(&pipeline, options.fps, long_gop);
                         encoder_metrics = pipeline.encoder_metrics()?;
@@ -3657,11 +3656,10 @@ async fn run_session(
                             members.desktop(&info)?;
                             continue;
                         }
-                        capture.release_all().await;
                         while_starting(retire(pipeline), &mut events, capture, &mut members).await?;
                         video_start_group = video_barrier(&video)?;
                         info.video_start_group = video_start_group;
-                        capture.select_monitor(capture.active_monitor).await?;
+                        capture.refresh_monitor().await?;
                         pipeline = while_starting(start_encoder(options, capture.pipeline_source_for_range(options.dynamic_range)?, (info.width, info.height), fps, members.limit(bitrate), &video), &mut events, capture, &mut members).await?;
                         session_video(&pipeline, fps, long_gop);
                         *options = requested;

@@ -160,8 +160,9 @@ F8 and the warning log identify the replacement. For a controlled comparison,
 choose **Decoder: software** before connecting. This bypasses hardware selection;
 the default remains hardware. Mac/NVIDIA selection is unaffected.
 
-Quality changes restart the video encoder for that authenticated session and
-release held input. A MoQ video-group barrier accompanies the updated desktop
+Resolution and frame rate changes restart the video encoder for that session.
+During a same-monitor quality change, held keys, drags and scroll gestures
+continue. Switching monitors or relinquishing control still releases input. A MoQ video-group barrier accompanies the updated desktop
 metadata; pre-change frames cannot unlock input or satisfy the configured-frame
 check, including same-size display switches. Unknown frame timestamps after a
 barrier fail closed rather than guessing a generation. A per-frame reference

@@ -19,6 +19,7 @@ struct Screen {
     desktop: Option<Desktop>,
     chrome: crate::fullscreen::Chrome,
     wheel: crate::scroll::Scroller,
+    scroll_queue: ScrollQueue,
     pipeline: Option<media::Pipeline>,
     worker: Option<Network>,
     image: Option<media::LatestImage>,
@@ -130,14 +131,53 @@ impl Displays {
     /// Coalesced trackpad deltas and gesture ends of every monitor window.
     pub fn poll_scroll(&mut self, now: Instant) -> Result<()> {
         for screen in &mut self.screens {
-            send_scroll(&self.events, screen.remote, screen.wheel.poll(now))?;
+            screen
+                .scroll_queue
+                .send_scroll(&self.events, screen.remote, screen.wheel.poll(now))?;
         }
         Ok(())
     }
-    /// A platform gesture phase (macOS) after the batch's last wheel event.
-    pub fn scroll_marker(&mut self, marker: crate::scroll::Marker, now: Instant) -> Result<()> {
+    pub fn scroll_deadline(&self) -> Option<Instant> {
+        self.screens
+            .iter()
+            .filter_map(|screen| screen.wheel.deadline())
+            .min()
+    }
+    pub fn flush_scroll(&mut self, now: Instant) -> Result<()> {
         for screen in &mut self.screens {
-            send_scroll(
+            screen.scroll_queue.send_scroll(
+                &self.events,
+                screen.remote,
+                screen.wheel.before_key(now),
+            )?;
+        }
+        Ok(())
+    }
+    pub fn reset_scroll(&mut self, window: u32) -> Result<()> {
+        if let Some(screen) = self
+            .screens
+            .iter_mut()
+            .find(|s| s.canvas.window().id() == window)
+        {
+            screen
+                .scroll_queue
+                .send_scroll(&self.events, screen.remote, screen.wheel.reset())?;
+        }
+        Ok(())
+    }
+    /// macOS phases apply only to the monitor receiving the gesture.
+    pub fn scroll_marker(
+        &mut self,
+        window: u32,
+        marker: crate::scroll::Marker,
+        now: Instant,
+    ) -> Result<()> {
+        if let Some(screen) = self
+            .screens
+            .iter_mut()
+            .find(|s| s.canvas.window().id() == window)
+        {
+            screen.scroll_queue.send_scroll(
                 &self.events,
                 screen.remote,
                 screen.wheel.marker(marker, now),
@@ -146,6 +186,12 @@ impl Displays {
         Ok(())
     }
     pub fn stop(&mut self) {
+        for screen in &mut self.screens {
+            let _ =
+                screen
+                    .scroll_queue
+                    .send_scroll(&self.events, screen.remote, screen.wheel.reset());
+        }
         let _ = self.events.try_send(Event::ReleaseAll);
         for screen in self.screens.drain(..) {
             let _ = self.events.try_send(Event::MonitorStream {
@@ -196,11 +242,13 @@ impl Displays {
                 remote,
                 desktop: None,
                 chrome,
+                scroll_queue: ScrollQueue::default(),
                 wheel: crate::scroll::Scroller::new(
                     self.smooth_scroll,
                     self.options.scroll_speed,
                     self.options.scroll_direction,
-                ),
+                )
+                .with_device(self.options.scroll_device),
                 pipeline: None,
                 worker: None,
                 image: None,
@@ -230,12 +278,23 @@ impl Displays {
         );
         for screen in &mut self.screens {
             if screen.remote == index {
+                // Encoder-only changes preserve the current gesture. A
+                // resized virtual desktop changes the pointer mapping.
+                if screen.desktop.as_ref().is_some_and(|old| {
+                    (old.native_width, old.native_height)
+                        != (desktop.native_width, desktop.native_height)
+                }) {
+                    screen.scroll_queue.send_scroll(
+                        &self.events,
+                        screen.remote,
+                        screen.wheel.reset(),
+                    )?;
+                }
                 screen.desktop = Some(desktop.clone());
                 screen.ready = false;
                 screen.dirty = true;
                 screen.frame = None;
                 screen.texture = None;
-                send_scroll(&self.events, screen.remote, screen.wheel.reset())?;
             }
         }
         Ok(())
@@ -246,6 +305,7 @@ impl Displays {
         event: &SdlEvent,
         desktop: &Desktop,
         runtime: &Runtime,
+        device: Option<crate::scroll::Device>,
     ) -> Result<bool> {
         if matches!(
             event,
@@ -287,7 +347,11 @@ impl Displays {
             } => {
                 screen.pointer = None;
                 screen.buttons = 0;
-                send_scroll(&self.events, screen.remote, screen.wheel.reset())?;
+                screen.scroll_queue.send_scroll(
+                    &self.events,
+                    screen.remote,
+                    screen.wheel.reset(),
+                )?;
             }
             SdlEvent::Window {
                 win_event: WindowEvent::Leave,
@@ -321,6 +385,9 @@ impl Displays {
             && screen.chrome.visible()
             && (0..TOOLBAR_HEIGHT as i32).contains(&y)
         {
+            screen
+                .scroll_queue
+                .send_scroll(&self.events, screen.remote, screen.wheel.reset())?;
             send(&self.events, Event::ReleaseAll)?;
             if x < 260 && desktop.monitors.len() > 1 && screen.ready {
                 let old = screen.remote;
@@ -367,7 +434,7 @@ impl Displays {
                 | SdlEvent::MouseButtonDown { .. }
                 | SdlEvent::MouseButtonUp { .. }
         ) {
-            send_scroll(
+            screen.scroll_queue.send_scroll(
                 &self.events,
                 screen.remote,
                 screen.wheel.flush(Instant::now()),
@@ -386,7 +453,7 @@ impl Displays {
                 x, y, mouse_btn, ..
             } => {
                 if let Some(event_motion) = motion(x, y) {
-                    send(&self.events, event_motion)?;
+                    send_pointer_input(&self.events, event_motion)?;
                     if let Some(button) = button(mouse_btn, self.extra_mouse_buttons) {
                         send(
                             &self.events,
@@ -411,14 +478,6 @@ impl Displays {
                 ..
             } => {
                 let now = Instant::now();
-                let (markers, device) = crate::scroll::platform::take(true);
-                for marker in markers {
-                    send_scroll(
-                        &self.events,
-                        screen.remote,
-                        screen.wheel.marker(marker, now),
-                    )?;
-                }
                 let target = screen
                     .chrome
                     .pointer(mouse_x, mouse_y, window, screen.size)
@@ -433,7 +492,9 @@ impl Displays {
                     device,
                     now,
                 )?;
-                send_scroll(&self.events, screen.remote, batch)?;
+                screen
+                    .scroll_queue
+                    .send_scroll(&self.events, screen.remote, batch)?;
             }
             SdlEvent::KeyDown {
                 scancode: Some(code),
@@ -498,21 +559,25 @@ impl Displays {
 }
 /// Scroll events of a monitor window: its pointer positions are that
 /// monitor's.
-fn send_scroll(events: &mpsc::Sender<Event>, remote: usize, batch: Vec<Event>) -> Result<()> {
-    for event in batch {
-        send(
+impl ScrollQueue {
+    fn send_scroll(
+        &mut self,
+        events: &mpsc::Sender<Event>,
+        remote: usize,
+        batch: Vec<Event>,
+    ) -> Result<()> {
+        self.send(
             events,
-            match event {
+            batch.into_iter().map(|event| match event {
                 Event::Motion { x, y } => Event::MonitorMotion {
                     index: remote,
                     x,
                     y,
                 },
                 other => other,
-            },
-        )?;
+            }),
+        )
     }
-    Ok(())
 }
 
 impl Drop for Displays {
@@ -884,6 +949,63 @@ fn validate_frame(frame: &media::Image) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auxiliary_scroll_flushes_to_its_monitor_before_modifier_release() -> Result<()> {
+        use crate::scroll::{Direction, Scroller, Target};
+        let start = Instant::now();
+        let mut wheel = Scroller::new(true, 1., Direction::Auto);
+        let mut queue = ScrollQueue::default();
+        let (sender, mut receiver) = mpsc::channel(8);
+        for ms in [0, 1] {
+            let batch = wheel.wheel(
+                (0, 0),
+                (0., 0.25),
+                false,
+                Target::Desktop(0.25, 0.5),
+                None,
+                start + Duration::from_millis(ms),
+            )?;
+            queue.send_scroll(&sender, 1, batch)?;
+        }
+        queue.send_scroll(
+            &sender,
+            1,
+            wheel.before_key(start + Duration::from_millis(2)),
+        )?;
+        send(
+            &sender,
+            Event::Key {
+                code: 29,
+                down: false,
+            },
+        )?;
+        queue.send_scroll(&sender, 1, wheel.reset())?;
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::MonitorMotion { index: 1, .. })
+        ));
+        for _ in 0..2 {
+            assert!(matches!(
+                receiver.try_recv(),
+                Ok(Event::ScrollSmooth {
+                    dy: 2.5,
+                    finish: false,
+                    ..
+                })
+            ));
+        }
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::Key { down: false, .. })
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::ScrollSmooth { finish: true, .. })
+        ));
+        Ok(())
+    }
+
     #[test]
     fn monitor_remapping_wraps_and_shared_tracks_remain_live() {
         assert_eq!(next_monitor(0, 2), Some(1));

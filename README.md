@@ -492,7 +492,10 @@ to separate networking/decoding problems from portal/capture problems.
 - Native SDL window, resizable with letterboxing and correctly mapped pointer
   coordinates; video, keyboard, mouse buttons, and scrolling: wheels in
   notches, trackpads as smooth pixels with macOS momentum on portal hosts
-  (`--scroll-speed`, `--scroll-direction`; docs/scrolling.md).
+  (`--scroll-speed`, `--scroll-direction`). If scrolling feels too slow or
+  jumps on a high-resolution device, choose **Stream settings → Input →
+  Scroll device** or use `--scroll-device wheel` or `--scroll-device trackpad`.
+  See [scrolling](docs/scrolling.md).
 - Host CLI defaults to 1280-pixel stream width, 60 fps (up to 240 with `--fps`),
   8 Mbps H.264 (scaled with size and frame rate unless `--bitrate` is given); the launcher
   matches the client window and display. Tune with `--width`, `--fps`, and

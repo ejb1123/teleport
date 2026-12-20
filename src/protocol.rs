@@ -1310,7 +1310,7 @@ impl Event {
             Self::Motion { .. }
                 | Self::MonitorMotion { .. }
                 | Self::Scroll { .. }
-                | Self::ScrollSmooth { .. }
+                | Self::ScrollSmooth { finish: false, .. }
                 | Self::Feedback { .. }
                 | Self::NetworkFeedback { .. }
                 | Self::MonitorFeedback { .. }
@@ -2475,11 +2475,12 @@ mod tests {
             back,
             Event::ScrollSmooth { dx, dy, finish: true } if dx == -1.5 && dy == 12.25
         ));
-        assert!(back.validate().is_ok() && back.is_lossy());
+        assert!(back.validate().is_ok() && !back.is_lossy());
         // `finish` may be left out mid-gesture.
         let back: Event =
             serde_json::from_str(r#"{"type":"scroll_smooth","dx":0.0,"dy":3.0}"#).unwrap();
         assert!(matches!(back, Event::ScrollSmooth { finish: false, .. }));
+        assert!(back.is_lossy());
         for (dx, dy) in [
             (f64::NAN, 0.0),
             (0.0, f64::INFINITY),

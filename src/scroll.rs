@@ -10,7 +10,8 @@
 //!   as more wheel events; SDL drops the gesture phases. On macOS the client
 //!   reads them itself (src/mac_scroll.rs): [`Device`] per wheel event and
 //!   [`Marker`]s for the phases.
-//! - Wayland (SDL3) reports wheels in whole notches (value120 / 120) and
+//! - Windows reports fractions of a detent (WM_MOUSEWHEEL / WHEEL_DELTA).
+//! - Wayland (SDL3) reports wheels in notch units (value120 / 120) and
 //!   fingers in pixels / 10; X11 XInput2 reports smooth valuators the same
 //!   way, one unit per notch. There the device is guessed (a gesture whose
 //!   first delta is fractional is a trackpad) and a gesture ends after
@@ -92,6 +93,15 @@ impl Direction {
     }
 }
 
+/// Override SDL's ambiguous fractional units on systems without device IDs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum DeviceMode {
+    #[default]
+    Auto,
+    Wheel,
+    Trackpad,
+}
+
 /// Where the pointer is for a wheel event.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Target {
@@ -137,10 +147,11 @@ struct Gesture {
     /// Smooth pixels not yet sent.
     pending: [f64; 2],
     last_sent: Option<Instant>,
-    /// A smooth delta went out: the gesture owes the host a `finish`.
+    /// At least one delta or notch went out in this gesture.
     sent: bool,
-    /// Last position sent before this gesture's deltas.
+    /// Position of this gesture's current batch.
     position: Option<(f64, f64)>,
+    positioned: bool,
 }
 
 impl Gesture {
@@ -154,6 +165,7 @@ impl Gesture {
             last_sent: None,
             sent: false,
             position: None,
+            positioned: false,
         }
     }
 
@@ -165,6 +177,15 @@ impl Gesture {
             self.last + GESTURE_END
         }
     }
+
+    fn position_pointer(&mut self, events: &mut Vec<Event>) {
+        if !self.positioned
+            && let Some((x, y)) = self.position
+        {
+            events.push(Event::Motion { x, y });
+            self.positioned = true;
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -172,6 +193,7 @@ pub struct Scroller {
     smooth_host: bool,
     pixels_per_unit: f64,
     direction: Direction,
+    mode: DeviceMode,
     /// Whole-notch remainder (wheels), in notches.
     notches: [f64; 2],
     /// Smooth input to a discrete host, in pixels.
@@ -192,19 +214,24 @@ impl Scroller {
             smooth_host,
             pixels_per_unit: PIXELS_PER_UNIT * speed.clamp(0.1, 10.0),
             direction,
+            mode: DeviceMode::Auto,
             notches: [0.0; 2],
             pixels: [0.0; 2],
             gesture: None,
         }
     }
 
+    pub fn with_device(mut self, mode: DeviceMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
     /// Forgets partial deltas (focus changes, toolbar clicks, new streams),
     /// finishing an open smooth gesture.
     pub fn reset(&mut self) -> Vec<Event> {
-        let events = self.end(Instant::now());
         self.notches = [0.0; 2];
         self.pixels = [0.0; 2];
-        events
+        self.end(Instant::now())
     }
 
     /// Translates one SDL wheel event. `integer` and `precise` are SDL's
@@ -244,6 +271,11 @@ impl Scroller {
         if delta == [0.0, 0.0] {
             return Ok(events);
         }
+        let device = match self.mode {
+            DeviceMode::Auto => device,
+            DeviceMode::Wheel => None,
+            DeviceMode::Trackpad => device.filter(|d| d.precise),
+        };
         if self.gesture.as_ref().is_some_and(|gesture| {
             now >= gesture.end_at()
                 // A mouse wheel during trackpad coasting, or the other way.
@@ -251,9 +283,11 @@ impl Scroller {
         }) {
             events.extend(self.end(now));
         }
-        let smooth = match device {
-            Some(device) => device.precise,
-            None => delta
+        let smooth = match (self.mode, device) {
+            (DeviceMode::Wheel, _) => false,
+            (DeviceMode::Trackpad, _) => true,
+            (_, Some(device)) => device.precise,
+            (_, None) => delta
                 .iter()
                 .any(|value| (value - value.round()).abs() > 1e-3),
         };
@@ -273,16 +307,14 @@ impl Scroller {
             Target::Desktop(x, y) => Some((x, y)),
             _ => None,
         };
-        // Clicks and wheel steps land where the pointer is: the host gets
-        // its position first, never a stale coalesced motion afterwards.
-        let motion = |events: &mut Vec<Event>, gesture: &mut Gesture| {
-            if let Some((x, y)) = position
-                && gesture.position != Some((x, y))
-            {
-                events.push(Event::Motion { x, y });
-                gesture.position = Some((x, y));
+        if gesture.position != position {
+            // Coalescing across a target change would scroll the wrong pane.
+            if gesture.pending != [0.0; 2] {
+                Self::send_smooth(gesture, now, false, &mut events);
             }
-        };
+            gesture.position = position;
+            gesture.positioned = false;
+        }
         let mut steps = [0_i32; 2];
         if gesture.smooth && self.smooth_host {
             for (pending, value) in gesture.pending.iter_mut().zip(delta) {
@@ -292,7 +324,6 @@ impl Scroller {
                 .last_sent
                 .is_none_or(|sent| now.saturating_duration_since(sent) >= SMOOTH_INTERVAL)
             {
-                motion(&mut events, gesture);
                 Self::send_smooth(gesture, now, false, &mut events);
             }
             return Ok(events);
@@ -315,19 +346,17 @@ impl Scroller {
         if steps == [0, 0] {
             return Ok(events);
         }
-        motion(&mut events, gesture);
-        while steps != [0, 0] {
-            let x = steps[0].clamp(-20, 20);
-            let y = steps[1].clamp(-20, 20);
-            events.push(Event::Scroll { x, y });
-            steps[0] -= x;
-            steps[1] -= y;
-        }
+        gesture.position_pointer(&mut events);
+        gesture.sent = true;
+        events.extend(notch_batches(steps).map(|(x, y)| Event::Scroll { x, y }));
         Ok(events)
     }
 
     /// A platform gesture phase, in order with the wheel events.
     pub fn marker(&mut self, marker: Marker, now: Instant) -> Vec<Event> {
+        if self.mode == DeviceMode::Wheel {
+            return Vec::new();
+        }
         match marker {
             Marker::Touch => {
                 // A touch stops coasting at once, as in a Mac window: end
@@ -382,12 +411,30 @@ impl Scroller {
     /// Sends pending smooth deltas now (before pointer movement or a click,
     /// so they land after the scroll that preceded them locally).
     pub fn flush(&mut self, now: Instant) -> Vec<Event> {
-        let mut events = Vec::new();
-        if let Some(gesture) = &mut self.gesture
-            && gesture.pending != [0.0, 0.0]
+        // The fallback notch must precede changes of pointer or modifiers too.
+        if self
+            .gesture
+            .as_ref()
+            .is_some_and(|g| self.fallback(g).is_some())
         {
-            Self::send_smooth(gesture, now, false, &mut events);
+            return self.end(now);
         }
+        let mut events = Vec::new();
+        if let Some(gesture) = &mut self.gesture {
+            if gesture.pending != [0.0, 0.0] {
+                Self::send_smooth(gesture, now, false, &mut events);
+            }
+            // Intervening motion may change the host pointer independently.
+            gesture.positioned = false;
+        }
+        events
+    }
+
+    /// A partial detent must not carry over to a different modifier state.
+    pub fn before_key(&mut self, now: Instant) -> Vec<Event> {
+        let events = self.flush(now);
+        self.pixels = [0.; 2];
+        self.notches = [0.; 2];
         events
     }
 
@@ -401,11 +448,33 @@ impl Scroller {
         })
     }
 
+    /// An SDL fraction without device metadata can be a high-resolution
+    /// wheel. Preserve a complete detent on a discrete host even when
+    /// the entire gesture was shorter than a trackpad step.
+    fn fallback(&self, gesture: &Gesture) -> Option<Event> {
+        if self.mode != DeviceMode::Auto
+            || !gesture.smooth
+            || self.smooth_host
+            || gesture.phased
+            || gesture.sent
+        {
+            return None;
+        }
+        let [x, y] = self
+            .pixels
+            .map(|px| whole(px / self.pixels_per_unit).signum());
+        ((x, y) != (0, 0)).then_some(Event::Scroll { x, y })
+    }
+
     fn end(&mut self, now: Instant) -> Vec<Event> {
         let mut events = Vec::new();
         if let Some(mut gesture) = self.gesture.take() {
             if gesture.smooth && self.smooth_host && (gesture.sent || gesture.pending != [0.0; 2]) {
                 Self::send_smooth(&mut gesture, now, true, &mut events);
+            }
+            if let Some(step) = self.fallback(&gesture) {
+                gesture.position_pointer(&mut events);
+                events.push(step);
             }
             if gesture.smooth {
                 // A trackpad's leftover fraction of a notch is not owed to
@@ -418,6 +487,9 @@ impl Scroller {
 
     fn send_smooth(gesture: &mut Gesture, now: Instant, finish: bool, events: &mut Vec<Event>) {
         let [mut dx, mut dy] = gesture.pending;
+        if dx != 0.0 || dy != 0.0 {
+            gesture.position_pointer(events);
+        }
         gesture.pending = [0.0; 2];
         gesture.last_sent = Some(now);
         gesture.sent = true;
@@ -445,6 +517,18 @@ fn whole(value: f64) -> i32 {
     (value + value.signum() * 1e-6).trunc() as i32
 }
 
+fn notch_batches(mut steps: [i32; 2]) -> impl Iterator<Item = (i32, i32)> {
+    std::iter::from_fn(move || {
+        if steps == [0, 0] {
+            return None;
+        }
+        let [x, y] = steps.map(|value| value.clamp(-20, 20));
+        steps[0] -= x;
+        steps[1] -= y;
+        Some((x, y))
+    })
+}
+
 /// Host side: smooth pixels to whole notches for backends without smooth
 /// scrolling (XTest buttons 4-7), if a client sends them anyway.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -456,17 +540,22 @@ pub struct Notches {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl Notches {
     /// Whole notches (SDL signs: +y up, +x right) for these pixels.
-    pub fn add(&mut self, dx: f64, dy: f64, finish: bool) -> (i32, i32) {
+    pub fn add(
+        &mut self,
+        dx: f64,
+        dy: f64,
+        finish: bool,
+    ) -> impl Iterator<Item = (i32, i32)> + use<> {
         let mut steps = [0; 2];
         for (index, value) in [dx, dy].into_iter().enumerate() {
             self.pixels[index] += value;
-            steps[index] = whole(self.pixels[index] / PIXELS_PER_NOTCH).clamp(-20, 20);
+            steps[index] = whole(self.pixels[index] / PIXELS_PER_NOTCH);
             self.pixels[index] -= f64::from(steps[index]) * PIXELS_PER_NOTCH;
         }
         if finish {
             self.pixels = [0.0; 2];
         }
-        (steps[0], steps[1])
+        notch_batches(steps)
     }
 }
 
@@ -479,7 +568,7 @@ pub mod platform {
     #[cfg(target_os = "macos")]
     pub use crate::mac_scroll::{Monitor, take};
 
-    /// No gesture information here: [`take`] always returns none.
+    /// No native phase monitor here.
     #[cfg(not(target_os = "macos"))]
     pub struct Monitor;
 
@@ -493,8 +582,14 @@ pub mod platform {
     /// Markers queued before the next wheel event, and that event's device
     /// (`wheel`: true for an SDL wheel event, false for the batch's end).
     #[cfg(not(target_os = "macos"))]
-    pub fn take(_wheel: bool) -> (Vec<Marker>, Option<Device>) {
-        (Vec::new(), None)
+    pub fn take(wheel: bool) -> (Vec<Marker>, Option<Device>) {
+        // SDL's Windows backend divides WM_MOUSE[H]WHEEL by WHEEL_DELTA.
+        // A fractional value is still measured in detents.
+        let device = (cfg!(windows) && wheel).then_some(Device {
+            precise: false,
+            momentum: false,
+        });
+        (Vec::new(), device)
     }
 }
 
@@ -542,6 +637,33 @@ mod tests {
 
     fn finishes(events: &[Event]) -> usize {
         smooth_total(events).2
+    }
+
+    #[test]
+    fn wheel_override_preserves_repeated_partial_detents_and_trackpad_accepts_whole_units()
+    -> Result<()> {
+        let start = Instant::now();
+        let mut wheel = Scroller::new(false, 1.6, Direction::Auto).with_device(DeviceMode::Wheel);
+        let mut events = vec![];
+        for i in 0..12 {
+            events.extend(wheel.wheel(
+                (0, 0),
+                (0., 0.25),
+                false,
+                CENTRE,
+                None,
+                at(start, i * 10),
+            )?);
+        }
+        assert_eq!(notch_total(&events), (0, 3));
+        let mut pad = Scroller::new(true, 1., Direction::Auto).with_device(DeviceMode::Trackpad);
+        let events = pad.wheel((0, 1), (0., 1.), false, CENTRE, WHEEL, start)?;
+        assert!(matches!(
+            events.last(),
+            Some(Event::ScrollSmooth { dy: 10., .. })
+        ));
+        assert_eq!(finishes(&pad.poll(at(start, 110))), 1);
+        Ok(())
     }
 
     #[test]
@@ -869,11 +991,89 @@ mod tests {
     #[test]
     fn host_notches_from_pixels() {
         let mut notches = Notches::default();
-        assert_eq!(notches.add(0.0, 30.0, false), (0, 0));
-        assert_eq!(notches.add(0.0, 30.0, false), (0, 1));
-        assert_eq!(notches.add(-120.0, 0.0, false), (-2, 0));
+        assert!(notches.add(0.0, 30.0, false).next().is_none());
+        assert!(notches.add(0.0, 30.0, false).eq([(0, 1)]));
+        assert!(notches.add(-120.0, 0.0, false).eq([(-2, 0)]));
         // Finish drops the remainder (10 px down, -20 px right).
-        assert_eq!(notches.add(0.0, 0.0, true), (0, 0));
-        assert_eq!(notches.add(0.0, 45.0, false), (0, 0));
+        assert!(notches.add(0.0, 0.0, true).next().is_none());
+        assert!(notches.add(0.0, 45.0, false).next().is_none());
+        assert!(
+            notches
+                .add(4000.0, -2300.0, true)
+                .eq([(20, -20), (20, -20), (20, -5), (20, 0)])
+        );
+        assert!(notches.add(0.0, 0.0, false).next().is_none());
+    }
+
+    #[test]
+    fn partial_detents_survive_discrete_fallback_without_speeding_up_long_gestures() -> Result<()> {
+        let start = Instant::now();
+        for (device, delta, count, expected) in [
+            (None, 0.25, 4, 1),
+            (None, 0.25, 3, 0),
+            (None, -0.5, 12, -1),
+            (TRACKPAD, 0.25, 4, 0),
+            (WHEEL, 0.25, 4, 1),
+        ] {
+            let mut scroller = Scroller::new(false, 1.0, Direction::Auto);
+            let mut events = Vec::new();
+            for i in 0..count {
+                events.extend(scroller.wheel(
+                    (0, 0),
+                    (0., delta),
+                    false,
+                    CENTRE,
+                    device,
+                    at(start, i * 10),
+                )?);
+            }
+            events.extend(scroller.poll(at(start, 1000)));
+            assert_eq!(notch_total(&events), (0, expected));
+            assert!(scroller.reset().is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_respects_key_changes_focus_and_explicit_trackpads() -> Result<()> {
+        let start = Instant::now();
+        let mut scroller = Scroller::new(false, 1., Direction::Auto);
+        let add = |s: &mut Scroller| s.wheel((0, 0), (0., 1.25), false, CENTRE, None, start);
+        assert!(add(&mut scroller)?.is_empty());
+        assert!(scroller.reset().is_empty());
+        assert!(add(&mut scroller)?.is_empty());
+        assert_eq!(notch_total(&scroller.before_key(at(start, 10))), (0, 1));
+        assert!(scroller.poll(at(start, 200)).is_empty());
+        let mut trackpad = scroller.with_device(DeviceMode::Trackpad);
+        assert!(add(&mut trackpad)?.is_empty());
+        assert!(trackpad.poll(at(start, 200)).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn coalesced_deltas_do_not_cross_target_changes() -> Result<()> {
+        let start = Instant::now();
+        let mut scroller = Scroller::new(true, 1., Direction::Auto);
+        let other = Target::Desktop(0.75, 0.25);
+        scroller.wheel((0, 0), (0., 0.5), false, CENTRE, TRACKPAD, start)?;
+        assert!(
+            scroller
+                .wheel((0, 0), (0., 0.5), false, CENTRE, TRACKPAD, at(start, 1))?
+                .is_empty()
+        );
+        let old = scroller.wheel((0, 0), (0., -0.5), false, other, TRACKPAD, at(start, 2))?;
+        assert!(matches!(
+            old.as_slice(),
+            [Event::ScrollSmooth { dy: 5., .. }]
+        ));
+        let next = scroller.poll(at(start, 10));
+        assert!(matches!(
+            next.as_slice(),
+            [
+                Event::Motion { x: 0.75, y: 0.25 },
+                Event::ScrollSmooth { dy: -5., .. }
+            ]
+        ));
+        Ok(())
     }
 }

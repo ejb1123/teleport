@@ -53,6 +53,10 @@ pub struct Capture {
     buttons: BTreeSet<u8>,
     /// X11: smooth scroll pixels not yet a whole wheel notch.
     scroll_notches: crate::scroll::Notches,
+    /// The portal has received smooth deltas without a matching axis stop.
+    scrolling: bool,
+    #[cfg(test)]
+    fail_injection: bool,
     /// Virtual gamepads for this session (no-ops on the test backend).
     gamepads: crate::gamepad::Gamepads,
     /// How this capture was opened, so a lost portal session can be recreated.
@@ -616,6 +620,9 @@ impl Capture {
             keys: BTreeSet::new(),
             buttons: BTreeSet::new(),
             scroll_notches: Default::default(),
+            scrolling: false,
+            #[cfg(test)]
+            fail_injection: false,
             gamepads: crate::gamepad::Gamepads::new(false),
             virtual_mode,
             virtual_available: false,
@@ -774,6 +781,19 @@ impl Capture {
             .context("monitor index is out of range")?;
         let (width, height) = (monitor.width, monitor.height);
         self.release_all().await;
+        self.refresh_source(index).await?;
+        self.active_monitor = index;
+        self.width = width;
+        self.height = height;
+        Ok(())
+    }
+
+    /// Restart video on the current monitor without interrupting held input.
+    pub async fn refresh_monitor(&mut self) -> Result<()> {
+        self.refresh_source(self.active_monitor).await
+    }
+
+    async fn refresh_source(&mut self, index: usize) -> Result<()> {
         // A new GStreamer pipeline creates a new PipeWire core. Obtain a fresh
         // authorized socket rather than replaying the core handshake on a socket
         // whose previous core has already disconnected.
@@ -786,9 +806,6 @@ impl Capture {
                 *fd = remote;
             }
         }
-        self.active_monitor = index;
-        self.width = width;
-        self.height = height;
         Ok(())
     }
 
@@ -841,6 +858,8 @@ impl Capture {
     }
 
     async fn key(&self, code: u16, down: bool) -> Result<()> {
+        #[cfg(test)]
+        ensure!(!self.fail_injection, "simulated key injection failure");
         match &self.backend {
             Backend::Portal { proxy, session, .. } => {
                 proxy
@@ -872,6 +891,8 @@ impl Capture {
     }
 
     async fn button(&self, button: u8, down: bool) -> Result<()> {
+        #[cfg(test)]
+        ensure!(!self.fail_injection, "simulated button injection failure");
         match &self.backend {
             Backend::Portal { proxy, session, .. } => {
                 let code = evdev_button(button).context("unsupported button")?;
@@ -906,7 +927,7 @@ impl Capture {
     /// Host injects `Event::ScrollSmooth` as pixels (portal); X11 turns it
     /// into whole notches, so clients keep their own notch path there.
     pub fn smooth_scroll(&self) -> bool {
-        !matches!(self.backend, Backend::X11 { .. })
+        matches!(self.backend, Backend::Portal { .. } | Backend::Test)
     }
 
     /// Whole wheel notches, SDL signs (+y up, +x right).
@@ -949,13 +970,35 @@ impl Capture {
         Ok(())
     }
 
+    async fn smooth_axis(&mut self, dx: f64, dy: f64, finish: bool) -> Result<()> {
+        #[cfg(test)]
+        ensure!(!self.fail_injection, "simulated scroll injection failure");
+        match &self.backend {
+            Backend::Portal { proxy, session, .. } => {
+                // The portal's positive vertical direction is down.
+                proxy.notify_pointer_axis(session, dx, -dy, finish).await?;
+            }
+            Backend::Test => tracing::info!(dx, dy, finish, "test host smooth scroll"),
+            Backend::X11 { .. } => {
+                for (x, y) in self.scroll_notches.add(dx, dy, finish) {
+                    self.scroll_notches(x, y).await?;
+                }
+                return Ok(());
+            }
+            Backend::Kms { .. } => return Ok(()),
+        }
+        self.scrolling = !finish;
+        Ok(())
+    }
+
     pub async fn input(&mut self, event: Event) -> Result<()> {
         event.validate()?;
         match event {
             Event::Key { code, down } => {
                 if down {
-                    if self.keys.insert(code) {
+                    if !self.keys.contains(&code) {
                         self.key(code, true).await?;
+                        self.keys.insert(code);
                     }
                 } else if self.keys.contains(&code) {
                     self.key(code, false).await?;
@@ -964,8 +1007,9 @@ impl Capture {
             }
             Event::Button { button, down } => {
                 if down {
-                    if self.buttons.insert(button) {
+                    if !self.buttons.contains(&button) {
                         self.button(button, true).await?;
+                        self.buttons.insert(button);
                     }
                 } else if self.buttons.contains(&button) {
                     self.button(button, false).await?;
@@ -1030,21 +1074,7 @@ impl Capture {
                 Backend::Test | Backend::Kms { .. } => (),
             },
             Event::Scroll { x, y } => self.scroll_notches(x, y).await?,
-            Event::ScrollSmooth { dx, dy, finish } => match &self.backend {
-                // Portal pixels: +dy scrolls down. `finish` ends the gesture
-                // (compositors that implement it start kinetic scrolling).
-                Backend::Portal { proxy, session, .. } => {
-                    proxy.notify_pointer_axis(session, dx, -dy, finish).await?
-                }
-                // XTest has wheel buttons only: whole notches.
-                Backend::X11 { .. } => {
-                    let (x, y) = self.scroll_notches.add(dx, dy, finish);
-                    self.scroll_notches(x, y).await?;
-                }
-                Backend::Test | Backend::Kms { .. } => {
-                    tracing::info!(dx, dy, finish, "test host smooth scroll");
-                }
-            },
+            Event::ScrollSmooth { dx, dy, finish } => self.smooth_axis(dx, dy, finish).await?,
             Event::ReleaseAll => self.release_all().await,
             Event::GamepadConnected { .. }
             | Event::GamepadDisconnected { .. }
@@ -1093,29 +1123,31 @@ impl Capture {
     /// Release held keys and mouse buttons (they belong to the session that
     /// held keyboard and mouse control), not gamepads.
     pub async fn release_keyboard_mouse(&mut self) {
-        for code in std::mem::take(&mut self.keys) {
+        self.scroll_notches = Default::default();
+        if self.scrolling
+            && let Err(error) = self.smooth_axis(0.0, 0.0, true).await
+        {
+            tracing::warn!(%error, "scroll stop failed");
+        }
+        // Keep failed releases pending for the next release or teardown.
+        for code in self.keys.clone() {
             if let Err(error) = self.key(code, false).await {
                 tracing::warn!(%error, "key release failed");
+            } else {
+                self.keys.remove(&code);
             }
         }
-        for button in std::mem::take(&mut self.buttons) {
+        for button in self.buttons.clone() {
             if let Err(error) = self.button(button, false).await {
                 tracing::warn!(%error, "button release failed");
+            } else {
+                self.buttons.remove(&button);
             }
         }
     }
 
     pub async fn release_all(&mut self) {
-        for code in std::mem::take(&mut self.keys) {
-            if let Err(error) = self.key(code, false).await {
-                tracing::warn!(%error, "key release failed");
-            }
-        }
-        for button in std::mem::take(&mut self.buttons) {
-            if let Err(error) = self.button(button, false).await {
-                tracing::warn!(%error, "button release failed");
-            }
-        }
+        self.release_keyboard_mouse().await;
         // Pads stay attached (a game would see an unplug on every focus loss
         // or toolbar click); every button is released and every axis centred.
         self.gamepads.neutralise();
@@ -1751,6 +1783,89 @@ mod tests {
             "Portal request failed: timeout"
         )));
         assert!(!portal_session_lost(&anyhow::anyhow!("unsupported key")));
+    }
+
+    #[tokio::test]
+    async fn failed_presses_and_releases_can_be_retried() {
+        let mut capture = Capture::open("test").await.unwrap();
+        let key = Event::Key {
+            code: 42,
+            down: true,
+        };
+        let button = Event::Button {
+            button: 1,
+            down: true,
+        };
+        capture.fail_injection = true;
+        assert!(capture.input(key.clone()).await.is_err());
+        assert!(capture.input(button.clone()).await.is_err());
+        assert!(capture.keys.is_empty() && capture.buttons.is_empty());
+
+        capture.fail_injection = false;
+        capture.input(key).await.unwrap();
+        capture.input(button).await.unwrap();
+        capture.smooth_axis(1.0, -2.0, false).await.unwrap();
+        capture.fail_injection = true;
+        capture.release_keyboard_mouse().await;
+        assert!(capture.keys.contains(&42) && capture.buttons.contains(&1));
+        assert!(capture.scrolling);
+
+        capture.fail_injection = false;
+        capture.release_all().await;
+        assert!(capture.keys.is_empty() && capture.buttons.is_empty());
+        assert!(!capture.scrolling);
+    }
+
+    #[tokio::test]
+    async fn video_refresh_preserves_input_until_control_changes() {
+        let mut capture = Capture::open("test").await.unwrap();
+        capture
+            .input(Event::Key {
+                code: 42,
+                down: true,
+            })
+            .await
+            .unwrap();
+        capture
+            .input(Event::Button {
+                button: 1,
+                down: true,
+            })
+            .await
+            .unwrap();
+        capture.smooth_axis(0.0, 4.0, false).await.unwrap();
+        assert!(
+            capture
+                .scroll_notches
+                .add(0.0, 30.0, false)
+                .next()
+                .is_none()
+        );
+        capture.refresh_monitor().await.unwrap();
+        assert!(capture.keys.contains(&42) && capture.buttons.contains(&1));
+        assert!(capture.scrolling);
+        capture.release_keyboard_mouse().await;
+        assert!(capture.keys.is_empty() && capture.buttons.is_empty());
+        assert!(!capture.scrolling);
+        assert!(
+            capture
+                .scroll_notches
+                .add(0.0, 20.0, false)
+                .next()
+                .is_none()
+        );
+        capture.smooth_axis(0.0, 4.0, false).await.unwrap();
+        capture.end_session().await;
+        assert!(!capture.scrolling);
+    }
+
+    #[tokio::test]
+    async fn kms_does_not_advertise_or_start_smooth_scrolling() {
+        let mut capture = Capture::open("test").await.unwrap();
+        capture.backend = Backend::Kms { outputs: vec![] };
+        assert!(!capture.smooth_scroll());
+        capture.smooth_axis(0.0, 1.0, false).await.unwrap();
+        assert!(!capture.scrolling);
     }
 
     #[tokio::test]

@@ -11,7 +11,8 @@ SDL reports every scroll as a `MouseWheel` event with precise deltas in
 | Client | Mouse wheel | Trackpad / Magic Mouse |
 | --- | --- | --- |
 | macOS (SDL3 Cocoa, also behind sdl2-compat) | whole notches (`deltaY` rounded away from zero) | fractions (`NSEvent.deltaY`, about 10 points per unit), momentum included |
-| Wayland (SDL3) | whole notches (value120 / 120) | pixels / 10 |
+| Windows (SDL2) | detents including fractions (wheel delta / 120) | same units when Windows emits wheel messages |
+| Wayland (SDL3) | notch units (value120 / 120) | pixels / 10 |
 | X11 (XInput2) | whole notches | smooth valuator, 1 unit per notch |
 
 - **Wheels** stay whole notches everywhere (`Event::Scroll`). The host
@@ -26,11 +27,14 @@ SDL reports every scroll as a `MouseWheel` event with precise deltas in
   than one per unit as before, so a trackpad no longer scrolls about five
   times faster than the finger. An X11 host that receives `ScrollSmooth`
   anyway converts it to notches the same way.
-- **Coalescing:** smooth deltas are coalesced to at most one event per
-  8 ms (about 120 Hz). They are flushed before any pointer motion or click,
-  so ordering with the pointer is kept. The host receives the pointer
-  position before the first delta of a gesture, and in pointer lock it
-  receives no absolute position at all.
+- **Coalescing** combines smooth deltas at the same target for up to 8 ms
+  (about 120 Hz). Movement, clicks and key transitions flush pending deltas
+  first, so releasing Ctrl after scrolling preserves the zoom gesture. Each
+  monitor contributes its own deadline. Crossing windows ends the old gesture
+  before moving the host pointer. Pointer lock sends no absolute position.
+- **Backpressure** can drop a wheel sample. A new target and its delta enter
+  the input queue together. The first smooth delta reserves a slot for the
+  final axis stop, even if later samples fill the queue.
 - **Axes:** horizontal and diagonal pans carry both axes in one event.
 
 ## Which device, and when a gesture ends
@@ -42,12 +46,30 @@ drops:
 - `phase`: fingers began, ended or cancelled;
 - `momentumPhase`: coasting began or ended.
 
-It queues them in order with SDL's wheel events.
+It queues them in order with SDL's wheel events. The client consumes a
+record even when it ignores the corresponding SDL event, for example while
+waiting for the first frame after switching monitors.
 
-**Elsewhere** there are no phases, so the client guesses:
+**Windows** accumulates fractional wheel messages as detents. Four
+quarter-detent messages produce one step.
+
+**Linux** lacks gesture phases in SDL, so the client guesses:
 
 - a gesture whose first delta is fractional is a trackpad;
 - a gesture ends after 100 ms without deltas.
+
+SDL cannot always tell a high-resolution wheel from a trackpad. On a
+discrete host, a short gesture that accumulates at least one SDL unit but
+never reaches 50 pixels gets one step when it ends. This preserves a
+single wheel notch at the cost of sometimes rounding a short trackpad
+gesture up to one step. Longer gestures keep the 50-pixel scale. Losing
+focus discards partial steps.
+
+If detection gets your device wrong, use **Stream settings → Input → Scroll
+device** or `--scroll-device auto|wheel|trackpad`. The default is automatic.
+**Mouse wheel** accumulates fractional detents. **Trackpad** uses pixel
+scaling even for whole deltas. The override applies to every pointing
+device in the session.
 
 ## Inertia (momentum)
 

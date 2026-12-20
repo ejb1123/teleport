@@ -193,6 +193,12 @@ const SCROLL_DIRECTION: [(&str, &str); 3] = [
     ("Scroll: natural", "natural"),
     ("Scroll: traditional", "traditional"),
 ];
+/// `--scroll-device` overrides automatic wheel and trackpad detection.
+const SCROLL_DEVICE: [(&str, &str); 3] = [
+    ("Detect automatically", "auto"),
+    ("Mouse wheel", "wheel"),
+    ("Trackpad", "trackpad"),
+];
 /// `--scroll-speed` for trackpads.
 const SCROLL_SPEED: [(&str, &str); 3] = [
     ("Scroll speed: normal", "1"),
@@ -203,7 +209,7 @@ const SCROLL_SPEED: [(&str, &str); 3] = [
 /// the button labels, in their grid order). Every setting is on one tab.
 const SETTINGS_TABS: [(&str, &[usize]); 4] = [
     ("Display", &[0, 1, 2, 4, 9, 14, 20, 21]),
-    ("Input", &[10, 18, 19, 15, 22, 23]),
+    ("Input", &[10, 18, 19, 15, 25, 22, 23]),
     ("Audio & sharing", &[6, 17, 16, 5, 7]),
     ("Advanced", &[3, 8, 11, 13, 12, 24]),
 ];
@@ -500,6 +506,7 @@ struct Launcher {
     settings_tab: usize,
     scroll_direction: usize,
     scroll_speed: usize,
+    scroll_device: usize,
     encoder_preset: usize,
     host_display: usize,
     gamepad_type: usize,
@@ -554,6 +561,7 @@ impl Launcher {
             settings_tab: 0usize,
             scroll_direction: 0usize,
             scroll_speed: 0usize,
+            scroll_device: 0usize,
             encoder_preset: 0usize,
             host_display: 0usize,
             gamepad_type: 0usize,
@@ -857,6 +865,8 @@ impl Launcher {
                             .arg(RELATIVE_MOUSE[self.relative_mouse].1)
                             .arg("--scroll-direction")
                             .arg(SCROLL_DIRECTION[self.scroll_direction].1)
+                            .arg("--scroll-device")
+                            .arg(SCROLL_DEVICE[self.scroll_device].1)
                             .arg("--scroll-speed")
                             .arg(SCROLL_SPEED[self.scroll_speed].1)
                             .arg("--dynamic-range")
@@ -1417,7 +1427,7 @@ mod tests {
             .flat_map(|(_, tab)| tab.iter().copied())
             .collect::<Vec<_>>();
         indices.sort_unstable();
-        assert_eq!(indices, (0..25).collect::<Vec<_>>());
+        assert_eq!(indices, (0..26).collect::<Vec<_>>());
     }
     #[test]
     fn code_entry_is_bounded_and_normalizes_separators() {

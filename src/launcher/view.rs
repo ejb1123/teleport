@@ -1045,6 +1045,7 @@ impl Launcher {
                 22 => select!("Scroll direction", self.scroll_direction, SCROLL_DIRECTION),
                 23 => select!("Scroll speed", self.scroll_speed, SCROLL_SPEED),
                 24 => toggle!("Record session metrics", self.record_metrics),
+                25 => select!("Scroll device", self.scroll_device, SCROLL_DEVICE),
                 _ => unreachable!(),
             }
         }

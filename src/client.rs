@@ -119,6 +119,9 @@ pub struct Options {
     /// `traditional` force one convention (scrolling.md).
     #[arg(long, value_enum, default_value_t = crate::scroll::Direction::Auto)]
     pub scroll_direction: crate::scroll::Direction,
+    /// Interpret ambiguous scroll events as wheel detents or trackpad movement.
+    #[arg(long, value_enum, default_value_t = crate::scroll::DeviceMode::Auto)]
+    pub scroll_device: crate::scroll::DeviceMode,
     /// Encoder speed/quality trade-off for this session: `latency`,
     /// `balanced` or `quality`. Default: the host's `--encoder-preset`.
     #[arg(long, value_enum)]
@@ -2218,7 +2221,8 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                             desktop.smooth_scroll,
                             options.scroll_speed,
                             options.scroll_direction,
-                        );
+                        )
+                        .with_device(options.scroll_device);
                         let start = Instant::now();
                         let at = |ms| start + Duration::from_millis(ms);
                         let centre = Target::Desktop(0.5, 0.5);
@@ -2551,9 +2555,12 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
         desktop.smooth_scroll,
         options.scroll_speed,
         options.scroll_direction,
-    );
+    )
+    .with_device(options.scroll_device);
     // macOS trackpad phases (momentum, touch); none elsewhere.
     let _scroll_phases = crate::scroll::platform::Monitor::install();
+    let mut scroll_window = canvas.window().id();
+    let mut scroll_queue = ScrollQueue::default();
     let mut probe_id = 0_u64;
     let mut pending_probe: Option<(u64, Instant)> = None;
     let mut last_probe = Instant::now() - Duration::from_secs(1);
@@ -2778,6 +2785,17 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                     if next.access.is_some() {
                         access = next.access;
                     }
+                    if desktop.active_monitor != next.active_monitor
+                        || desktop.smooth_scroll != next.smooth_scroll
+                    {
+                        scroll_queue.send(&events, wheel.reset())?;
+                        wheel = crate::scroll::Scroller::new(
+                            next.smooth_scroll,
+                            options.scroll_speed,
+                            options.scroll_direction,
+                        )
+                        .with_device(options.scroll_device);
+                    }
                     desktop = next;
                     stream_stats
                         .stream_fps
@@ -2791,7 +2809,6 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                         fps = desktop.fps,
                         "host acknowledged video configuration"
                     );
-                    send_all(&events, wheel.reset())?;
                     *image.lock().unwrap() = None;
                     pacer.clear();
                     hdr_frame = None;
@@ -2866,6 +2883,46 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
             redraw = true;
             keyboard_capture.follow(displays.focused_window(canvas.window()));
             displays.route_pointer(&mut event, canvas.window());
+            // Consume the matching macOS record even when this wheel event is
+            // ignored (e.g. while switching monitors or waiting for a frame).
+            let device = if matches!(event, SdlEvent::MouseWheel { .. }) {
+                let (markers, device) = crate::scroll::platform::take(true);
+                for marker in markers {
+                    if scroll_window == canvas.window().id() {
+                        scroll_queue.send(&events, wheel.marker(marker, Instant::now()))?;
+                    } else {
+                        displays.scroll_marker(scroll_window, marker, Instant::now())?;
+                    }
+                }
+                device
+            } else {
+                None
+            };
+            if matches!(
+                event,
+                SdlEvent::MouseMotion { .. }
+                    | SdlEvent::MouseButtonDown { .. }
+                    | SdlEvent::MouseButtonUp { .. }
+                    | SdlEvent::MouseWheel { .. }
+            ) && let Some(id) = event.get_window_id()
+                && scroll_window != id
+            {
+                // Scrolling follows one host pointer across all windows. End
+                // the previous gesture before moving it to a different monitor.
+                if scroll_window == canvas.window().id() {
+                    scroll_queue.send(&events, wheel.reset())?;
+                } else {
+                    displays.reset_scroll(scroll_window)?;
+                }
+                scroll_window = id;
+            }
+            if matches!(event, SdlEvent::KeyDown { .. } | SdlEvent::KeyUp { .. }) {
+                // A queued Ctrl+wheel delta must precede Ctrl-up, including
+                // when a local shortcut consumes the key or releases all keys.
+                let now = Instant::now();
+                scroll_queue.send(&events, wheel.before_key(now))?;
+                displays.flush_scroll(now)?;
+            }
             // Moving focus between session windows must not release a remote
             // drag or held modifier. Leaving the entire session still must.
             if matches!(
@@ -2877,6 +2934,8 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
             ) && !displays.owns_keyboard_focus(canvas.window())
             {
                 motion = None;
+                scroll_queue.send(&events, wheel.reset())?;
+                displays.reset_scroll(scroll_window)?;
                 if pointer_lock.set(false) {
                     notice = "Mouse released after leaving the session window".into();
                 }
@@ -3010,7 +3069,7 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
             {
                 send(&events, pending)?;
             }
-            if displays.event(&event, &desktop, runtime)? {
+            if displays.event(&event, &desktop, runtime, device)? {
                 continue;
             }
             if let Some(id) = event.get_window_id()
@@ -3039,7 +3098,7 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                 && chrome.blocks_pointer(y)
             {
                 motion = None;
-                send_all(&events, wheel.reset())?;
+                scroll_queue.send(&events, wheel.reset())?;
                 send(&events, Event::ReleaseAll)?;
                 if keyboard_capture_rect().contains_point((x, y)) {
                     notice = toggle_keyboard_capture(
@@ -3193,18 +3252,19 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                     ..
                 } => protocol::evdev(code).map(|code| Event::Key { code, down: false }),
                 SdlEvent::MouseMotion { xrel, yrel, .. } if pointer_lock.active() => {
+                    scroll_queue.send(&events, wheel.flush(Instant::now()))?;
                     relative.0 = relative.0.saturating_add(xrel);
                     relative.1 = relative.1.saturating_add(yrel);
                     None
                 }
                 SdlEvent::MouseButtonDown { mouse_btn, .. } if pointer_lock.active() => {
-                    send_all(&events, wheel.flush(Instant::now()))?;
+                    scroll_queue.send(&events, wheel.flush(Instant::now()))?;
                     flush_relative(&events, &mut relative)?;
                     button(mouse_btn, desktop.extra_mouse_buttons)
                         .map(|button| Event::Button { button, down: true })
                 }
                 SdlEvent::MouseButtonUp { mouse_btn, .. } if pointer_lock.active() => {
-                    send_all(&events, wheel.flush(Instant::now()))?;
+                    scroll_queue.send(&events, wheel.flush(Instant::now()))?;
                     flush_relative(&events, &mut relative)?;
                     button(mouse_btn, desktop.extra_mouse_buttons).map(|button| Event::Button {
                         button,
@@ -3212,6 +3272,7 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                     })
                 }
                 SdlEvent::MouseMotion { x, y, .. } => {
+                    scroll_queue.send(&events, wheel.flush(Instant::now()))?;
                     motion = chrome
                         .pointer(x, y, canvas.window().size(), size)
                         .map(|(x, y)| Event::Motion { x, y });
@@ -3221,9 +3282,9 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                     mouse_btn, x, y, ..
                 } => {
                     motion = None;
-                    send_all(&events, wheel.flush(Instant::now()))?;
+                    scroll_queue.send(&events, wheel.flush(Instant::now()))?;
                     if let Some((x, y)) = chrome.pointer(x, y, canvas.window().size(), size) {
-                        send(&events, Event::Motion { x, y })?;
+                        send_pointer_input(&events, Event::Motion { x, y })?;
                         button(mouse_btn, desktop.extra_mouse_buttons)
                             .map(|button| Event::Button { button, down: true })
                     } else {
@@ -3234,9 +3295,9 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                     mouse_btn, x, y, ..
                 } => {
                     motion = None;
-                    send_all(&events, wheel.flush(Instant::now()))?;
+                    scroll_queue.send(&events, wheel.flush(Instant::now()))?;
                     if let Some((x, y)) = chrome.pointer(x, y, canvas.window().size(), size) {
-                        send(&events, Event::Motion { x, y })?;
+                        send_pointer_input(&events, Event::Motion { x, y })?;
                     }
                     button(mouse_btn, desktop.extra_mouse_buttons).map(|button| Event::Button {
                         button,
@@ -3257,11 +3318,8 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                     // mouse state. Never let a coalesced motion follow a wheel
                     // event and rewind the remote pointer after scrolling.
                     let now = Instant::now();
-                    let (markers, device) = crate::scroll::platform::take(true);
-                    for marker in markers {
-                        send_all(&events, wheel.marker(marker, now))?;
-                    }
                     let target = if pointer_lock.active() {
+                        scroll_queue.target = None;
                         flush_relative(&events, &mut relative)?;
                         crate::scroll::Target::Locked
                     } else {
@@ -3272,7 +3330,7 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                                 crate::scroll::Target::Desktop(x, y)
                             })
                     };
-                    send_all(
+                    scroll_queue.send(
                         &events,
                         wheel.wheel(
                             (x, y),
@@ -3290,7 +3348,7 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                     ..
                 } => {
                     motion = None;
-                    send_all(&events, wheel.reset())?;
+                    scroll_queue.send(&events, wheel.reset())?;
                     None
                 }
                 SdlEvent::RenderTargetsReset { .. } | SdlEvent::RenderDeviceReset { .. } => {
@@ -3309,18 +3367,16 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                 send(&events, event)?;
             }
         }
-        // Coalesced trackpad deltas and gesture ends. Pointer movement after
-        // the last wheel event in this batch must not overtake its deltas.
-        if motion.is_some() || relative != (0, 0) {
-            send_all(&events, wheel.flush(Instant::now()))?;
-        }
         // Phases after the batch's last wheel event (a lift, a touch that
         // stops coasting, momentum's end).
         for marker in crate::scroll::platform::take(false).0 {
-            send_all(&events, wheel.marker(marker, Instant::now()))?;
-            displays.scroll_marker(marker, Instant::now())?;
+            if scroll_window == canvas.window().id() {
+                scroll_queue.send(&events, wheel.marker(marker, Instant::now()))?;
+            } else {
+                displays.scroll_marker(scroll_window, marker, Instant::now())?;
+            }
         }
-        send_all(&events, wheel.poll(Instant::now()))?;
+        scroll_queue.send(&events, wheel.poll(Instant::now()))?;
         displays.poll_scroll(Instant::now())?;
         flush_relative(&events, &mut relative)?;
         if let Some(event) = motion {
@@ -3457,9 +3513,16 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
             }
             .min(Duration::from_secs(1).saturating_sub(stats.elapsed()))
             // Coalesced trackpad deltas and the gesture's end are on time.
-            .min(wheel.deadline().map_or(Duration::MAX, |due| {
-                due.saturating_duration_since(Instant::now())
-            }));
+            .min(
+                wheel
+                    .deadline()
+                    .into_iter()
+                    .chain(displays.scroll_deadline())
+                    .min()
+                    .map_or(Duration::MAX, |due| {
+                        due.saturating_duration_since(Instant::now())
+                    }),
+            );
             // A paced frame due within ~2 ms: sleep exactly instead of
             // SDL's millisecond wait, so the cadence stays even.
             if let Some(due) = pacer.next_due() {
@@ -3638,11 +3701,14 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                     }
                 ),
                 format!(
-                    "Scrolling             {}   |   direction {}",
-                    if desktop.smooth_scroll {
+                    "Scrolling             {:?}   |   {}   |   direction {}",
+                    options.scroll_device,
+                    if desktop.smooth_scroll
+                        && options.scroll_device != crate::scroll::DeviceMode::Wheel
+                    {
                         format!("smooth pixels x{:.1}", options.scroll_speed)
                     } else {
-                        "whole notches (host)".to_owned()
+                        "whole notches".to_owned()
                     },
                     options.scroll_direction.label()
                 ),
@@ -5416,8 +5482,84 @@ fn parse_scroll_speed(text: &str) -> Result<f64, String> {
     }
 }
 
-fn send_all(events: &mpsc::Sender<Event>, batch: Vec<Event>) -> Result<()> {
-    batch.into_iter().try_for_each(|event| send(events, event))
+/// A click cannot be allowed through without its preceding position.
+fn send_pointer_input(events: &mpsc::Sender<Event>, event: Event) -> Result<()> {
+    event.validate()?;
+    events.try_send(event)?;
+    Ok(())
+}
+
+/// A gesture that reached the host must be able to end, even if the input
+/// queue fills. Hold one slot until its finish. No waits on the UI thread.
+#[derive(Default)]
+struct ScrollQueue {
+    finish: Option<mpsc::OwnedPermit<Event>>,
+    target: Option<Event>,
+}
+
+impl ScrollQueue {
+    fn send(
+        &mut self,
+        events: &mpsc::Sender<Event>,
+        batch: impl IntoIterator<Item = Event>,
+    ) -> Result<()> {
+        for event in batch {
+            event.validate()?;
+            match event {
+                Event::Motion { .. } | Event::MonitorMotion { .. } => {
+                    self.target = Some(event);
+                    continue;
+                }
+                Event::ScrollSmooth { finish: true, .. } => {
+                    if let Some(permit) = self.finish.take() {
+                        // Drop a final delta if its new position cannot be
+                        // queued, but always send the reserved axis stop.
+                        let moved = self
+                            .target
+                            .take()
+                            .is_none_or(|target| events.try_send(target).is_ok());
+                        permit.send(if moved {
+                            event
+                        } else {
+                            Event::ScrollSmooth {
+                                dx: 0.,
+                                dy: 0.,
+                                finish: true,
+                            }
+                        });
+                    }
+                    self.target = None;
+                    continue;
+                }
+                _ => {}
+            }
+            let start = matches!(event, Event::ScrollSmooth { .. }) && self.finish.is_none();
+            let finish = if start {
+                match events.clone().try_reserve_owned() {
+                    Ok(permit) => Some(permit),
+                    Err(mpsc::error::TrySendError::Full(_)) => continue,
+                    Err(_) => anyhow::bail!("input queue disconnected"),
+                }
+            } else {
+                None
+            };
+            // Never enqueue a step on its own if its target was dropped.
+            // Retry the latest target with the next delta after congestion.
+            let mut slots = match events.try_reserve_many(1 + usize::from(self.target.is_some())) {
+                Ok(slots) => slots,
+                Err(mpsc::error::TrySendError::Full(_)) => continue,
+                Err(_) => anyhow::bail!("input queue disconnected"),
+            };
+            if let Some(target) = self.target.take() {
+                slots.next().unwrap().send(target);
+            }
+            slots.next().unwrap().send(event);
+            if start {
+                self.finish = finish;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn send(events: &mpsc::Sender<Event>, event: Event) -> Result<()> {
@@ -5451,6 +5593,57 @@ fn button(button: MouseButton, extra_buttons: bool) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scroll_finish_and_target_survive_a_full_input_queue() -> Result<()> {
+        let (sender, mut receiver) = mpsc::channel(3);
+        let mut queue = ScrollQueue::default();
+        let target = Event::Motion { x: 0.25, y: 0.5 };
+        let delta = Event::ScrollSmooth {
+            dx: 0.0,
+            dy: 3.0,
+            finish: false,
+        };
+        sender.try_send(Event::Ping)?;
+        queue.send(&sender, [target, delta.clone()])?;
+        assert!(matches!(receiver.try_recv(), Ok(Event::Ping)));
+        assert!(receiver.try_recv().is_err());
+        queue.send(&sender, [delta])?;
+        assert_eq!(sender.capacity(), 0);
+        queue.send(
+            &sender,
+            [
+                Event::Motion { x: 0.75, y: 0.5 },
+                Event::ScrollSmooth {
+                    dx: 0.,
+                    dy: -2.,
+                    finish: true,
+                },
+            ],
+        )?;
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::Motion { x: 0.25, .. })
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::ScrollSmooth {
+                dy: 3.,
+                finish: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::ScrollSmooth {
+                dy: 0.,
+                finish: true,
+                ..
+            })
+        ));
+        assert_eq!(sender.capacity(), 3);
+        Ok(())
+    }
 
     #[test]
     fn side_mouse_buttons_only_go_to_hosts_that_take_them() {
