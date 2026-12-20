@@ -122,6 +122,8 @@ struct Sample {
 /// Host side: delay-based rate control (in the spirit of WebRTC's GCC, with
 /// BBR-like probing), fed by `Event::NetworkFeedback`.
 pub struct DelayRateController {
+    started: Instant,
+    startup_probe: bool,
     current: u32,
     ceiling: u32,
     floor: u32,
@@ -139,6 +141,8 @@ pub struct DelayRateController {
 impl DelayRateController {
     pub fn new(ceiling: u32, now: Instant) -> Self {
         Self {
+            started: now,
+            startup_probe: false,
             current: ceiling,
             ceiling,
             floor: ceiling.min(300),
@@ -236,6 +240,14 @@ impl DelayRateController {
             self.rates.pop_front();
         }
         let previous = self.current;
+        // A real standing queue or loss ends the fast startup probe.
+        if heavy_loss
+            || self
+                .last_decrease
+                .is_some_and(|(at, _)| delay >= OVERUSE_MS && now.duration_since(at) >= RATE_WINDOW)
+        {
+            self.startup_probe = false;
+        }
         self.over = if delay >= OVERUSE_MS || heavy_loss {
             self.over + 1
         } else {
@@ -287,6 +299,12 @@ impl DelayRateController {
                     0
                 };
                 self.current = self.current.min(target.max(limit)).max(self.floor);
+                // QUIC startup can briefly queue frames before we have a
+                // full throughput window. Still cut immediately, but allow
+                // one faster recovery if the queue promptly disappears.
+                self.startup_probe = self.last_decrease.is_none()
+                    && now.duration_since(self.started) < CAPACITY_WINDOW
+                    && !heavy_loss;
                 self.last_decrease = Some((now, delay));
             }
         } else if delay_ms.is_some() && delay < CLEAR_MS {
@@ -317,12 +335,17 @@ impl DelayRateController {
                 let near = self
                     .capacity
                     .is_some_and(|capacity| u64::from(self.current) * 5 >= u64::from(capacity) * 4);
-                let step = if near {
+                let step = if self.startup_probe {
+                    self.current / 3
+                } else if near {
                     (self.current / 50).max(20)
                 } else {
                     self.current / 12 + 50
                 };
                 self.current = (self.current + step).min(self.ceiling);
+                if self.current == self.ceiling {
+                    self.startup_probe = false;
+                }
                 self.last_increase = now;
             }
         } else {
@@ -526,6 +549,22 @@ mod tests {
                 false,
             );
         }
+    }
+
+    #[test]
+    fn transient_startup_queue_recovers_before_refresh_downgrade() {
+        let start = Instant::now();
+        let mut rate = DelayRateController::new(29_859, start);
+        let mut ladder = Ladder::new(1920, 1080, 240, false, 29_859);
+        rate.observe(start + 400 * MS, Some(133), 13_415, 29_859, 0, false);
+        assert_eq!(rate.current(), 11_402);
+        for t in (500..5000).step_by(100) {
+            let now = start + t * MS;
+            let kbps = rate.current();
+            rate.observe(now, Some(1), kbps, kbps, 0, false);
+            assert_eq!(ladder.observe(now, rate.current()), None);
+        }
+        assert_eq!(rate.current(), 29_859);
     }
 
     #[test]
