@@ -1,11 +1,9 @@
 //! Shared desktop colors. Respect explicit overrides for headless sessions
 //! and desktops without a settings service.
-#[cfg(target_os = "linux")]
 use sdl2::pixels::Color;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Command;
 
-#[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
 pub struct Theme {
     pub background: Color,
@@ -57,11 +55,34 @@ pub fn dark_mode() -> bool {
             .output()
             .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("prefer-dark"))
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{
+            Foundation::ERROR_SUCCESS,
+            System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
+        };
+        // Follow the Windows app theme independently of the taskbar theme.
+        let mut light = 1_u32;
+        let mut size = std::mem::size_of_val(&light) as u32;
+        // SAFETY: both names are NUL-terminated, and the output buffer has
+        // exactly the size and alignment of the required DWORD.
+        let result = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                windows_sys::w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+                windows_sys::w!("AppsUseLightTheme"),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                std::ptr::from_mut(&mut light).cast(),
+                &mut size,
+            )
+        };
+        result == ERROR_SUCCESS && light == 0
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     false
 }
 
-#[cfg(target_os = "linux")]
 impl Theme {
     pub fn system() -> Self {
         if dark_mode() {
@@ -86,7 +107,6 @@ impl Theme {
     }
 }
 
-#[cfg(target_os = "linux")]
 pub fn rounded(
     canvas: &mut sdl2::render::WindowCanvas,
     rect: sdl2::rect::Rect,

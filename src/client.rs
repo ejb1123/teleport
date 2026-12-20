@@ -18,6 +18,10 @@ use std::{
 };
 use tokio::{runtime::Runtime, sync::mpsc};
 
+#[path = "client_toolbar.rs"]
+mod toolbar;
+use crate::fullscreen::reveal_rect;
+use toolbar::Control;
 #[path = "controllers.rs"]
 mod controllers;
 #[path = "multi_display.rs"]
@@ -1339,7 +1343,7 @@ fn session_window(options: &Options) -> Result<SessionWindow> {
         let display =
             stream_settings::parse_display(&format!("{size}@60000")).map_err(anyhow::Error::msg)?;
         protocol::validate_video_size(display.width, display.height)?;
-        (display.width, display.height + TOOLBAR_HEIGHT)
+        (display.width, display.height)
     } else {
         (1280, 720)
     };
@@ -2627,8 +2631,6 @@ fn run_session(
         .and_then(|frames| frames.parse().ok());
     // Overlay layers drawn in the last presented frame (F8 diagnostics).
     let mut last_layers = String::new();
-    let mut fps = 0.0;
-    let mut mbps = 0.0;
     let mut previous_bytes = 0;
     let mut previous_received = 0_u64;
     let mut previous_decoded = 0_u64;
@@ -2666,6 +2668,11 @@ fn run_session(
     let mut shortcuts = crate::keyboard_capture::Shortcuts::default();
     let mut key_options =
         crate::key_options::KeyOptions::new(options.swap_ctrl_cmd, options.keep_local.clone());
+    let mut theme = crate::appearance::Theme::system();
+    let mut theme_refresh = None;
+    let mut local_buttons = Vec::new();
+    let session_name = window_title(options);
+    let session_name = session_name.trim_end_matches(" - Teleport - Remote Desktop");
     let mut chrome = crate::fullscreen::Chrome::new();
     let mut placement: Option<crate::fullscreen::Placement> = None;
     if displays.wanted() && desktop.multimonitor {
@@ -2730,7 +2737,16 @@ fn run_session(
         // necessarily this primary display in a multi-window session.
         let mouse_focus = unsafe { sdl2::sys::SDL_GetMouseFocus() };
         let pointer_here = mouse_focus == canvas.window().raw();
+        if let Some(refresh) = &theme_refresh {
+            let refresh: &std::sync::mpsc::Receiver<crate::appearance::Theme> = refresh;
+            if let Ok(next) = refresh.try_recv() {
+                theme = next;
+                theme_refresh = None;
+                redraw = true;
+            }
+        }
         redraw |= chrome.update(
+            canvas.window().size().0,
             pointer_here.then_some((mouse.x(), mouse.y())),
             pointer_here && (mouse.left() || mouse.middle() || mouse.right()),
         );
@@ -2784,7 +2800,7 @@ fn run_session(
             displays.stop();
             notice = format!("Could not restore additional displays: {error}");
         }
-        displays.draw(runtime, &mut session_fonts)?;
+        displays.draw(runtime, &mut session_fonts, theme)?;
         first_draw = false;
         pipeline.error()?;
         if let Some((pipeline, _)) = &audio
@@ -2932,7 +2948,9 @@ fn run_session(
                                 .is_none_or(|index| index == desktop.active_monitor));
                     notice = format!("Monitor {}", desktop.active_monitor + 1);
                 }
-                Update::Clipboard { text } if options.clipboard && clipboard_requested => {
+                Update::Clipboard { text }
+                    if clipboard_enabled(options, &desktop, access) && clipboard_requested =>
+                {
                     Event::Clipboard { text: text.clone() }.validate()?;
                     video
                         .clipboard()
@@ -3049,6 +3067,7 @@ fn run_session(
                 if pointer_lock.set(false) {
                     notice = "Mouse released after leaving the session window".into();
                 }
+                local_buttons.clear();
                 auto_lock.focus_lost();
                 shortcuts = crate::keyboard_capture::Shortcuts::default();
                 key_options.reset();
@@ -3194,33 +3213,51 @@ fn run_session(
             } = event
             {
                 redraw |= chrome.update(
+                    canvas.window().size().0,
                     Some((x, y)),
                     mousestate.left() || mousestate.right() || mousestate.middle(),
                 );
             }
-            // Toolbar is local UI. Never forward its clicks or held modifier keys.
+            // Keep both halves of every local gesture here, even if hiding
+            // the toolbar or changing fullscreen geometry moves its target.
+            if !local_buttons.is_empty() && matches!(event, SdlEvent::MouseMotion { .. }) {
+                continue;
+            }
+            if let SdlEvent::MouseButtonUp { mouse_btn, .. } = event
+                && let Some(i) = local_buttons.iter().position(|&b| b == mouse_btn)
+            {
+                local_buttons.swap_remove(i);
+                continue;
+            }
             if let SdlEvent::MouseButtonDown {
-                mouse_btn: MouseButton::Left,
-                x,
-                y,
-                ..
+                mouse_btn, x, y, ..
             } = event
                 && !pointer_lock.active()
-                && chrome.visible()
-                && chrome.blocks_pointer(y)
+                && chrome.blocks_pointer(x, y, canvas.window().size().0)
             {
+                if !local_buttons.contains(&mouse_btn) {
+                    local_buttons.push(mouse_btn);
+                }
+                if mouse_btn != MouseButton::Left
+                    || !chrome.visible()
+                    || !crate::fullscreen::toolbar(canvas.window().size().0).contains_point((x, y))
+                {
+                    continue;
+                }
+                // Toolbar is local UI. Release held modifiers before actions.
                 motion = None;
                 scroll_queue.send(&events, wheel.reset())?;
                 controllers.release_all();
                 send(&events, Event::ReleaseAll)?;
-                if keyboard_capture_rect().contains_point((x, y)) {
+                let control = toolbar::hit(x, y, canvas.window().size().0);
+                if control == Some(Control::Keyboard) {
                     notice = toggle_keyboard_capture(
                         &mut keyboard_capture,
                         Some(canvas.window().clone()),
                     );
                     continue;
                 }
-                if display_mode_rect().contains_point((x, y)) {
+                if control == Some(Control::Displays) {
                     if chrome.fullscreen() && displays.wanted() {
                         displays.stop();
                         notice = "Using this local display only".into();
@@ -3252,8 +3289,8 @@ fn run_session(
                     }
                     continue;
                 }
-                match toolbar_hit(x, y, canvas.window().size().0) {
-                    Some(0) if !switching && desktop.monitors.len() > 1 => {
+                match control {
+                    Some(Control::Monitor) if !switching && desktop.monitors.len() > 1 => {
                         let index = (desktop.active_monitor + 1) % desktop.monitors.len();
                         send(&events, Event::SelectMonitor { index })?;
                         requested_primary = Some(index);
@@ -3261,7 +3298,7 @@ fn run_session(
                         switch_ack = false;
                         notice = "Switching monitor…".into();
                     }
-                    Some(1) => {
+                    Some(Control::Audio) => {
                         muted = !muted;
                         if let Some((pipeline, _)) = &audio {
                             pipeline.set_audio_muted(muted)?;
@@ -3275,7 +3312,7 @@ fn run_session(
                         }
                         .into();
                     }
-                    Some(2) if options.clipboard && desktop.clipboard => {
+                    Some(Control::Send) if clipboard_enabled(options, &desktop, access) => {
                         match video.clipboard().clipboard_text() {
                             Ok(text) => {
                                 let event = Event::Clipboard { text };
@@ -3290,15 +3327,16 @@ fn run_session(
                             Err(error) => notice = error,
                         }
                     }
-                    Some(3) if options.clipboard && desktop.clipboard => {
+                    Some(Control::Get) if clipboard_enabled(options, &desktop, access) => {
                         send(&events, Event::ClipboardRequest)?;
                         clipboard_requested = true;
                         notice = "Fetching clipboard…".into();
                     }
-                    Some(2 | 3) => {
-                        notice = "Clipboard requires --clipboard on both host and client".into()
+                    Some(Control::Send | Control::Get) => {
+                        notice =
+                            "Clipboard requires permission and --clipboard on both sides".into()
                     }
-                    Some(4) => {
+                    Some(Control::Fullscreen) => {
                         if chrome.fullscreen() {
                             displays.stop();
                             if let Some(saved) = placement.take() {
@@ -3322,12 +3360,15 @@ fn run_session(
                             }
                         }
                     }
-                    Some(5) => {
+                    Some(Control::Reconnect) => {
                         reconnect = true;
                         break 'running;
                     }
-                    Some(6) => break 'running,
-                    Some(7) => stats_page = (stats_page + 1) % (crate::overlay::STATS_PAGES + 1),
+                    Some(Control::Disconnect) => break 'running,
+                    Some(Control::Stats) => {
+                        stats_page = (stats_page + 1) % (crate::overlay::STATS_PAGES + 1)
+                    }
+                    Some(Control::Hide) => chrome.hide(),
                     _ => (),
                 }
                 continue;
@@ -3458,9 +3499,17 @@ fn run_session(
                     None
                 }
                 SdlEvent::Window {
-                    win_event: WindowEvent::FocusLost | WindowEvent::FocusGained,
+                    win_event: focus @ (WindowEvent::FocusLost | WindowEvent::FocusGained),
                     ..
                 } => {
+                    if focus == WindowEvent::FocusGained && theme_refresh.is_none() {
+                        // Portal and OS appearance queries must not block video.
+                        let (sender, receiver) = std::sync::mpsc::channel();
+                        theme_refresh = Some(receiver);
+                        runtime.spawn_blocking(move || {
+                            let _ = sender.send(crate::appearance::Theme::system());
+                        });
+                    }
                     motion = None;
                     scroll_queue.send(&events, wheel.reset())?;
                     None
@@ -3738,12 +3787,12 @@ fn run_session(
             let snapshot = stream_stats.snapshot();
             let elapsed = stats.elapsed().as_secs_f64().max(0.001);
             // The first HUD paint is not a rate sample: wait for a full interval.
-            fps = if elapsed >= 1.0 {
+            let fps = if elapsed >= 1.0 {
                 frames as f64 / elapsed
             } else {
                 0.0
             };
-            mbps = if elapsed >= 1.0 {
+            let mbps = if elapsed >= 1.0 {
                 snapshot.received_bytes.saturating_sub(previous_bytes) as f64 * 8.0
                     / elapsed
                     / 1_000_000.0
@@ -4150,174 +4199,66 @@ fn run_session(
             frames = 0;
         }
         use sdl2::pixels::Color;
-        // Notices show for five seconds: in the toolbar, or as a toast when
-        // it is hidden (fullscreen).
+        // Hints and notices float below the controls without resizing video.
         if previous_notice != notice {
             previous_notice.clone_from(&notice);
             notice_at = Instant::now();
         }
         let notice_fresh = !notice.is_empty() && notice_at.elapsed() < Duration::from_secs(5);
+        let mut hint = None;
         if chrome.visible() {
             layers.push("toolbar");
-            canvas.set_draw_color(Color::RGB(21, 27, 38));
-            canvas
-                .fill_rect(Rect::new(0, 0, window_size.0, TOOLBAR_HEIGHT))
-                .map_err(anyhow::Error::msg)?;
-            canvas.set_draw_color(Color::RGB(46, 57, 74));
-            canvas
-                .fill_rect(Rect::new(0, TOOLBAR_HEIGHT as i32 - 1, window_size.0, 1))
-                .map_err(anyhow::Error::msg)?;
             let mouse = event_pump.mouse_state();
-            let hover = toolbar_hit(mouse.x(), mouse.y(), window_size.0);
-            let fullscreen = canvas.window().fullscreen_state() != sdl2::video::FullscreenType::Off;
-            let labels = [
-                format!("Display {}", desktop.active_monitor + 1),
-                if audio.is_none() {
-                    "Audio"
-                } else if muted {
-                    "Muted"
+            let state = toolbar::State {
+                hover: if pointer_here && !pointer_lock.active() {
+                    toolbar::hit(mouse.x(), mouse.y(), window_size.0)
                 } else {
-                    "Audio"
-                }
-                .into(),
-                "Send".into(),
-                "Get".into(),
-                if fullscreen { "Window" } else { "Full" }.into(),
-                "Retry".into(),
-                "Disconnect".into(),
-                "Stats".into(),
-            ];
-            for (index, label) in labels.iter().enumerate() {
-                let rect = toolbar_rect(index, window_size.0);
-                let enabled = match index {
-                    0 => desktop.monitors.len() > 1 && !switching,
-                    1 => audio.is_some(),
-                    2 | 3 => options.clipboard && desktop.clipboard,
-                    _ => true,
-                };
-                let active = (index == 1 && audio.is_some() && !muted)
-                    || (index == 4 && fullscreen)
-                    || (index == 7 && stats_page != 0);
-                canvas.set_draw_color(if hover == Some(index) && enabled {
-                    if index == 6 {
-                        Color::RGB(114, 47, 59)
-                    } else {
-                        Color::RGB(51, 69, 91)
-                    }
-                } else if active {
-                    Color::RGB(27, 68, 75)
-                } else {
-                    Color::RGB(30, 38, 51)
-                });
-                canvas.fill_rect(rect).map_err(anyhow::Error::msg)?;
-                canvas.set_draw_color(if active {
-                    Color::RGB(71, 196, 172)
-                } else {
-                    Color::RGB(48, 61, 79)
-                });
-                canvas.draw_rect(rect).map_err(anyhow::Error::msg)?;
-                session_text(
-                    &mut canvas,
-                    &creator,
-                    &mut session_fonts,
-                    &mut text_cache,
-                    label,
-                    Rect::new(rect.x() + 9, rect.y() + 9, rect.width() - 18, 20),
-                    if !enabled {
-                        Color::RGB(126, 137, 153)
-                    } else if index == 6 {
-                        Color::RGB(255, 161, 166)
-                    } else {
-                        Color::RGB(223, 233, 243)
-                    },
-                )?;
-            }
-            let hint = match hover {
-                Some(0) => "Display · switch to the next remote monitor",
-                Some(1) => "Audio · toggle playback (requires host audio)",
-                Some(2) => "Send text · copy your clipboard to the remote desktop",
-                Some(3) => "Get text · copy remote text to your clipboard",
-                Some(4) => "Fullscreen · fill local displays; move to top to reveal controls",
-                Some(5) => "Reconnect · release held keys and start a fresh connection",
-                Some(6) => "Disconnect · end this session safely (Ctrl+Alt+Q)",
-                Some(7) => "Stats for nerds · measured streaming performance (F8)",
-                _ => "",
-            };
-            let status = if !hint.is_empty() {
-                hint.into()
-            } else if notice_fresh {
-                notice.clone()
-            } else {
-                format!(
-                    "CONNECTED   ·   Display {} of {}   ·   {} × {}   ·   {}   ·   {fps:.0} fps   ·   {mbps:.1} Mbps",
-                    desktop.active_monitor + 1,
-                    desktop.monitors.len(),
-                    size.0,
-                    size.1,
-                    desktop.dynamic_range.label()
-                )
-            };
-            let status = if options.forward_ssh_agent {
-                format!("SSH AGENT SHARED | {status}")
-            } else {
-                status
-            };
-            let status = if keyboard_capture.active() {
-                format!("Ctrl+Alt+K releases keys | {status}")
-            } else {
-                status
-            };
-            session_text(
-                &mut canvas,
-                &creator,
-                &mut session_fonts,
-                &mut text_cache,
-                &status,
-                Rect::new(326, 55, window_size.0.saturating_sub(340), 20),
-                Color::RGB(146, 167, 188),
-            )?;
-            let mode = display_mode_rect();
-            let bind = keyboard_capture_rect();
-            canvas.set_draw_color(if keyboard_capture.active() {
-                Color::RGB(27, 68, 75)
-            } else {
-                Color::RGB(30, 48, 62)
-            });
-            canvas.fill_rect(bind).map_err(anyhow::Error::msg)?;
-            session_text(
-                &mut canvas,
-                &creator,
-                &mut session_fonts,
-                &mut text_cache,
-                if keyboard_capture.active() {
-                    "Keys bound"
-                } else {
-                    "Bind keys"
+                    None
                 },
-                Rect::new(bind.x() + 8, bind.y() + 4, bind.width() - 16, 20),
-                Color::RGB(160, 223, 212),
-            )?;
-            canvas.set_draw_color(Color::RGB(30, 48, 62));
-            canvas.fill_rect(mode).map_err(anyhow::Error::msg)?;
-            session_text(
+                monitor: desktop.active_monitor + 1,
+                can_switch: desktop.monitors.len() > 1 && !switching,
+                audio: audio.is_some(),
+                muted,
+                stats: stats_page != 0,
+                keyboard: keyboard_capture.active(),
+                displays: displays.wanted(),
+                clipboard: clipboard_enabled(options, &desktop, access),
+                fullscreen: chrome.fullscreen(),
+            };
+            hint = state.hint();
+            let latency = rtt.map_or_else(|| "— ms".into(), |v| format!("{} ms", v.as_millis()));
+            state.draw(
                 &mut canvas,
-                &creator,
-                &mut session_fonts,
-                &mut text_cache,
-                if displays.wanted() {
-                    "Use one display"
-                } else {
-                    "Use all displays"
+                window_size.0,
+                theme,
+                |canvas, label, rect, color| {
+                    session_text(
+                        canvas,
+                        &creator,
+                        &mut session_fonts,
+                        &mut text_cache,
+                        label,
+                        rect,
+                        color,
+                    )
                 },
-                Rect::new(mode.x() + 8, mode.y() + 4, mode.width() - 16, 20),
-                Color::RGB(160, 223, 212),
+                session_name,
+                &latency,
             )?;
         } else {
-            canvas.set_draw_color(Color::RGB(99, 218, 193));
             layers.push("reveal strip");
-            canvas
-                .fill_rect(reveal_rect(window_size.0))
-                .map_err(anyhow::Error::msg)?;
+            crate::appearance::rounded(&mut canvas, reveal_rect(window_size.0), theme.accent, 2)?;
+        }
+        let mut toast_text = if notice_fresh {
+            notice.clone()
+        } else {
+            hint.unwrap_or_default().to_owned()
+        };
+        if options.forward_ssh_agent {
+            toast_text = format!("SSH AGENT SHARED   {toast_text}");
+        }
+        if keyboard_capture.active() {
+            toast_text = format!("Ctrl+Alt+K releases keys   {toast_text}");
         }
         // Overlays, laid out so none covers another (src/overlay.rs).
         let shown = warnings.visible(Instant::now());
@@ -4327,7 +4268,7 @@ fn run_session(
         } else {
             crate::overlay::stats_page(&stats_lines, stats_page, keyboard_capture.active())
         };
-        let toast = !chrome.visible() && notice_fresh;
+        let toast = !toast_text.is_empty();
         let placed = crate::overlay::layout(
             window_size,
             chrome.rect(window_size, size),
@@ -4370,16 +4311,16 @@ fn run_session(
             }
             Ok(())
         };
-        // Notices while the toolbar is hidden.
+        // Notices and control hints share one slot.
         if let Some(panel) = placed.toast {
             layers.push("notice toast");
             text_panel(
                 &mut canvas,
                 panel,
-                Color::RGB(21, 27, 38),
-                Color::RGB(71, 196, 172),
-                Color::RGB(223, 233, 243),
-                &[notice.as_str()],
+                theme.background,
+                theme.border,
+                theme.ink,
+                &[toast_text.as_str()],
             )?;
         }
         // G22: concise warnings over the top left of the video.
@@ -4506,7 +4447,7 @@ fn run_session(
             let mut ui = vec![read_hdr_overlay(
                 &mut canvas,
                 if chrome.visible() {
-                    Rect::new(0, 0, window_size.0, TOOLBAR_HEIGHT)
+                    crate::fullscreen::toolbar(window_size.0)
                 } else {
                     reveal_rect(window_size.0)
                 },
@@ -5004,17 +4945,12 @@ fn thread_cpu_time() -> Duration {
     Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
 }
 
-fn display_mode_rect() -> Rect {
-    Rect::new(12, 51, 172, 27)
-}
-
-fn reveal_rect(width: u32) -> Rect {
-    Rect::new(
-        width.saturating_sub(120) as i32 / 2,
-        0,
-        width.clamp(1, 120),
-        crate::fullscreen::REVEAL_HEIGHT,
-    )
+fn clipboard_enabled(
+    options: &Options,
+    desktop: &Desktop,
+    access: Option<protocol::SessionAccess>,
+) -> bool {
+    options.clipboard && desktop.clipboard && access.is_none_or(|a| a.permissions.clipboard)
 }
 
 /// Ctrl+Alt+S: what to save next (docs/ux-audit.md, "Double overlapping
@@ -5161,10 +5097,6 @@ fn video_generation_matches(start_group: u64, frame_group: Option<u64>) -> bool 
     start_group == 0 || frame_group.is_some_and(|group| group >= start_group)
 }
 
-fn keyboard_capture_rect() -> Rect {
-    Rect::new(194, 51, 120, 27)
-}
-
 fn toggle_keyboard_capture(
     capture: &mut crate::keyboard_capture::Capture,
     window: Option<sdl2::video::Window>,
@@ -5177,24 +5109,6 @@ fn toggle_keyboard_capture(
     } else {
         "Keyboard capture unavailable on this window/backend".into()
     }
-}
-
-fn toolbar_rect(index: usize, width: u32) -> Rect {
-    // Fixed, legible controls with a flexible gap between session and window actions.
-    // Visual order differs from action IDs to preserve existing button semantics.
-    let widths = [88, 76, 78, 76, 88, 88, 98, 54];
-    let left = match index {
-        0..=3 => 12 + widths[..index].iter().sum::<u32>() + index as u32 * 4,
-        7 => width.saturating_sub(12 + 54 + 88 + 88 + 98 + 12),
-        4 => width.saturating_sub(12 + 88 + 88 + 98 + 8),
-        5 => width.saturating_sub(12 + 88 + 98 + 4),
-        _ => width.saturating_sub(12 + 98),
-    };
-    Rect::new(left as i32, 10, widths[index], 36)
-}
-
-fn toolbar_hit(x: i32, y: i32, width: u32) -> Option<usize> {
-    (0..8).find(|&index| toolbar_rect(index, width).contains_point((x, y)))
 }
 
 struct SessionFonts<'ttf> {
@@ -5990,7 +5904,6 @@ mod tests {
             text_pixel_rect(rect, (800, 600), (1000, 600)),
             Rect::new(110, 20, 100, 20)
         );
-        assert!(!keyboard_capture_rect().has_intersection(display_mode_rect()));
     }
 
     #[test]
@@ -6059,27 +5972,9 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_controls_fit_and_hit_at_all_supported_widths() {
-        for width in [700, 1024, 1280, 2560] {
-            for index in 0..8 {
-                let rect = toolbar_rect(index, width);
-                assert!(rect.x() >= 0 && rect.right() <= width as i32);
-                assert_eq!(
-                    toolbar_hit(rect.center().x(), rect.center().y(), width),
-                    Some(index)
-                );
-                for other in (index + 1)..8 {
-                    assert!(!rect.has_intersection(toolbar_rect(other, width)));
-                }
-            }
-            assert_eq!(toolbar_hit(2, 60, width), None);
-        }
-    }
-
-    #[test]
     fn session_chrome_never_maps_to_remote_desktop() {
         let chrome = crate::fullscreen::Chrome::new();
-        for y in 0..TOOLBAR_HEIGHT as i32 {
+        for y in crate::fullscreen::toolbar(700).y()..TOOLBAR_HEIGHT as i32 {
             assert!(chrome.pointer(350, y, (700, 600), (1920, 1080)).is_none());
         }
         let rect = chrome.rect((700, 600), (1920, 1080));

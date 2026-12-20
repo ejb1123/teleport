@@ -7,7 +7,26 @@ use sdl2::{
 };
 use std::time::{Duration, Instant};
 
-pub const HEIGHT: u32 = 82;
+pub const HEIGHT: u32 = 66;
+pub const WIDTH: u32 = 640;
+
+pub fn toolbar(width: u32) -> Rect {
+    Rect::new(
+        width.saturating_sub(WIDTH) as i32 / 2,
+        14,
+        WIDTH.min(width),
+        HEIGHT - 14,
+    )
+}
+
+pub fn reveal_rect(width: u32) -> Rect {
+    Rect::new(
+        width.saturating_sub(120) as i32 / 2,
+        0,
+        width.clamp(1, 120),
+        REVEAL_HEIGHT,
+    )
+}
 pub const REVEAL_HEIGHT: u32 = 4;
 const HIDE_AFTER: Duration = Duration::from_millis(1200);
 
@@ -34,6 +53,7 @@ pub fn route_pointer(
 pub struct Chrome {
     fullscreen: bool,
     visible: bool,
+    revealing: bool,
     last_interaction: Instant,
 }
 
@@ -42,12 +62,14 @@ impl Chrome {
         Self {
             fullscreen: false,
             visible: true,
+            revealing: false,
             last_interaction: Instant::now(),
         }
     }
 
     pub fn set_fullscreen(&mut self, fullscreen: bool) {
         self.fullscreen = fullscreen;
+        self.revealing = false;
         self.visible = true;
         self.last_interaction = Instant::now();
     }
@@ -58,54 +80,59 @@ impl Chrome {
     pub fn visible(&self) -> bool {
         self.visible
     }
-    pub fn inset(&self) -> u32 {
-        if self.fullscreen { 0 } else { HEIGHT }
+    pub fn hide(&mut self) {
+        self.visible = false;
     }
 
-    /// Pointer must belong to this window; `None` means focus/pointer elsewhere.
-    /// Never hide while a button is held, to avoid converting a local toolbar
-    /// gesture into a remote drag halfway through the gesture.
-    pub fn update(&mut self, pointer: Option<(i32, i32)>, buttons_down: bool) -> bool {
-        self.update_at(pointer, buttons_down, Instant::now())
+    /// Only the centered handle reveals the bar, leaving remote window
+    /// controls at both top corners usable. Do not intercept a remote drag.
+    pub fn update(&mut self, width: u32, pointer: Option<(i32, i32)>, buttons_down: bool) -> bool {
+        self.update_at(width, pointer, buttons_down, Instant::now())
     }
 
-    fn update_at(&mut self, pointer: Option<(i32, i32)>, buttons_down: bool, now: Instant) -> bool {
+    fn update_at(
+        &mut self,
+        width: u32,
+        pointer: Option<(i32, i32)>,
+        buttons_down: bool,
+        now: Instant,
+    ) -> bool {
         let was_visible = self.visible;
-        if !self.fullscreen {
-            self.visible = true;
-        } else if pointer.is_some_and(|(_, y)| (0..REVEAL_HEIGHT as i32).contains(&y))
-            || (self.visible && pointer.is_some_and(|(_, y)| (0..HEIGHT as i32).contains(&y)))
-            || (self.visible && buttons_down)
+        let reveal = pointer.is_some_and(|point| reveal_rect(width).contains_point(point));
+        // Motion and a click may be queued together. Keep that gesture local
+        // until the pointer moves off the handle that revealed the toolbar.
+        self.revealing = reveal && (self.revealing || !self.visible);
+        if (!buttons_down && reveal)
+            || (self.visible
+                && (buttons_down
+                    || pointer.is_some_and(|point| toolbar(width).contains_point(point))))
         {
             self.visible = true;
             self.last_interaction = now;
-        } else if now.saturating_duration_since(self.last_interaction) >= HIDE_AFTER {
+        } else if self.fullscreen
+            && now.saturating_duration_since(self.last_interaction) >= HIDE_AFTER
+        {
             self.visible = false;
         }
         self.visible != was_visible
     }
 
-    pub fn blocks_pointer(&self, y: i32) -> bool {
-        y >= 0
-            && y < if self.visible {
-                HEIGHT as i32
-            } else {
-                REVEAL_HEIGHT as i32
-            }
+    pub fn blocks_pointer(&self, x: i32, y: i32, width: u32) -> bool {
+        (self.visible && toolbar(width).contains_point((x, y)))
+            || ((!self.visible || self.revealing) && reveal_rect(width).contains_point((x, y)))
     }
 
-    /// Fullscreen chrome overlays video: showing it never rescales the desktop
-    /// or changes the coordinate system during a pointer gesture.
+    /// Controls always overlay the stream, so toggling them cannot shift a
+    /// remote pointer or force an extra video rescale.
     pub fn rect(&self, window: (u32, u32), image: (u32, u32)) -> Rect {
-        let inset = self.inset().min(window.1);
-        let available = (window.0.max(1), window.1.saturating_sub(inset).max(1));
+        let available = (window.0.max(1), window.1.max(1));
         let scale = (available.0 as f64 / image.0.max(1) as f64)
             .min(available.1 as f64 / image.1.max(1) as f64);
         let width = (image.0.max(1) as f64 * scale).round().max(1.0) as u32;
         let height = (image.1.max(1) as f64 * scale).round().max(1.0) as u32;
         Rect::new(
             (available.0.saturating_sub(width) / 2) as i32,
-            (inset + available.1.saturating_sub(height) / 2) as i32,
+            (available.1.saturating_sub(height) / 2) as i32,
             width,
             height,
         )
@@ -118,7 +145,7 @@ impl Chrome {
         window: (u32, u32),
         image: (u32, u32),
     ) -> Option<(f64, f64)> {
-        if self.blocks_pointer(y) || image.0 == 0 || image.1 == 0 {
+        if self.blocks_pointer(x, y, window.0) || image.0 == 0 || image.1 == 0 {
             return None;
         }
         let rect = self.rect(window, image);
@@ -220,31 +247,51 @@ mod tests {
         let mut chrome = Chrome::new();
         chrome.set_fullscreen(true);
         let now = chrome.last_interaction;
-        assert!(!chrome.update_at(Some((500, 500)), false, now + Duration::from_secs(1)));
-        assert!(chrome.update_at(Some((500, 500)), false, now + HIDE_AFTER));
+        assert!(!chrome.update_at(1000, Some((500, 500)), false, now + Duration::from_secs(1)));
+        assert!(chrome.update_at(1000, Some((500, 500)), false, now + HIDE_AFTER));
         assert!(!chrome.visible());
-        assert!(!chrome.blocks_pointer(50));
-        assert!(chrome.blocks_pointer(0));
-        assert!(chrome.update_at(Some((500, 0)), false, now + Duration::from_secs(2)));
-        assert!(chrome.blocks_pointer(50));
-        assert!(!chrome.update_at(Some((500, 20)), false, now + Duration::from_secs(10)));
-        assert!(!chrome.update_at(None, true, now + Duration::from_secs(20)));
-        assert!(chrome.update_at(None, false, now + Duration::from_secs(22)));
+        assert!(!chrome.blocks_pointer(500, 50, 1000));
+        assert!(chrome.blocks_pointer(500, 0, 1000));
+        assert!(chrome.update_at(1000, Some((500, 0)), false, now + Duration::from_secs(2)));
+        assert!(chrome.blocks_pointer(500, 50, 1000));
+        assert!(!chrome.update_at(1000, Some((500, 20)), false, now + Duration::from_secs(10)));
+        assert!(!chrome.update_at(1000, None, true, now + Duration::from_secs(20)));
+        assert!(chrome.update_at(1000, None, false, now + Duration::from_secs(22)));
         chrome.set_fullscreen(false);
         assert!(chrome.visible());
-        assert!(!chrome.update_at(None, false, now + Duration::from_secs(100)));
+        assert!(!chrome.update_at(1000, None, false, now + Duration::from_secs(100)));
+    }
+
+    #[test]
+    fn windowed_hide_preserves_video_and_only_center_handle_reveals() {
+        let mut chrome = Chrome::new();
+        let window = (1280, 720);
+        let video = chrome.rect(window, window);
+        assert!(chrome.pointer(640, 40, window, window).is_none());
+        assert!(chrome.pointer(50, 40, window, window).is_some());
+        assert!(chrome.pointer(640, 8, window, window).is_some());
+        chrome.hide();
+        assert_eq!(video, chrome.rect(window, window));
+        assert!(chrome.pointer(640, 40, window, window).is_some());
+        assert!(!chrome.update(1280, Some((20, 1)), false));
+        assert!(!chrome.update(1280, Some((640, 1)), true));
+        assert!(chrome.update(1280, Some((640, 1)), false));
+        assert!(chrome.pointer(640, 1, window, window).is_none());
+        chrome.update(1280, Some((640, 40)), false);
+        assert!(chrome.pointer(640, 1, window, window).is_some());
+        assert_eq!(video, chrome.rect(window, window));
     }
 
     #[test]
     fn fullscreen_geometry_does_not_shift_when_chrome_reveals() {
         let mut chrome = Chrome::new();
         let window = (1920, 1080);
-        assert_eq!(chrome.inset(), HEIGHT);
+        assert_eq!(chrome.rect(window, window), Rect::new(0, 0, 1920, 1080));
         assert!(chrome.pointer(960, 50, window, window).is_none());
         chrome.set_fullscreen(true);
         assert_eq!(chrome.rect(window, window), Rect::new(0, 0, 1920, 1080));
         let center = chrome.pointer(960, 540, window, window);
-        chrome.update_at(None, false, chrome.last_interaction + HIDE_AFTER);
+        chrome.update_at(1000, None, false, chrome.last_interaction + HIDE_AFTER);
         assert_eq!(center, Some((0.5, 0.5)));
         assert_eq!(chrome.pointer(960, 540, window, window), center);
         assert!(chrome.pointer(960, 50, window, window).is_some());
@@ -257,7 +304,7 @@ mod tests {
     fn letterboxing_portrait_and_hidpi_use_logical_coordinates() {
         let mut chrome = Chrome::new();
         chrome.set_fullscreen(true);
-        chrome.update_at(None, false, chrome.last_interaction + HIDE_AFTER);
+        chrome.update_at(1000, None, false, chrome.last_interaction + HIDE_AFTER);
         let rect = chrome.rect((1920, 1080), (720, 1280));
         assert_eq!(rect.height(), 1080);
         assert!(rect.x() > 0);

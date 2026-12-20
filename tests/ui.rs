@@ -88,7 +88,7 @@ fn desktop_window(
                         // Stable titles appear before SDL's first paint (and
                         // before a failed accelerated window is recreated).
                         if title_fragment == "Teleport - Remote Desktop"
-                            && !rendered_pixel(connection, window, 5, 5, 0x151b26)
+                            && !toolbar_visible(connection, window, 1280)
                         {
                             continue;
                         }
@@ -238,6 +238,19 @@ fn rendered_rgb(connection: &RustConnection, window: u32, x: i16, y: i16) -> Opt
 
 fn rendered_pixel(connection: &RustConnection, window: u32, x: i16, y: i16, rgb: u32) -> bool {
     rendered_rgb(connection, window, x, y) == Some(rgb)
+}
+
+// Sample the connection LED against the launcher palette, away from
+// changing video, text, button states, and rounded corners.
+fn toolbar_visible(connection: &RustConnection, window: u32, width: i16) -> bool {
+    let left = width / 2 - 320;
+    matches!(
+        (
+            rendered_rgb(connection, window, left + 18, 40),
+            rendered_rgb(connection, window, left + 60, 20)
+        ),
+        (Some(0x007e57), Some(0xffffff)) | (Some(0x47d3a2), Some(0x1f2024))
+    )
 }
 
 fn wait_field_focus(connection: &RustConnection, window: u32, y: i16) {
@@ -839,6 +852,7 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
             // Force accelerated creation to fail. The connecting UI must
             // ignore this hint; the stream must retry software presentation.
             .env("SDL_RENDER_DRIVER", "opengl")
+            .env("TELEPORT_THEME", "dark")
             .env("SDL_OPENGL_LIBRARY", "/nonexistent/libGL.so")
             .spawn()
             .unwrap(),
@@ -850,15 +864,29 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
         "Teleport - Remote Desktop",
         None,
     );
-    // Stats is rendered locally; opening it must not disrupt the session.
+    assert!(rendered_pixel(&connection, first, 380, 20, 0x1f2024));
+    // A windowed session can hide the bar independently of fullscreen.
+    click(&connection, root, first, 932, 40);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !rendered_pixel(&connection, first, 640, 1, 0x2d69e0) {
+        assert!(Instant::now() < deadline, "windowed toolbar did not hide");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    click(&connection, root, first, 640, 1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !toolbar_visible(&connection, first, 1280) {
+        assert!(Instant::now() < deadline, "windowed toolbar did not reopen");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    // Keyboard capture still owns a real X11 grab while enabled.
     connection
         .set_input_focus(xproto::InputFocus::PARENT, first, x11rb::CURRENT_TIME)
         .unwrap()
         .check()
         .unwrap();
-    click(&connection, root, first, 250, 64);
+    click(&connection, root, first, 702, 40);
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !rendered_pixel(&connection, first, 196, 53, 0x1b444b) {
+    while !rendered_pixel(&connection, first, 693, 28, 0x2b2c31) {
         assert!(
             Instant::now() < deadline,
             "keyboard binding did not activate"
@@ -881,9 +909,9 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
         xproto::GrabStatus::ALREADY_GRABBED,
         "client must own an actual X11 keyboard grab"
     );
-    click(&connection, root, first, 250, 64);
+    click(&connection, root, first, 702, 40);
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !rendered_pixel(&connection, first, 196, 53, 0x1e303e) {
+    while !rendered_pixel(&connection, first, 693, 28, 0x373941) {
         assert!(
             Instant::now() < deadline,
             "keyboard binding did not release"
@@ -907,20 +935,20 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
         .unwrap()
         .check()
         .unwrap();
-    click(&connection, root, first, 955, 28);
+    click(&connection, root, first, 664, 40);
     let stats_deadline = Instant::now() + Duration::from_secs(10);
-    while !rendered_pixel(&connection, first, 760, 100, 0x101721) {
+    while !rendered_pixel(&connection, first, 750, 140, 0x101721) {
         assert!(
             Instant::now() < stats_deadline,
             "stats overlay did not render"
         );
         std::thread::sleep(Duration::from_millis(30));
     }
-    click(&connection, root, first, 955, 28);
+    click(&connection, root, first, 664, 40);
     // Fullscreen fills the local display. Chrome overlays the video and hides
     // after the pointer leaves it; returning to the top reveals local controls.
     let original = connection.get_geometry(first).unwrap().reply().unwrap();
-    click(&connection, root, first, 1030, 28);
+    click(&connection, root, first, 830, 40);
     let deadline = Instant::now() + Duration::from_secs(10);
     let fullscreen_width = loop {
         let geometry = connection.get_geometry(first).unwrap().reply().unwrap();
@@ -956,7 +984,7 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
     };
     move_pointer(500, 500);
     let deadline = Instant::now() + Duration::from_secs(10);
-    while rendered_pixel(&connection, first, 5, 5, 0x151b26) {
+    while !rendered_pixel(&connection, first, fullscreen_width as i16 / 2, 1, 0x2d69e0) {
         assert!(
             Instant::now() < deadline,
             "fullscreen toolbar did not collapse"
@@ -965,11 +993,17 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
     }
     move_pointer(800, 1);
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !rendered_pixel(&connection, first, 5, 5, 0x151b26) {
+    while !toolbar_visible(&connection, first, fullscreen_width as i16) {
         assert!(Instant::now() < deadline, "top edge did not reveal toolbar");
         std::thread::sleep(Duration::from_millis(30));
     }
-    click(&connection, root, first, fullscreen_width as i16 - 250, 28);
+    click(
+        &connection,
+        root,
+        first,
+        fullscreen_width as i16 / 2 + 190,
+        40,
+    );
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let geometry = connection.get_geometry(first).unwrap().reply().unwrap();
@@ -982,7 +1016,7 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
         );
         std::thread::sleep(Duration::from_millis(30));
     }
-    click(&connection, root, first, 56, 28);
+    click(&connection, root, first, 568, 40);
     // Monitor 1 is a grayscale ball; monitor 2 is SMPTE color bars. Validate
     // actual switched video, not a changing window title. The center top bar
     // is green; tolerate codec/color-conversion rounding rather than exact RGB.
@@ -1023,7 +1057,7 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
         .unwrap()
         .check()
         .unwrap();
-    click(&connection, root, first, 1122, 28);
+    click(&connection, root, first, 868, 40);
     // SDL may reuse the same X resource ID after rebuilding its video context.
     // Observe actual destruction, then wait for a newly connected desktop title.
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -1047,7 +1081,7 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
         "Teleport - Remote Desktop",
         None,
     );
-    click(&connection, root, second, 1219, 28);
+    click(&connection, root, second, 900, 40);
     wait_exit(&mut client);
 
     let mut launcher = Process(
@@ -1104,6 +1138,7 @@ fn press_keysym(connection: &RustConnection, root: u32, keysym: u32) {
     std::thread::sleep(Duration::from_millis(60));
 }
 
+#[track_caller]
 fn wait_profiles(
     index: &std::path::Path,
     ready: impl Fn(&serde_json::Value) -> bool,
@@ -1198,7 +1233,7 @@ fn native_launcher_edits_relay_settings() {
     type_ascii(&connection, root, window, "first-relay-key");
     // "Relay only", then save.
     click(&connection, root, window, 525, 340);
-    std::thread::sleep(Duration::from_millis(100));
+    wait_blue(&connection, window, 535, 329, "Relay only route");
     click(&connection, root, window, 220, 410);
     let saved = wait_profiles(&index, |value| !value[0]["relay"].is_null());
     let relay = &saved[0]["relay"];

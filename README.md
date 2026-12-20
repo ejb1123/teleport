@@ -224,10 +224,13 @@ Mac Command maps to Linux Super, Option maps to Alt. Some OS shortcuts remain
 local. **Ctrl+Alt+Q** quits the client locally. Losing window focus releases all
 remote keys/buttons; disconnects and expired heartbeats do the same on the host.
 
-The session toolbar provides **Display**, **Audio**, **Send text**, **Get text**,
-**Stats**, **Full screen**, **Reconnect**, and **Disconnect**. The title stays plain;
-changing diagnostics are in F8, with action status in the toolbar. Toolbar clicks are local and never forwarded
-to the remote desktop. A connection window shows failures and has Retry/Cancel.
+The **floating toolbar** sits over the top center of the desktop and follows
+the selector’s light or dark appearance. Hiding it leaves the video and pointer
+mapping unchanged. Move the pointer to the top center to show the toolbar again.
+Use its buttons to change monitor, mute audio, view statistics, bind the
+keyboard, map local displays, send or receive clipboard text, enter fullscreen,
+reconnect, or disconnect. Hover over a button for its action. Toolbar clicks
+stay local. A failed connection offers **Retry** and **Cancel**.
 
 Stop the host with Ctrl+C. With `--identity-dir`, the certificate and pairing
 token survive host restarts, so your saved client pairing keeps working. Keep
@@ -404,7 +407,7 @@ keep SDR video on the GPU. Other paths may download frames and upload
 NV12 or RGB textures to SDL. `--software-decoder` forces CPU decoding.
 
 An experimental macOS SDR path is available with
-`TELEPORT_VIDEO_BACKEND=gstreamer TELEPORT_MAC_GPU_VIDEO=1 ./result/bin/teleport` after `nix build`.
+`TELEPORT_MAC_GPU_VIDEO=1 ./result/bin/teleport` after `nix build`.
 It imports VideoToolbox's IOSurface-backed NV12 planes directly into Metal for
 H.264/H.265, avoiding application CPU video mapping, conversion and upload.
 F8 reports the Metal device and pixel path. This is opt-in pending Mac hardware

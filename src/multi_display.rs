@@ -454,7 +454,11 @@ impl<'a> Displays<'a> {
             } => {
                 screen.pointer = Some((x, y));
                 screen.buttons = mousestate.to_sdl_state();
-                screen.chrome.update(screen.pointer, screen.buttons != 0);
+                screen.chrome.update(
+                    screen.canvas.window().size().0,
+                    screen.pointer,
+                    screen.buttons != 0,
+                );
             }
             SdlEvent::MouseButtonDown { x, y, .. } => {
                 screen.pointer = Some((x, y));
@@ -473,13 +477,20 @@ impl<'a> Displays<'a> {
             ..
         } = *event
             && screen.chrome.visible()
-            && (0..TOOLBAR_HEIGHT as i32).contains(&y)
+            && screen
+                .chrome
+                .blocks_pointer(x, y, screen.canvas.window().size().0)
         {
             screen
                 .scroll_queue
                 .send_scroll(&self.events, screen.remote, screen.wheel.reset())?;
             send(&self.events, Event::ReleaseAll)?;
-            if x < 260 && desktop.monitors.len() > 1 && (screen.ready || screen.error.is_some()) {
+            let bar = crate::fullscreen::toolbar(screen.canvas.window().size().0);
+            let local_x = x - bar.x();
+            if local_x < 245
+                && desktop.monitors.len() > 1
+                && (screen.ready || screen.error.is_some())
+            {
                 let old = screen.remote;
                 let mappings: Vec<_> = self.screens.iter().map(|s| s.remote).collect();
                 let shared = mapping_shared(&mappings, position);
@@ -499,7 +510,7 @@ impl<'a> Displays<'a> {
                     self.layout
                         .remember(Some(&screen.local_name), &desktop.monitors, next);
                 }
-            } else if x >= 260 {
+            } else if (245..415).contains(&local_x) {
                 self.stop();
             }
             return Ok(true);
@@ -618,7 +629,12 @@ impl<'a> Displays<'a> {
         }
         Ok(true)
     }
-    pub fn draw(&mut self, runtime: &Runtime, font: &mut SessionFonts<'_>) -> Result<()> {
+    pub fn draw(
+        &mut self,
+        runtime: &Runtime,
+        font: &mut SessionFonts<'_>,
+        theme: crate::appearance::Theme,
+    ) -> Result<()> {
         if self
             .screens
             .iter()
@@ -629,7 +645,7 @@ impl<'a> Displays<'a> {
         }
         let mut failed = Vec::new();
         for screen in &mut self.screens {
-            if let Err(error) = screen.draw(runtime, font) {
+            if let Err(error) = screen.draw(runtime, font, theme) {
                 tracing::warn!(monitor=screen.remote,%error,"additional monitor stopped");
                 screen.error = Some(error.to_string());
                 screen.ready = false;
@@ -795,14 +811,23 @@ impl Screen {
         self.dirty = true;
         Ok(())
     }
-    fn draw(&mut self, runtime: &Runtime, font: &mut SessionFonts<'_>) -> Result<()> {
+    fn draw(
+        &mut self,
+        runtime: &Runtime,
+        font: &mut SessionFonts<'_>,
+        theme: crate::appearance::Theme,
+    ) -> Result<()> {
         if let Some(worker) = &mut self.worker {
             check_network(worker, runtime)?;
         }
         if let Some(pipeline) = &self.pipeline {
             pipeline.error()?;
         }
-        self.dirty |= self.chrome.update(self.pointer, self.buttons != 0);
+        self.dirty |= self.chrome.update(
+            self.canvas.window().size().0,
+            self.pointer,
+            self.buttons != 0,
+        );
         let frame = self.image.as_ref().and_then(|i| i.lock().unwrap().take());
         let mut new_frame = false;
         if let Some(frame) = frame
@@ -943,76 +968,48 @@ impl Screen {
                 );
             }
         }
-        let reveal = Rect::new(
-            window.0.saturating_sub(160) as i32 / 2,
-            0,
-            window.0.min(160),
-            crate::fullscreen::REVEAL_HEIGHT,
-        );
+        let reveal = reveal_rect(window.0);
+        let bar = crate::fullscreen::toolbar(window.0);
         if self.chrome.visible() {
-            self.canvas
-                .set_draw_color(sdl2::pixels::Color::RGB(21, 27, 38));
-            self.canvas
-                .fill_rect(Rect::new(0, 0, window.0, TOOLBAR_HEIGHT))
-                .map_err(anyhow::Error::msg)?;
+            crate::appearance::rounded(&mut self.canvas, bar, theme.background, 14)?;
             let creator = self.canvas.texture_creator();
             let mut cache = std::collections::HashMap::new();
-            session_text(
-                &mut self.canvas,
-                &creator,
-                font,
-                &mut cache,
-                &format!(
-                    "Local {} / Remote {} - Next",
-                    self.local + 1,
-                    self.remote + 1
-                ),
-                Rect::new(12, 12, 245, 32),
-                sdl2::pixels::Color::WHITE,
-            )?;
-            session_text(
-                &mut self.canvas,
-                &creator,
-                font,
-                &mut cache,
-                "Single display",
-                Rect::new(270, 12, 200, 32),
-                sdl2::pixels::Color::WHITE,
-            )?;
-            if let Some(error) = &self.error {
+            let title = format!(
+                "Local {} / Remote {} · Next",
+                self.local + 1,
+                self.remote + 1
+            );
+            for (x, width, label) in [(0, 245, title.as_str()), (245, 170, "Single display")] {
+                let rect = Rect::new(bar.x() + x, bar.y(), width, bar.height());
+                if self.pointer.is_some_and(|p| rect.contains_point(p)) {
+                    crate::appearance::rounded(&mut self.canvas, rect, theme.hover, 14)?;
+                }
                 session_text(
                     &mut self.canvas,
                     &creator,
                     font,
                     &mut cache,
-                    error,
-                    Rect::new(12, 48, window.0.saturating_sub(24), 26),
-                    sdl2::pixels::Color::RGB(255, 160, 160),
-                )?;
-            } else {
-                session_text(
-                    &mut self.canvas,
-                    &creator,
-                    font,
-                    &mut cache,
-                    "Ctrl+Alt+K: bind/release keyboard | Ctrl+Alt+Q: disconnect",
-                    Rect::new(12, 48, window.0.saturating_sub(24), 26),
-                    sdl2::pixels::Color::RGB(160, 223, 212),
+                    label,
+                    Rect::new(rect.x() + 14, bar.y() + 17, width - 20, 20),
+                    theme.ink,
                 )?;
             }
+            session_text(
+                &mut self.canvas,
+                &creator,
+                font,
+                &mut cache,
+                self.error.as_deref().unwrap_or("Ctrl+Alt+K · Bind keys"),
+                Rect::new(bar.x() + 429, bar.y() + 17, 196, 20),
+                theme.ink,
+            )?;
         } else {
-            self.canvas
-                .set_draw_color(sdl2::pixels::Color::RGB(71, 196, 172));
-            self.canvas.fill_rect(reveal).map_err(anyhow::Error::msg)?;
+            crate::appearance::rounded(&mut self.canvas, reveal, theme.accent, 2)?;
         }
         if let (Some(presenter), Some(frame)) = (&mut self.presenter, &self.frame) {
             let ui = Some(read_hdr_overlay(
                 &mut self.canvas,
-                if self.chrome.visible() {
-                    Rect::new(0, 0, window.0, TOOLBAR_HEIGHT)
-                } else {
-                    reveal
-                },
+                if self.chrome.visible() { bar } else { reveal },
                 window,
             )?);
             let overlays: Vec<_> = ui
