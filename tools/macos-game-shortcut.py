@@ -19,6 +19,10 @@ def main():
     parser.add_argument("output", type=Path, help="New shortcut path ending in .app")
     parser.add_argument("--app", type=Path, default=Path("/Applications/Teleport.app"))
     parser.add_argument("--fps", type=int, default=120)
+    parser.add_argument(
+        "--software-decoder", action="store_true",
+        help="Use CPU decoding on Macs where it measures faster than VideoToolbox",
+    )
     parser.add_argument("--record-metrics", action="store_true")
     args = parser.parse_args()
     app = args.app.resolve()
@@ -41,6 +45,8 @@ def main():
         "--width", "match", "--fps", str(args.fps), "--bitrate", "auto",
         "--relative-mouse", "always", "--gamepad-type", "xbox", "--reconnect",
     ]
+    if args.software_decoder:
+        command.append("--software-decoder")
     if args.record_metrics:
         command.append("--record-metrics")
     output.parent.mkdir(parents=True, exist_ok=True)

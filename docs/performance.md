@@ -350,7 +350,9 @@ python3 tools/macos-game-shortcut.py 192.168.1.20:4443 \
 The shortcut opens the installed Teleport app with SDR H.264, automatic
 bitrate, window-matched width, lowest-latency encoding and pacing, relative
 mouse capture, Xbox forwarding and reconnect. The FPS cap defaults to 120.
-Omit `--record-metrics` to skip local recording. The shortcut stores the
+Omit `--record-metrics` to skip local recording. Add `--software-decoder` if
+your measurements show lower latency with CPU decoding and you have CPU
+and battery capacity to spare. The shortcut stores the
 pairing file path and leaves the saved desktop unchanged. Use the original
 desktop entry away from home. If the LAN address changes, recreate the
 shortcut with the new address.
