@@ -578,7 +578,18 @@ fn launcher_authentication(password_mode: bool) {
         if password_mode {
             select_mode(110);
         } else {
+            // Teleport account and Linux login both highlight the left tab.
+            // Start from Quick Support so a blue left tab proves that More
+            // options has painted before we click the new middle button.
+            select_mode(320);
             click(&connection, root, window, 540, 98);
+            wait_blue(
+                &connection,
+                window,
+                110,
+                86,
+                "Linux login under More options",
+            );
             select_mode(320);
         }
         if password_mode {

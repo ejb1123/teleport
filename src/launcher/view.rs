@@ -814,14 +814,14 @@ impl Launcher {
                 };
                 for (i, (mode, label)) in modes.iter().enumerate() {
                     let step = (w - 40.) / 3.;
-                    if !busy
-                        && button(
-                            ui,
-                            rect(24. + i as f32 * step, y + 80., step - 8., 36.),
-                            label,
-                            self.mode == *mode,
-                        )
-                        .clicked()
+                    if button(
+                        ui,
+                        rect(24. + i as f32 * step, y + 80., step - 8., 36.),
+                        label,
+                        self.mode == *mode,
+                    )
+                    .clicked()
+                        && !busy
                     {
                         self.mode = *mode;
                         self.secret.zeroize();
