@@ -1,5 +1,49 @@
 # @teleport/web: Teleport in the browser
 
+## Install on Android
+
+Open your organization's Teleport site in Chrome and tap **Install app**.
+You can also choose **Add to Home screen** from the browser menu. Teleport
+runs as a standalone web app on phones and tablets. Sessions need a network,
+WebTransport and H.264 WebCodecs. No APK or Android SDK is required.
+
+1. Choose **Get a code**, select the desktop under **Web app**, and sign in.
+   Copy the one-time code and return to Teleport. Paste it and tap **Connect**.
+2. Rotate for a larger picture or choose **Full screen**. Tap **Audio** for
+   desktop sound. If the host grants control, tap **Control** and use the
+   gestures below. **Keyboard** opens the typing field.
+3. Tap **Leave** to disconnect. Get a fresh code to reconnect.
+
+### Serve the app
+
+Run `nix build .#web-client` and serve the contents of `result/` at the
+root of a dedicated HTTPS origin. Serve WASM as `application/wasm` and the
+manifest as `application/manifest+json`. Set `Content-Security-Policy:
+frame-ancestors 'none'` in the HTTP response to prevent framing. The service
+worker provides a network error message and never stores responses.
+
+Configure the [optional issuer](../../tools/issuer/) with the same origin,
+a WebTransport relay and a host that trusts its signing key. Route
+`/issuer`, `/login`, `/callback` and `/redeem` to that HTTPS service,
+preserving Host and Origin. Keep request bodies, response bodies and
+authentication parameters out of proxy logs. Disable caching on these routes.
+
+For a custom issuer, the client sends a same-origin JSON POST to `/redeem`
+with `{code, client_key}` and no cookies. Check Origin, expire and consume
+the code once, and bind the signed ticket to the supplied public key. Return
+`{ticket, name, host_fingerprint, relay: {url}}` with `Cache-Control: no-store`.
+Use an HTTPS relay URL with a browser-trusted certificate or supply
+`relay.cert_hashes` for a WebTransport-compatible pinned certificate.
+The app refuses grants containing a shared relay key or a relay URL with
+credentials, a query or a fragment. Use a network-restricted relay or a relay
+with access controls that require no URL secrets. Avoid exposing an
+unrestricted public relay.
+
+The Android layouts and redemption flow are tested in headless Chromium
+against a real host and relay. Physical Android devices have not been tested.
+
+## Embed the SDK
+
 Sessions start muted and view only. The embedding page supplies a canvas
 and visible buttons for the actions below. A browser supporting WebTransport
 and H.264 WebCodecs is required. Use a secure origin.
@@ -102,5 +146,6 @@ No gamepad, clipboard, file transfer or microphone forwarding.
   - playback resumes after a simulated WebCodecs backlog;
   - view-only grants cannot enable remote input;
   - an authorized viewer can enable control, scroll and play host audio;
+  - the installed client joins at phone and tablet sizes and clears its code;
   - a reused link is refused;
   - a ticket from an untrusted issuer is refused.

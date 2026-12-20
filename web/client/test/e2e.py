@@ -19,6 +19,7 @@ import contextlib, functools, http.server, json, os, subprocess, sys, tempfile, 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../spike"))
 from harness import TELEPORT, relay, host, browser_page
 
+APP_CODE = "ABCDEFGHJKMNPQRSTUV2345672"
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 def keygen(kind, path):
@@ -44,6 +45,12 @@ def issuer_site(grant_for):
         def do_POST(self):
             code = self.path.rsplit("/", 1)[-1]
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path == "/dist/redeem":
+                assert self.headers["Origin"] == f"http://localhost:{self.server.server_address[1]}"
+                assert self.headers["Content-Type"] == "application/json"
+                assert not self.headers.get("Cookie")
+                code = body["code"]
+                assert code == APP_CODE
             if code in spent:
                 status, answer = 410, {"error": "this session link is no longer valid"}
             else:
@@ -66,7 +73,7 @@ with relay() as (port, rfp, rkey), \
                             "--audio-source", "test"]) as (ns, hfp, events, tmp):
     def grant_for(code, client_key):
         seed = os.path.join(keys, "stranger" if code.startswith("foreign") else "issuer")
-        return {"ticket": sign(seed, hfp, client_key, code == "interactive"), "name": "Test host", "host_fingerprint": hfp,
+        return {"ticket": sign(seed, hfp, client_key, code in ("interactive", APP_CODE)), "name": "Test host", "host_fingerprint": hfp,
                 "relay": {"url": f"moqt://127.0.0.1:{port}", "key": rkey,
                           "web_url": f"https://127.0.0.1:{port}/", "cert_hashes": [rfp]}}
     with issuer_site(grant_for) as base, browser_page(base, "test/view.html") as (page, logs):
@@ -150,6 +157,80 @@ if os.environ.get("BROWSER", "chromium") == "chromium":
     checks["two-finger horizontal scroll reached the host"] = any(
         "test host smooth scroll" in line and "20.0" in line for line in log.splitlines()
     )
+
+def installed_client():
+    with issuer_site(grant_for) as base, browser_page(base, "dist/") as (page, logs):
+        page.evaluate("navigator.serviceWorker.ready.then(() => true)")
+        urls = []
+        page.on("request", lambda request: urls.append(request.url))
+        for width, height in [(900, 1200), (800, 360), (360, 740)]:
+            page.set_viewport_size({"width": width, "height": height})
+            assert page.evaluate("document.body.scrollWidth <= innerWidth")
+            assert page.locator("#connect").is_visible()
+        page.fill("#code", APP_CODE)
+        page.click("#connect")
+        page.wait_for_selector("#control:enabled, #home:not([hidden])")
+        assert page.locator("#viewer").is_visible(), page.locator("#status").text_content()
+        assert page.input_value("#code") == ""
+        assert page.locator("#control").get_attribute("aria-pressed") == "false"
+        assert page.locator("#sound").get_attribute("aria-pressed") == "false"
+        page.click("#control")
+        page.click("#keyboard")
+        page.locator("textarea").press("a")
+        page.click("#screen")
+        page.click("#sound")
+        page.wait_for_selector('#sound[aria-pressed="true"]')
+        page.set_viewport_size({"width": 800, "height": 360})
+        page.wait_for_selector("#heading", state="hidden")
+        assert page.evaluate("""() => {
+            const canvas = document.querySelector("canvas");
+            const rect = canvas.getBoundingClientRect();
+            return rect.width > 300 && rect.right <= innerWidth && rect.bottom <= innerHeight &&
+                Math.abs(rect.width / rect.height - canvas.width / canvas.height) < 0.01;
+        }""")
+        page.click("#leave")
+        page.fill("#code", APP_CODE)
+        page.click("#connect")
+        page.locator("#status").filter(has_text="fresh code").wait_for()
+        assert page.input_value("#code") == ""
+        assert urls.count(base + "/dist/redeem") == 2
+        assert all(APP_CODE not in value and "tkt1." not in value for value in [page.url, *urls, *logs])
+        assert page.evaluate("localStorage.length === 0 && sessionStorage.length === 0")
+        assert page.evaluate("caches.keys().then(keys => keys.length === 0)")
+        # Reject a credentialed relay before making any WebTransport request.
+        page.route("**/dist/redeem", lambda route: route.fulfill(json={
+            "ticket": "tkt1.invalid", "host_fingerprint": hfp,
+            "relay": {"url": "https://localhost/?key=invalid"},
+        }), times=1)
+        assert page.evaluate("""async () => {
+            const sdk = await import("./teleport-web.js");
+            try {
+                await sdk.openSession(document.querySelector("canvas"), {
+                    redeemUrl: "./redeem", redeemCode: "invalid",
+                });
+                return false;
+            } catch (error) { return error.message.includes("without URL credentials"); }
+        }""")
+        page.evaluate("""() => {
+            window.fetch = (url, {signal}) => new Promise((resolve, reject) => {
+                signal.addEventListener("abort", () => {
+                    window.cancelled = true;
+                    reject(signal.reason);
+                });
+            });
+        }""")
+        page.fill("#code", APP_CODE)
+        page.click("#connect")
+        page.click("#leave")
+        assert page.evaluate("window.cancelled") and page.locator("#home").is_visible()
+
+if os.environ.get("BROWSER", "chromium") == "chromium":
+    with relay(key=None) as (port, rfp, rkey), \
+         host(port, rfp, rkey, ["--ticket-issuer-key", issuer, "--ticket-approval", "issuer",
+                                "--audio-source", "test"]) as (ns, hfp, events, tmp):
+        installed_client()
+        checks["installed phone and tablet client, one-time code, opt-in controls, audio and cancel"] = True
+
 for name, ok in checks.items(): print("PASS" if ok else "FAIL", name)
 print("WEB E2E", "PASS" if all(checks.values()) else "FAIL")
 sys.exit(0 if all(checks.values()) else 1)

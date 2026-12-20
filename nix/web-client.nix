@@ -1,5 +1,5 @@
-# @teleport/web (web/client): the browser client as a static ESM bundle,
-#   nix build .#web-client  ->  result/{teleport-web.js,teleport_e2e_wasm_bg.wasm}
+# @teleport/web (web/client): the installable client and static ESM bundle,
+#   nix build .#web-client  ->  result/{index.html,teleport-web.js,teleport_e2e_wasm_bg.wasm,...}
 # The end-to-end layer is src/e2e.rs itself, compiled to wasm32 by
 # web/e2e-wasm; @moq/net comes from web/client/package-lock.json. The unit
 # tests (vitest) and the type check run in the build.
@@ -17,6 +17,8 @@ let
       ../web/client/package-lock.json
       ../web/client/tsconfig.json
       ../web/client/build.sh
+      ../web/client/app
+      ../packaging/icons/hicolor/512x512/dev.teleport.Teleport.png
       ../web/client/src
       (pkgs.lib.fileset.fileFilter (file: file.hasExt "ts") ../web/client/test)
     ];
@@ -40,6 +42,7 @@ pkgs.stdenv.mkDerivation {
     pkgs.lld
     pkgs.llvmPackages.clang-unwrapped
     pkgs.wasm-bindgen-cli
+    pkgs.imagemagick
     pkgs.esbuild
     pkgs.nodejs
     pkgs.npmHooks.npmConfigHook
@@ -54,6 +57,8 @@ pkgs.stdenv.mkDerivation {
   doCheck = true;
   checkPhase = ''
     runHook preCheck
+    node --check web/client/dist/app.js
+    node --check web/client/dist/sw.js
     (cd web/client && npx tsc -p tsconfig.json && npx vitest run)
     runHook postCheck
   '';

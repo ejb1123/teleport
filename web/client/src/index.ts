@@ -26,6 +26,10 @@ export type State = "connecting" | "live" | "ended" | "error";
 export interface Options {
   /** Single-use redeem URL from the issuer's site. */
   redeemUrl: string;
+  /** Installed client mode uses a same-origin POST with the code in the body. */
+  redeemCode?: string;
+  /** Cancel a pending connection or disconnect an active session. */
+  signal?: AbortSignal;
   /** State changes; `detail` says why on `ended` and `error`. */
   onState?: (state: State, detail?: string) => void;
   /** Override the relay's WebTransport URL from the grant (tests). */
@@ -120,20 +124,40 @@ function timeout<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
   });
 }
 
-async function fetchGrant(redeemUrl: string, key: ClientKey): Promise<Grant> {
+async function fetchGrant(options: Options, key: ClientKey): Promise<Grant> {
+  const { redeemUrl, redeemCode: code, signal } = options;
+  if (code !== undefined) {
+    const endpoint = new URL(redeemUrl, location.href);
+    if (!code || endpoint.origin !== location.origin || endpoint.search || endpoint.hash || endpoint.username || endpoint.password) {
+      throw new Error("Invalid session code endpoint");
+    }
+  }
   const response = await fetch(redeemUrl, {
     method: "POST",
+    signal,
+    referrerPolicy: code !== undefined ? "same-origin" : "no-referrer",
     headers: { "Content-Type": "application/json" },
     credentials: "omit",
     cache: "no-store",
     redirect: "error",
-    body: JSON.stringify({ client_key: base64url(key.publicKey()) }),
+    body: JSON.stringify({ client_key: base64url(key.publicKey()), code }),
   });
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(body?.error || `the session link was refused (HTTP ${response.status})`);
+  if (!response.ok) {
+    if (code !== undefined) throw new Error("Session code refused");
+    throw new Error(body?.error || `the session link was refused (HTTP ${response.status})`);
+  }
   if (typeof body?.ticket !== "string" || !body.ticket.startsWith("tkt1.")) throw new Error("no session ticket in the answer");
   if (!/^[0-9a-f]{64}$/.test(body?.host_fingerprint ?? "")) throw new Error("invalid host in the answer");
   if (typeof body?.relay?.url !== "string") throw new Error("no relay in the answer");
+  if (code !== undefined) {
+    // WebTransport offers no custom headers. Never put an issuer's shared
+    // relay credential into a connection URL in the installed client.
+    const relay = new URL(body.relay.web_url || body.relay.url);
+    if (body.relay.key || options.relayUrl || relay.username || relay.password || relay.search || relay.hash) {
+      throw new Error("Installed client requires a relay without URL credentials");
+    }
+  }
   return body as Grant;
 }
 
@@ -181,6 +205,7 @@ async function readMessage(broadcast: Moq.Broadcast.Consumer): Promise<Uint8Arra
 }
 
 export async function openSession(canvas: HTMLCanvasElement, options: Options): Promise<Session> {
+  options = { ...options };
   const report = (state: State, detail?: string) => {
     try {
       options.onState?.(state, detail);
@@ -196,9 +221,11 @@ export async function openSession(canvas: HTMLCanvasElement, options: Options): 
   let bindings: ReturnType<typeof bindControls> | undefined;
   let sound: DesktopAudio | undefined;
   const keep: { close(): void }[] = [];
+  const cancel = () => close("ended", "cancelled");
   const close = (state: State = "ended", detail?: string) => {
     if (closed) return;
     closed = true;
+    options.signal?.removeEventListener("abort", cancel);
     if (heartbeat) clearInterval(heartbeat);
     bindings?.close();
     bindings = undefined;
@@ -219,20 +246,32 @@ export async function openSession(canvas: HTMLCanvasElement, options: Options): 
     report(state, detail);
   };
   try {
+    options.signal?.throwIfAborted();
+    options.signal?.addEventListener("abort", cancel, { once: true });
     wasmReady ??= init();
     await wasmReady;
+    options.signal?.throwIfAborted();
     const key = new ClientKey();
-    const grant = await fetchGrant(options.redeemUrl, key);
+    const grantRequest = fetchGrant(options, key);
+    delete options.redeemCode;
+    const grant = await grantRequest;
+    options.signal?.throwIfAborted();
     const ns = namespace(grant.host_fingerprint);
     const url = options.relayUrl ? new URL(options.relayUrl) : webTransportUrl(grant.relay, ns);
     if (options.relayUrl && url.pathname.replace(/\/+$/, "") === "") url.pathname = `/${ns}`;
     if (options.relayUrl && grant.relay.key) url.searchParams.set("key", grant.relay.key);
     const hashes = (grant.relay.cert_hashes ?? []).map((hash) => ({ algorithm: "sha-256", value: hexBytes(hash) }));
-    conn = await timeout(
+    conn = await timeout<Moq.Connection.Established>(
       Moq.Connection.connect(url, {
         webtransport: hashes.length ? { serverCertificateHashes: hashes } : {},
         websocket: { enabled: false },
-      } as Moq.Connection.ConnectProps),
+      } as Moq.Connection.ConnectProps).then(connection => {
+        if (closed) {
+          connection.close();
+          throw new Error("Connection cancelled");
+        }
+        return connection;
+      }),
       HANDSHAKE_TIMEOUT_MS,
       "connecting to the relay",
     );
@@ -244,6 +283,7 @@ export async function openSession(canvas: HTMLCanvasElement, options: Options): 
       HANDSHAKE_TIMEOUT_MS,
       "waiting for the host (the session link may be used up or not for this host)",
     );
+    options.signal?.throwIfAborted();
     const confirmation = Array.from(session.finish(reply, grant.host_fingerprint)) as Uint8Array[];
     keep.push(publishMessage(conn, `${sid}/confirm`, confirmation));
 
@@ -275,10 +315,12 @@ export async function openSession(canvas: HTMLCanvasElement, options: Options): 
 
     // The host's desktop: metadata first, then video.
     const desktop = await timeout(announced(conn, `${sid}/desktop`), HANDSHAKE_TIMEOUT_MS, "waiting for the host's desktop");
+    options.signal?.throwIfAborted();
     keep.push(desktop);
     const metadata = desktop.subscribe("desktop", { startGroup: 0, ordered: true });
     const first = await timeout(metadata.recvGroup(), HANDSHAKE_TIMEOUT_MS, "reading the desktop");
     const firstFrame = first && (await first.readFrame());
+    options.signal?.throwIfAborted();
     if (!first || !firstFrame) throw new Error("the host sent no desktop description");
     const info = JSON.parse(new TextDecoder().decode(session.open("desktop", BigInt(first.sequence), firstFrame.payload)));
     if (info.version !== 2) throw new Error("incompatible Teleport host version");

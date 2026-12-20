@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#f7f9fb">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' https:; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./icon-192.png">
+  <link rel="apple-touch-icon" href="./icon-192.png">
+  <link rel="stylesheet" href="./app.css">
+  <title>Teleport · Remote desktop</title>
+  <script src="./app.js" type="module"></script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" width="0" height="0" style="position:absolute">
+    <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
+    <symbol id="mouse" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="7"/><path d="M12 6v4"/></symbol>
+    <symbol id="keys" viewBox="0 0 24 24"><rect x="1.5" y="5" width="21" height="14" rx="2"/><path d="M5 9h.1m3.4 0h.1m3.4 0h.1m3.4 0h.1M19 9h.1M5 12h.1m3.4 0h.1m3.4 0h.1m3.4 0h.1M19 12h.1M8 15h8"/></symbol>
+    <symbol id="speaker" viewBox="0 0 24 24"><path d="M3 9h4l5-5v16l-5-5H3zM16 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/></symbol>
+    <symbol id="expand" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></symbol>
+    <symbol id="stop" viewBox="0 0 24 24"><path d="M6 6l12 12m0-12L6 18"/></symbol>
+    <symbol id="help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M9 9a3 3 0 1 1 5.2 2c-1 1-2.2 1.2-2.2 3m0 3v.1"/></symbol>
+    <symbol id="lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 1 1 8 0v3m-4 4v3"/></symbol>
+  </svg>
+  <main id="home">
+    <header>
+      <div class="brand"><img src="./icon-192.png" alt="" width="42" height="42">Teleport</div>
+      <button id="install"><svg><use href="#download"/></svg>Install app</button>
+    </header>
+    <div class="join">
+      <img class="art" src="./devices.svg" alt="">
+      <div class="entry">
+        <h1>Connect to a desktop</h1>
+        <p>Enter a one-time code to view a shared desktop. <a href="/issuer">Get a code</a></p>
+        <form id="join" autocomplete="off" method="post">
+          <label for="code">Session code</label>
+          <input id="code" type="password" maxlength="512" autocomplete="off" placeholder="Enter or paste code" required
+                 spellcheck="false" autocapitalize="none" autocorrect="off" enterkeyhint="go" aria-describedby="status">
+          <button class="primary" id="connect" type="submit" disabled>Connect</button>
+        </form>
+        <p class="privacy"><svg><use href="#lock"/></svg>End-to-end encrypted</p>
+        <p id="status" role="status" aria-live="polite"></p>
+      </div>
+    </div>
+    <footer><button id="guide"><svg><use href="#help"/></svg>How to use Teleport</button></footer>
+  </main>
+  <main id="viewer" hidden>
+    <div id="heading"><span id="host">Remote desktop</span><span id="access">View only</span></div>
+    <div id="stage">
+      <canvas id="screen" width="16" height="9" aria-label="Remote desktop"></canvas>
+      <span id="waiting" role="status">Connecting…</span>
+    </div>
+    <p id="notice" role="status"></p>
+    <nav aria-label="Session controls">
+      <button id="control" aria-pressed="false" disabled><svg><use href="#mouse"/></svg>Control</button>
+      <button id="keyboard" disabled><svg><use href="#keys"/></svg>Keyboard</button>
+      <button id="sound" aria-pressed="false" disabled><svg><use href="#speaker"/></svg>Audio</button>
+      <button id="full" aria-pressed="false"><svg><use href="#expand"/></svg><span>Full screen</span></button>
+      <button id="leave"><svg><use href="#stop"/></svg><span>Cancel</span></button>
+    </nav>
+  </main>
+  <dialog id="helpBox" aria-labelledby="title">
+    <h2 id="title">Using Teleport</h2>
+    <div id="installHelp">
+      <p>In Chrome on Android, open the ⋮ menu and choose <strong>Add to Home screen</strong>, then <strong>Install</strong>.</p>
+    </div>
+    <div id="usage">
+      <p>Use a fresh session code from a trusted host. Each code works once. You start with the sound off and can only watch.</p>
+      <p>If the host gives you permission, tap <strong>Control</strong>. Tap the picture to click, hold and lift to right-click, or drag to move an item. Swipe with two fingers to scroll.</p>
+      <p>Use <strong>Keyboard</strong> to type. Tap <strong>Control</strong> again to stop, or <strong>Leave</strong> to disconnect.</p>
+    </div>
+    <button id="dismiss" class="primary">Got it</button>
+  </dialog>
+  <noscript>Enable JavaScript to open a remote desktop.</noscript>
+</body>
+</html>
