@@ -85,7 +85,7 @@ does not measure colour fidelity, display scaling or real-world legibility.
 | 1440p120 | 28.28 → 39.81 | 28.30 → 39.94 | 20.60 → 21.66 |
 | 4K60 | 29.86 → 44.79 | 29.88 → 45.31 | 20.64 → 21.75 |
 
-Run `cargo test --locked --bin teleport scrolling_detail_benchmark -- --ignored --nocapture`
+Run `TELEPORT_TEST_HARDWARE=1 cargo test --locked --bin teleport scrolling_detail_benchmark -- --ignored --nocapture`
 with NVENC available. For coloured text on compatible hardware, also try
 [4:4:4 chroma](#444-chroma). A larger bitrate alone cannot restore discarded
 colour samples.

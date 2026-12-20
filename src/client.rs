@@ -6048,6 +6048,7 @@ mod tests {
     #[test]
     #[ignore = "requires an isolated X11 display and SDL OpenGL renderer"]
     fn nv12_renderer_upload_preserves_color_and_rejects_invalid_planes() -> Result<()> {
+        let _sdl_guard = crate::test_env::lock_sdl();
         let sdl = sdl2::init().map_err(anyhow::Error::msg)?;
         let video = sdl.video().map_err(anyhow::Error::msg)?;
         let window = video

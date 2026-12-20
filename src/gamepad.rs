@@ -1428,6 +1428,7 @@ mod tests {
         if skip_without_uinput("sdl_reads_virtual_pad_back_as_the_same_controller") {
             return;
         }
+        let _sdl_guard = crate::test_env::lock_sdl();
         let sdl = sdl2::init().unwrap();
         let subsystem = sdl.game_controller().unwrap();
         let mut pump = sdl.event_pump().unwrap();
@@ -1676,6 +1677,7 @@ mod tests {
         if skip_without_uinput("sdl_rumble_on_the_virtual_pad_reaches_the_client") {
             return;
         }
+        let _sdl_guard = crate::test_env::lock_sdl();
         let sdl = sdl2::init().unwrap();
         let subsystem = sdl.game_controller().unwrap();
         let mut pump = sdl.event_pump().unwrap();
@@ -2174,6 +2176,7 @@ mod tests {
             );
             return;
         }
+        let _sdl_guard = crate::test_env::lock_sdl();
         let sdl = sdl2::init().unwrap();
         let subsystem = sdl.game_controller().unwrap();
         let mut pump = sdl.event_pump().unwrap();

@@ -1650,6 +1650,12 @@ mod tests {
     #[test]
     #[ignore = "quality benchmark; requires NVENC"]
     fn scrolling_detail_benchmark() -> Result<()> {
+        if std::env::var("TELEPORT_TEST_HARDWARE").as_deref() != Ok("1") {
+            eprintln!(
+                "SKIPPED scrolling_detail_benchmark: set TELEPORT_TEST_HARDWARE=1 with NVENC"
+            );
+            return Ok(());
+        }
         for (width, height, fps, previous) in [
             (1920usize, 1080usize, 240, 40_000),
             (2560, 1440, 120, 28_284),

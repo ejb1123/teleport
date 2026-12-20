@@ -183,7 +183,7 @@ CUDA and offscreen OpenGL, run this test alone inside `nix develop`.
 
 ```sh
 cargo build --locked --bin teleport
-TELEPORT_TEST_BINARY="$PWD/target/debug/teleport" \
+TELEPORT_TEST_HARDWARE=1 TELEPORT_TEST_BINARY="$PWD/target/debug/teleport" \
   TELEPORT_BENCH_SIZE=1920x1080 TELEPORT_BENCH_FPS=240 \
   TELEPORT_BENCH_MIN_FPS=235 TELEPORT_BENCH_MAX_P95_US=8000 \
   cargo test --locked --bin teleport gpu_loopback_latency -- --ignored --nocapture

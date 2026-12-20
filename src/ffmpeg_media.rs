@@ -1237,6 +1237,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "requires an offscreen NVIDIA GL context and a built client"]
     async fn gpu_loopback_latency() -> Result<()> {
+        if std::env::var("TELEPORT_TEST_HARDWARE").as_deref() != Ok("1") {
+            eprintln!(
+                "SKIPPED gpu_loopback_latency: set TELEPORT_TEST_HARDWARE=1 with NVIDIA GL and NVENC"
+            );
+            return Ok(());
+        }
         use clap::Parser;
         let binary = std::env::var("TELEPORT_TEST_BINARY")
             .context("set TELEPORT_TEST_BINARY to a built client")?;
