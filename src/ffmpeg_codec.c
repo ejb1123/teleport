@@ -173,6 +173,9 @@ int tp_codec_available(int encoder, const char *name) {
 static TpCodec *open_codec(int encoder, const char *name, int codec_id, int hdr, int chroma444, int ten_bit,
                        int width, int height, int fps, int kbps, int output, int gop,
                        int gpu_input, int preset, int refresh, int try_vdenc, int *error) {
+#ifndef __linux__
+    (void)try_vdenc;
+#endif
     int vdenc = 0;
     int result = AVERROR(ENOMEM);
     AVDictionary *opts = NULL;
