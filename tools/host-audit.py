@@ -7,6 +7,7 @@ from html import escape
 import json
 import os
 from pathlib import Path
+import re
 import sys
 
 EVENTS = {
@@ -22,6 +23,18 @@ ROLES = ("owner", "guest")
 PATHS = ("direct", "relay", "p2p")
 MAX_LINE = 65536
 MAX_STATUS = 8 * 1024 * 1024
+MAX_RULES = 256
+POLICY_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
+RULE_OUTCOMES = {
+    "issued": "Tickets", "code_created": "Web codes", "code_expired": "Expired",
+    "capacity_denied": "At capacity", "signing_failed": "Sign errors",
+}
+DECISIONS = {
+    "authentication_denied": "Authentication denied", "policy_denied": "Policy denied",
+    "issued": "Tickets issued", "code_created": "Web codes created",
+    "code_expired": "Expired code attempts", "capacity_denied": "Code capacity reached",
+    "signing_failed": "Signing failures",
+}
 
 
 def utc(ms):
@@ -30,10 +43,8 @@ def utc(ms):
     return datetime.fromtimestamp(ms // 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def activity(stream, limit):
-    """Read in append order, even when the host clock changes or session IDs reset."""
-    history = deque(maxlen=limit)
-    counts = Counter()
+def records(stream, counts):
+    """Limit memory even when an oversized record spans several reads."""
     while line := stream.readline(MAX_LINE + 1):
         if len(line) > MAX_LINE:
             while line and not line.endswith(b"\n"):
@@ -42,7 +53,55 @@ def activity(stream, limit):
             continue
         try:
             event = json.loads(line)
-            if not isinstance(event, dict) or not isinstance(event.get("event"), str):
+            if not isinstance(event, dict):
+                raise ValueError
+        except (ValueError, RecursionError):
+            counts["invalid"] += 1
+            continue
+        yield event
+
+
+def issuer_tables(stream):
+    counts = Counter()
+    rules = {}
+    for event in records(stream, counts):
+        outcome = event.get("Outcome")
+        policy = event.get("Policy")
+        if not isinstance(outcome, str):
+            counts["invalid"] += 1
+            continue
+        if outcome not in DECISIONS:
+            counts["unknown"] += 1
+            continue
+        if outcome in RULE_OUTCOMES:
+            if not isinstance(policy, str) or not POLICY_ID.fullmatch(policy):
+                counts["invalid"] += 1
+                continue
+            # Never render a supplied policy ID. Limit distinct untrusted keys.
+            if policy not in rules and len(rules) >= MAX_RULES:
+                policy = None
+            if policy not in rules:
+                rules[policy] = Counter()
+            rules[policy][outcome] += 1
+        counts[outcome] += 1
+    yield ("Issuer decisions", "Log total"), [
+        *((label, counts[key]) for key, label in DECISIONS.items()),
+        ("Malformed or oversized records", counts["invalid"]),
+        ("Unknown decisions", counts["unknown"]),
+    ]
+    yield ("Issuer policy", *RULE_OUTCOMES.values()), [
+        (f"Rule {index}" if policy else "Other rules", *(values[k] for k in RULE_OUTCOMES))
+        for index, (policy, values) in enumerate(rules.items(), 1)
+    ]
+
+
+def activity(stream, limit):
+    """Read in append order, even when the host clock changes or session IDs reset."""
+    history = deque(maxlen=limit)
+    counts = Counter()
+    for event in records(stream, counts):
+        try:
+            if not isinstance(event.get("event"), str):
                 raise ValueError
             at = utc(event.get("at"))
         except (ValueError, RecursionError):
@@ -152,8 +211,16 @@ tbody tr:hover{background:#e6f2ee}footer{margin-top:2em}section:focus-visible{ou
 def render(sections, html):
     title = "Teleport host audit"
     stamp = datetime.now(timezone.utc).strftime("Generated %Y-%m-%d %H:%M:%S UTC")
-    note = ("Snapshots reflect the supplied status. Guest grants show which permissions are available. "
-            "Log totals cover the supplied records and may be incomplete.")
+    headings = {header[0] for header, _ in sections}
+    notes = []
+    if "Host access" in headings:
+        notes.append("Snapshots reflect the supplied status. Guest grants show the available permissions.")
+    if "Session events" in headings:
+        notes.append("Host event totals cover the supplied records and may be incomplete.")
+    if "Issuer decisions" in headings:
+        notes.append("Issuer totals span all hosts in the file. Rules are numbered by first appearance. "
+                     "One request can generate multiple decisions. Issuing a ticket does not confirm a session started.")
+    note = " ".join(notes)
     if not html:
         print(title, stamp, sep="  ")
         for header, rows in sections:
@@ -171,7 +238,7 @@ def render(sections, html):
               f'<title>{title}</title><style>{STYLE}</style><body><header><h1>{title}</h1>'
               f'<p>{stamp}</p></header><main>', file=out)
         for header, rows in sections:
-            wide = "wide" if header[0] == "Guest grants" else ""
+            wide = "wide" if header[0] in ("Guest grants", "Issuer decisions", "Issuer policy") else ""
             print(f'<section class="{wide}" tabindex="0" aria-label="{escape(header[0])}"><table><thead><tr>',
                   *(f'<th scope="col">{escape(v)}</th>' for v in header), '</tr></thead><tbody>', file=out)
             for row in rows:
@@ -185,12 +252,13 @@ def render(sections, html):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--events", type=Path, help="host --events-file JSONL")
+    parser.add_argument("--issuer-events", type=Path, help="OIDC issuer decision audit JSONL")
     parser.add_argument("--status", action="store_true", help="read host-admin status JSON on stdin")
     parser.add_argument("--recent", type=int, default=25, help="recent events to display (1–500)")
     parser.add_argument("--html", type=Path, help="create a new private HTML file instead of printing")
     args = parser.parse_args()
-    if not (args.events or args.status) or not 1 <= args.recent <= 500:
-        parser.error("choose --events and/or --status, with --recent between 1 and 500")
+    if not (args.events or args.status or args.issuer_events) or not 1 <= args.recent <= 500:
+        parser.error("select --events, --issuer-events or --status, with --recent between 1 and 500")
     try:
         status = sys.stdin.buffer if args.status else None
         if args.events:
@@ -198,6 +266,9 @@ def main():
                 sections = list(tables(stream, status, args.recent))
         else:
             sections = list(tables(None, status, args.recent))
+        if args.issuer_events:
+            with args.issuer_events.open("rb") as stream:
+                sections.extend(issuer_tables(stream))
         render(sections, args.html)
     except (ValueError, RecursionError):
         parser.error("invalid or incomplete host-admin status snapshot")

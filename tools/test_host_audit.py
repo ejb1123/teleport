@@ -63,6 +63,57 @@ class HostAudit(unittest.TestCase):
             self.assertNotEqual(self.invoke("--html", report).returncode, 0)
             self.assertEqual(report.read_text(), text)
 
+    def test_issuer_decisions_and_rules_are_aggregate_only(self):
+        with TemporaryDirectory() as directory:
+            log = Path(directory) / "issuer"
+            report = Path(directory) / "report.html"
+            host = Path(directory) / "host"
+            host.write_text('{"at":1000,"event":"ready"}\n')
+            first, second = "PrivateRule-A", "PrivateRule-B"
+            decisions = [
+                ("authentication_denied", ""), ("policy_denied", ""),
+                ("code_created", first), ("issued", first), ("issued", first),
+                ("code_expired", second), ("capacity_denied", second),
+                ("signing_failed", second), (PRIVATE, first), ("issued", PRIVATE),
+                ("issued", None), ([], first),
+            ]
+            log.write_bytes(b"bad\n" + b"x" * 70000 + b"\n" + b"\n".join(
+                json.dumps(dict(At="2026-12-20T00:00:00Z", Outcome=outcome, Policy=policy,
+                                Session="private-session", Subject="private-user", Host="private-host",
+                                Permissions=[PRIVATE], MaxSeconds=120, ticket=PRIVATE)).encode()
+                for outcome, policy in decisions))
+            result = subprocess.run([sys.executable, TOOL, "--issuer-events", log],
+                                    text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertRegex(result.stdout, r"Authentication denied +1")
+            self.assertRegex(result.stdout, r"Policy denied +1")
+            self.assertRegex(result.stdout, r"Tickets issued +2")
+            self.assertRegex(result.stdout, r"Unknown decisions +1")
+            self.assertRegex(result.stdout, r"Malformed or oversized records +5")
+            self.assertRegex(result.stdout, r"Rule 1 +2 +1 +0 +0 +0")
+            self.assertRegex(result.stdout, r"Rule 2 +0 +0 +1 +1 +1")
+            combined = self.invoke("--issuer-events", log, "--events", host, "--html", report)
+            self.assertEqual(combined.returncode, 0, combined.stderr)
+            html = report.read_text()
+            for name in ("Issuer decisions", "Rule 1", "Rule 2", "Guest grants", "Host ready"):
+                self.assertIn(name, html)
+            for text in (result.stdout, html, combined.stderr):
+                for field in ("never-display", "private-session", "private-user", "private-host",
+                              first, second, "2026-12-20T00:00:00Z"):
+                    self.assertNotIn(field, text)
+
+    def test_issuer_rules_have_bounded_cardinality(self):
+        with TemporaryDirectory() as directory:
+            log = Path(directory) / "issuer"
+            log.write_text("".join(json.dumps(dict(Outcome="issued", Policy=f"p{i}")) + "\n"
+                                   for i in [*range(258), 0]))
+            result = self.invoke("--issuer-events", log, "--recent", "1")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertRegex(result.stdout, r"Tickets issued +259")
+            self.assertRegex(result.stdout, r"Rule 1 +2 ")
+            self.assertRegex(result.stdout, r"Other rules +2 ")
+            self.assertNotIn("Rule 257", result.stdout)
+
     def test_errors_never_echo_raw_status(self):
         for status in ({"error": PRIVATE}, {}, dict(SNAPSHOT, devices=[{"guest": PRIVATE}])):
             result = self.invoke(status=status)

@@ -1,7 +1,8 @@
 # Local host audit dashboard
 
-Use `tools/host-audit.py` with Python 3.10 or later to review a single host.
-The tool reads an event file, a status snapshot on standard input, or both.
+Use `tools/host-audit.py` with Python 3.10 or later to review host access and
+issuer decisions. Supply any combination of a host event file, a host status
+snapshot on standard input and an issuer decision file.
 It makes no network requests and changes no host settings.
 
 ## Review access
@@ -51,6 +52,35 @@ recognized records in reverse file order, with UTC timestamps. Use
 including lines over 64 KiB, have separate counts. Status input is limited
 to 8 MiB. An invalid snapshot stops report generation.
 
+## Include issuer decisions
+
+Pass the private JSONL file configured as `Audit` in the [OIDC issuer](issuer.md).
+Run where you have read access to the file. The dashboard never contacts the
+issuer or needs its signing key, client secret or configuration file.
+
+```sh
+python3 tools/host-audit.py --issuer-events /var/lib/teleport-issuer/decisions.jsonl
+```
+
+Add `--html issuer-audit.html` for an offline report. To review host and
+issuer activity together, add `--issuer-events PATH` to the combined command
+above. Issuer totals always include **all hosts in the supplied file**.
+They are independent of host session totals and the `--recent` setting.
+
+The report counts authentication and policy denials, tickets issued, web
+codes created, attempts to use expired codes, capacity denials and signing
+failures. A successful web request can produce both a code and a ticket.
+The host still controls admission. The totals cannot establish how many
+people connected or how many codes expired unused.
+
+The policy table groups records by the issuer's configured rule ID. Labels
+such as **Rule 1** follow first appearance in the file to keep raw IDs out
+of the report. Their order can change across files or after log rotation.
+The first 256 rules have individual rows and further rules share **Other rules**.
+Authentication and policy denials occur before a rule is selected and appear
+only in the totals. Invalid rule IDs on decisions that require a rule count
+as malformed. Unknown outcomes have a separate count.
+
 ## Privacy and coverage
 
 The output includes only counts, flags, timestamps and predefined labels.
@@ -62,7 +92,7 @@ who made a policy change or provide a tamper-evident audit trail.
 
 ## SSO boundary
 
-An external service can authenticate a user through its identity provider,
+The optional [issuer service](issuer.md) can authenticate a user through its identity provider,
 check host access and issue a [session ticket](tickets.md). The host needs an
 identity directory and a trusted `--ticket-issuer-key`. Tickets are single-use,
 bound to the host and client key, and grant guest access. Start with view-only
