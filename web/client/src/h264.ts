@@ -44,30 +44,66 @@ export function codecString(data: Uint8Array): string | undefined {
   return `avc1.${hex(sps[1])}${hex(sps[2])}${hex(sps[3])}`;
 }
 
+// Six pending decodes are already 100 ms of video at 60 FPS. MoQ's latency
+// bound no longer applies once the access units have reached WebCodecs.
+const MAX_PENDING_DECODES = 6;
+const KEYFRAME_INTERVAL_MS = 250;
+
 /** Feed access units serially. A WebCodecs error permanently closes its
  * decoder, so only a new decoder and a fresh IDR can resume playback. */
 export class H264Decoder {
   #decoder: VideoDecoder;
   #closed = false;
   readonly #init: VideoDecoderInit;
+  readonly #request: () => void;
+  #lastRequest = -Infinity;
+  #retry?: ReturnType<typeof setTimeout>;
 
   constructor(output: VideoFrameOutputCallback, requestKeyframe: () => void) {
+    this.#request = requestKeyframe;
     this.#init = {
       output,
-      error: () => {
-        if (!this.#closed) requestKeyframe();
-      },
+      error: () => this.requestKeyframe(),
     };
     this.#decoder = new VideoDecoder(this.#init);
+  }
+
+  requestKeyframe(): void {
+    if (this.#closed || this.#retry !== undefined) return;
+    const now = performance.now();
+    const wait = this.#lastRequest + KEYFRAME_INTERVAL_MS - now;
+    if (wait > 0) {
+      // Keep one trailing request even if the host's desktop goes idle.
+      this.#retry = setTimeout(() => {
+        this.#retry = undefined;
+        this.requestKeyframe();
+      }, Math.ceil(wait));
+      return;
+    }
+    this.#lastRequest = now;
+    this.#request();
+  }
+
+  #cancelRetry(): void {
+    clearTimeout(this.#retry);
+    this.#retry = undefined;
   }
 
   async decode(data: Uint8Array, timestamp: number): Promise<void> {
     if (this.#closed) return;
     const key = isKeyframe(data);
+    if (this.#decoder.state === "configured" && this.#decoder.decodeQueueSize >= MAX_PENDING_DECODES) {
+      // Flushing would finish the stale work. Reset discards it, including
+      // its references. Only an IDR can restart the prediction chain.
+      this.#decoder.reset();
+    }
     if (this.#decoder.state !== "configured") {
-      if (!key) return;
-      const codec = codecString(data);
-      if (!codec) return;
+      const codec = key && codecString(data);
+      if (!codec) {
+        this.requestKeyframe();
+        return;
+      }
+      this.#cancelRetry();
       const config = { codec, optimizeForLatency: true };
       const support = await VideoDecoder.isConfigSupported(config).catch(() => ({ supported: false }));
       if (this.#closed) return;
@@ -80,6 +116,7 @@ export class H264Decoder {
 
   close(): void {
     this.#closed = true;
+    this.#cancelRetry();
     if (this.#decoder.state !== "closed") this.#decoder.close();
   }
 }

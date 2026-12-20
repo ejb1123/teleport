@@ -22,14 +22,22 @@ describe("h264", () => {
   });
 
   describe("decoder recovery", () => {
-    afterEach(() => vi.unstubAllGlobals());
+    afterEach(() => {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    });
 
     function setup() {
       const instances: FakeDecoder[] = [];
       class FakeDecoder {
         static async isConfigSupported() { return { supported: true }; }
         state = "unconfigured";
-        decode = vi.fn();
+        decodeQueueSize = 0;
+        decode = vi.fn((_chunk: EncodedVideoChunk) => { this.decodeQueueSize++; });
+        reset = vi.fn(() => {
+          this.state = "unconfigured";
+          this.decodeQueueSize = 0;
+        });
         constructor(readonly init: VideoDecoderInit) { instances.push(this); }
         configure() {
           if (this.state === "closed") throw new Error("cannot configure a closed decoder");
@@ -43,7 +51,8 @@ describe("h264", () => {
       }
       vi.stubGlobal("VideoDecoder", FakeDecoder);
       vi.stubGlobal("EncodedVideoChunk", class {
-        constructor(readonly init: EncodedVideoChunkInit) {}
+        readonly timestamp: number;
+        constructor(init: EncodedVideoChunkInit) { this.timestamp = init.timestamp; }
       });
       const request = vi.fn();
       return { decoder: new H264Decoder(vi.fn(), request), instances, request };
@@ -61,7 +70,7 @@ describe("h264", () => {
       await decoder.decode(key, 4);
       await decoder.decode(delta, 5);
       expect(instances).toHaveLength(2);
-      expect(instances[1].decode.mock.calls.map(([chunk]) => chunk.init.timestamp)).toEqual([4, 5]);
+      expect(instances[1].decode.mock.calls.map(([chunk]) => chunk.timestamp)).toEqual([4, 5]);
       decoder.close();
       expect(instances[1].state).toBe("closed");
     });
@@ -73,6 +82,52 @@ describe("h264", () => {
       await pending;
       expect(instances).toHaveLength(1);
       expect(instances[0].decode).not.toHaveBeenCalled();
+    });
+
+    it("discards a saturated queue and skips dependent frames until a fresh IDR", async () => {
+      vi.useFakeTimers();
+      const { decoder, instances, request } = setup();
+      const codec = instances[0];
+      await decoder.decode(key, 1);
+      for (let i = 2; i <= 6; i++) await decoder.decode(delta, i);
+      expect(codec.decodeQueueSize).toBe(6);
+      for (let i = 7; i <= 100; i++) await decoder.decode(delta, i);
+      expect(codec.reset).toHaveBeenCalledOnce();
+      expect(codec.decodeQueueSize).toBe(0);
+      expect(request).toHaveBeenCalledOnce();
+      await decoder.decode(key, 101);
+      await decoder.decode(delta, 102);
+      expect(codec.decodeQueueSize).toBe(2);
+      expect(codec.decode).toHaveBeenCalledTimes(8);
+      vi.advanceTimersByTime(1000);
+      expect(request).toHaveBeenCalledOnce();
+    });
+
+    it("uses an incoming IDR immediately when the queue is full", async () => {
+      const { decoder, instances, request } = setup();
+      await decoder.decode(key, 1);
+      instances[0].decodeQueueSize = 6;
+      await decoder.decode(key, 2);
+      expect(instances[0].reset).toHaveBeenCalledOnce();
+      expect(instances[0].decodeQueueSize).toBe(1);
+      expect(request).not.toHaveBeenCalled();
+    });
+
+    it("coalesces requests across startup and errors and cancels retries on close", async () => {
+      vi.useFakeTimers();
+      const { decoder, instances, request } = setup();
+      decoder.requestKeyframe();
+      await decoder.decode(key, 1);
+      instances[0].fail();
+      for (let i = 2; i <= 40; i++) await decoder.decode(delta, i);
+      vi.advanceTimersByTime(249);
+      expect(request).toHaveBeenCalledOnce();
+      vi.advanceTimersByTime(1);
+      expect(request).toHaveBeenCalledTimes(2);
+      await decoder.decode(delta, 41);
+      decoder.close();
+      vi.advanceTimersByTime(1000);
+      expect(request).toHaveBeenCalledTimes(2);
     });
   });
 });

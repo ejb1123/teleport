@@ -27,8 +27,10 @@ the unit tests.
    (`docs/tickets.md` "Tickets in the handshake"). `src/e2e.rs` itself,
    compiled to WASM by `web/e2e-wasm`, seals and opens every object, so the
    relay sees no content and never the ticket.
-5. Decodes the host's H.264 with WebCodecs onto the canvas, requesting a
-   keyframe on start and after decoder errors.
+5. Decodes the host's H.264 with WebCodecs onto the canvas. With six decodes
+   pending, it discards stale work and resumes at a fresh keyframe. Startup,
+   overload and decoder errors share a limit of one keyframe request every
+   250 ms on hosts supporting requests.
 6. Sends a heartbeat every 500 ms on the sealed input track.
 
 **Browsers.**
@@ -46,5 +48,6 @@ the unit tests.
 - `bash web/client/test/run.sh` runs a real relay, a real host, a loopback
   issuer page and headless Chromium. It checks:
   - frames are decoded and the picture is not flat;
+  - playback resumes after a simulated WebCodecs backlog;
   - a reused link is refused;
   - a ticket from an untrusted issuer is refused.

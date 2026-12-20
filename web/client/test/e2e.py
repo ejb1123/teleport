@@ -7,7 +7,9 @@ Checks, each against a control:
   1. a session from a fresh redeem URL decodes frames onto the canvas, and
      the canvas is not one flat colour;
   2. the same URL again is refused (the site spends it on first use);
-  3. a ticket from an issuer the host does not trust ends in an error state
+  3. a simulated decoder backlog resets the real decoder and resumes video
+     from a new keyframe;
+  4. a ticket from an issuer the host does not trust ends in an error state
      and never decodes a frame.
 Run: bash web/client/test/run.sh
 """
@@ -67,6 +69,26 @@ with relay() as (port, rfp, rkey), \
         run = "([u, n, ms]) => run(u, n, ms)"
         results["good"] = page.evaluate(run, [f"{base}/redeem/one", 10, 30000])
         results["reuse"] = page.evaluate(run, [f"{base}/redeem/one", 1, 10000])
+        # Report a full queue once in the middle of a group. Keep the real
+        # WebCodecs implementation for reset, configure and decoding.
+        results["backlog"] = page.evaluate("""async (url) => {
+            const proto = VideoDecoder.prototype;
+            const queue = Object.getOwnPropertyDescriptor(proto, "decodeQueueSize");
+            const reset = proto.reset;
+            let checks = 0, resets = 0;
+            Object.defineProperty(proto, "decodeQueueSize", {
+              configurable: true,
+              get() { return ++checks === 3 ? 6 : queue.get.call(this); }
+            });
+            proto.reset = function() { resets++; return reset.call(this); };
+            try {
+              const result = await run(url, 10, 30000);
+              return { ...result, resets };
+            } finally {
+              proto.reset = reset;
+              Object.defineProperty(proto, "decodeQueueSize", queue);
+            }
+        }""", f"{base}/redeem/overload")
         results["foreign"] = page.evaluate(run, [f"{base}/redeem/foreign-two", 1, 25000])
         for line in logs[-8:]: print("console:", line[:200])
     log = open(os.path.join(tmp, "host.log")).read()
@@ -77,6 +99,7 @@ checks = {
     "picture is not flat": good["distinct"] > 1,
     "went live": any(s == "live" for s, _ in good["states"]),
     "reuse refused": reuse["frames"] == 0 and any(s in ("error", "thrown") and "no longer valid" in d for s, d in reuse["states"]),
+    "backlog reset and playback resumed": results["backlog"]["resets"] >= 1 and results["backlog"]["frames"] >= 10,
     "foreign issuer refused": foreign["frames"] == 0 and any(s in ("error", "thrown") for s, _ in foreign["states"]),
     "host saw the foreign ticket refused": "relayed ticket refused" in log,
 }

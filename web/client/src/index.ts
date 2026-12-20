@@ -236,7 +236,12 @@ export async function openSession(canvas: HTMLCanvasElement, options: Options): 
       }
     }, HEARTBEAT_MS);
     const requestKeyframe = () => {
-      if (info.keyframe_requests) input.send({ type: "request_keyframe" });
+      if (closed || !info.keyframe_requests) return;
+      try {
+        input.send({ type: "request_keyframe" });
+      } catch (error) {
+        close("error", String(error));
+      }
     };
 
     const context = canvas.getContext("2d");
@@ -257,7 +262,7 @@ export async function openSession(canvas: HTMLCanvasElement, options: Options): 
     }, requestKeyframe);
     keep.push(decoder);
     const video = desktop.subscribe("h264", { priority: 1, latencyMax: 100 });
-    requestKeyframe();
+    decoder.requestKeyframe();
     void (async () => {
       try {
         for (;;) {
