@@ -13,6 +13,25 @@ swap on one RTX 3080. [Parsec’s 240 FPS demonstration](https://parsec.app/blog
 used two computers, a LAN and a high-speed camera. The two results measure
 different intervals. No head-to-head result is available.
 
+### Status of the 14 requested comparisons
+
+| Area | Verified progress | Still to prove or build |
+|---|---|---|
+| High ping and video quality | No 240→60 FPS switches in the [24 retests](parsec-ping-retest.csv). All [20 network scenarios](parsec-network-results.csv) passed their checks. | The 5 Mbps startup still reached 1.23 s p95 capture-to-ready. Measure moving text and detail over a real WAN. |
+| Input to display | A synthetic flash test saw 26.9/52.8 ms median/p95 click-to-frame across 25 presses. The [camera analyzer](click-to-photon.md) has synthetic fixture tests. | Film real input and display scanout on both products. |
+| Windows host and client | The [x64 viewer](windows.md) passed 212 checks under Wine, including two explicitly run tests. | Windows hardware streaming, GPU drivers and hosting. Wine rejected the QUIC socket options. |
+| macOS hosting | The Mac client builds separately from the Linux host. | Host capture, permissions, streaming and control on a physical Mac. |
+| Mac GPU rendering | Optional [VideoToolbox to Metal](hdr-presentation.md) path for supported SDR, with direct FFmpeg fallback to SDL. | Verify IOSurface import and frame pacing on a Mac. |
+| AMD acceleration | Per-device VA-API probing, explicit device selection and a strict AMD check. Intel and NVIDIA passed hardware checks. | A physical AMD encode, decode and presentation run. |
+| Android | Chromium touch emulation passed, including two-finger scroll. | Physical Android playback, mobile keyboards and native packaging. |
+| Browser control and audio | Authorized keyboard, pointer, touch and stereo playback passed Chromium session tests. | Wider browser and keyboard-layout coverage. |
+| Monitor hotplug and mappings | Saved layouts and reconnect logic, local display events and X11 refresh. | Physical docking, mixed DPI and portal reauthorization. |
+| Controller mapping | Saved global and per-model button profiles, including disabled buttons. | Physical reconnect tests and analog remapping. |
+| Pen pressure and tilt | Browser events to opt-in Linux virtual tablet. | Physical drawing, native pen events, rotation and display mapping. |
+| 5.1 and 7.1 sound | Opus and PCM round trips with stereo compatibility passed. | Physical speaker routing and latency. |
+| Application-limited guests | Single-window capture disables control, audio and other displays. | Safely restricted interactive control within an application. |
+| Enterprise access | Host audit snapshots and external issuer ticket support. | Live identity-provider integration, central policy rollout and audit retention. |
+
 ### What to address first
 
 | Priority | Gap and evidence | Next acceptance test |

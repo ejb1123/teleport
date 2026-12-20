@@ -64,3 +64,11 @@ The build in [nix/windows.nix](../nix/windows.nix) uses FFmpeg, dav1d,
 SDL2 compatibility libraries, SDL3, SDL_ttf with FreeType, libopus,
 MinGW-w64 runtime libraries and DejaVu Sans. Review their license and
 source-distribution requirements before redistributing the preview.
+
+
+### Wine networking limit
+
+The Wine Staging 11.19 run passed the client tests, launcher startup and
+software decoder checks. Wine rejected the UDP ECN socket options used by
+QUIC with error 10042. The test did not establish a live Windows connection.
+Verify pairing and playback on Windows with the intended graphics driver.

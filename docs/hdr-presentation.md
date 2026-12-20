@@ -5,17 +5,19 @@
 On macOS, build this revision with `nix build`, then launch:
 
 ```sh
-TELEPORT_VIDEO_BACKEND=gstreamer TELEPORT_MAC_GPU_VIDEO=1 ./result/bin/teleport
+TELEPORT_MAC_GPU_VIDEO=1 ./result/bin/teleport
 ```
 
-Choose SDR and hardware decoding (H.264 or H.265). This opt-in path passes the
-VideoToolbox `CVPixelBuffer` retained by GStreamer's `GstCoreVideoMeta` directly
-to a CoreVideo Metal texture cache. The application does not map, CPU-convert,
-copy, or upload the decoded video planes. The application-local applemedia patch
-requests IOSurface-backed, Metal-compatible output when this variable is `1`.
-The private metadata layout is checked against the pinned GStreamer version;
-unknown layouts, missing surfaces, unsupported color metadata, and failed Metal
-imports are errors, not a silent CPU fallback labeled as GPU video.
+Choose 8-bit SDR 4:2:0 and H.264 or H.265 hardware decoding. The default
+FFmpeg path retains the VideoToolbox frame until Metal completes its work.
+For compatible, limited-range BT.709 IOSurfaces, the texture cache imports
+the decoded planes directly. If the import fails, that window falls back to
+an SDL upload. Check the active path in F8 for each session.
+
+To exercise the legacy backend, also set `TELEPORT_VIDEO_BACKEND=gstreamer`.
+The applemedia patch requests Metal-compatible output and retains the
+VideoToolbox pixel buffer through `GstCoreVideoMeta`. This backend checks
+the pinned metadata layout and reports unsupported imports as errors.
 
 The Metal shader handles limited-range BT.709 NV12 and supported chroma siting.
 At most three submitted frames retain their decoder sample and imported CoreVideo
