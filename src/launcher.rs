@@ -1,4 +1,5 @@
 //! Native connection manager. Streaming runs in a separate process.
+pub(crate) mod remap;
 mod view;
 use crate::profiles::Profile;
 use anyhow::{Context, Result};
@@ -102,7 +103,7 @@ enum AuthMode {
     Linux,
     Teleport,
     Code,
-    File,
+    Support,
 }
 
 #[derive(Default)]
@@ -209,7 +210,7 @@ const SCROLL_SPEED: [(&str, &str); 3] = [
 /// the button labels, in their grid order). Every setting is on one tab.
 const SETTINGS_TABS: [(&str, &[usize]); 4] = [
     ("Display", &[0, 1, 2, 4, 9, 14, 20, 21]),
-    ("Input", &[10, 18, 19, 15, 25, 22, 23]),
+    ("Input", &[10, 18, 19, 15, 26, 25, 22, 23]),
     ("Audio & sharing", &[6, 17, 16, 5, 7]),
     ("Advanced", &[3, 8, 11, 13, 12, 24]),
 ];
@@ -389,6 +390,7 @@ struct Approval {
     address: String,
     fingerprint: String,
     pairing: Option<crate::protocol::Pairing>,
+    session_only: bool,
     presented: bool,
 }
 
@@ -509,6 +511,7 @@ struct Launcher {
     scroll_device: usize,
     encoder_preset: usize,
     host_display: usize,
+    remap_editor: Option<remap::Editor>,
     gamepad_type: usize,
     microphone: usize,
     audio_quality: usize,
@@ -540,7 +543,7 @@ impl Launcher {
             selected: profiles.last().cloned(),
             profiles,
             page: Page::Home,
-            mode: AuthMode::Linux,
+            mode: AuthMode::Teleport,
             name: String::new(),
             address: String::new(),
             username: String::new(),
@@ -564,6 +567,7 @@ impl Launcher {
             scroll_device: 0usize,
             encoder_preset: 0usize,
             host_display: 0usize,
+            remap_editor: None,
             gamepad_type: 0usize,
             microphone: 0usize,
             audio_quality: 0usize,
@@ -631,6 +635,7 @@ impl Launcher {
                                         address: host,
                                         fingerprint,
                                         pairing: None,
+                                        session_only: false,
                                         presented: false,
                                     });
                                 }
@@ -664,7 +669,7 @@ impl Launcher {
                                     self.connect_requested = true;
                                 } else {
                                     anyhow::ensure!(
-                                        !session,
+                                        !session || self.mode == AuthMode::Support,
                                         "Linux password login requires prior host approval"
                                     );
                                     self.status =
@@ -674,6 +679,7 @@ impl Launcher {
                                         address: host,
                                         fingerprint: pairing.fingerprint.clone(),
                                         pairing: Some(pairing),
+                                        session_only: session,
                                         presented: false,
                                     });
                                 }
@@ -784,7 +790,7 @@ impl Launcher {
                     }
                     anyhow::ensure!(
                         !self.secret.is_empty(),
-                        "enter a password, pairing code, or file path"
+                        "enter your password or six-digit code"
                     );
                     if matches!(self.mode, AuthMode::Linux | AuthMode::Teleport) {
                         anyhow::ensure!(!self.username.trim().is_empty(), "enter your username");
@@ -814,15 +820,15 @@ impl Launcher {
                                 AuthMode::Code => {
                                     runtime.block_on(crate::pairing::pair(&host, &credential))
                                 }
-                                AuthMode::File => {
-                                    let path = std::path::Path::new(credential.trim());
-                                    crate::profiles::check_private_file(path)?;
-                                    crate::protocol::Pairing::read(path)
-                                }
+                                AuthMode::Support => runtime
+                                    .block_on(crate::pairing::quick_support(&host, &credential)),
                             });
                         let _ = sender.send((
                             host,
-                            WorkerResult::Authenticated(auth_mode == AuthMode::Linux, result),
+                            WorkerResult::Authenticated(
+                                matches!(auth_mode, AuthMode::Linux | AuthMode::Support),
+                                result,
+                            ),
                         ));
                     });
                     self.worker = Some(receiver);
@@ -910,7 +916,7 @@ impl Launcher {
                         if self.smooth_pacing {
                             command.args(["--pacing", "smooth"]);
                         }
-                        // A Linux-password sign-in yields a single-use ticket
+                        // Linux login and Quick Support yield a single-use ticket
                         // (kept in the ephemeral directory): retrying it after a
                         // drop can only be rejected, so that session ends and the
                         // user signs in again instead.
@@ -1022,7 +1028,7 @@ impl Launcher {
                     match authenticated_profile(
                         &host,
                         &pairing,
-                        false,
+                        pending.session_only,
                         &mut self.profiles,
                         &mut self.ephemeral,
                     ) {
@@ -1350,6 +1356,7 @@ mod tests {
             address: "desktop:4443".into(),
             fingerprint: "aa".repeat(32),
             pairing: None,
+            session_only: false,
             presented: false,
         };
         assert!(!approval.accepts_click(1));
@@ -1427,7 +1434,7 @@ mod tests {
             .flat_map(|(_, tab)| tab.iter().copied())
             .collect::<Vec<_>>();
         indices.sort_unstable();
-        assert_eq!(indices, (0..26).collect::<Vec<_>>());
+        assert_eq!(indices, (0..27).collect::<Vec<_>>());
     }
     #[test]
     fn code_entry_is_bounded_and_normalizes_separators() {

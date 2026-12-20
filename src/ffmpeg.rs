@@ -5,6 +5,9 @@ use std::{
     ptr::NonNull,
 };
 
+#[cfg(target_os = "linux")]
+pub(crate) mod vaapi;
+
 #[repr(C)]
 #[derive(Default)]
 struct Output {
@@ -49,6 +52,13 @@ unsafe extern "C" {
     fn tp_copy_frame(codec: *const c_void, data: *mut u8, size: c_int) -> c_int;
     fn tp_codec_flush(codec: *mut c_void);
     fn tp_gpu_frame_free(frame: *mut c_void);
+    #[cfg(target_os = "macos")]
+    fn tp_videotoolbox_image(
+        frame: *const c_void,
+        width: *mut c_int,
+        height: *mut c_int,
+        cosited: *mut c_int,
+    ) -> *mut c_void;
     #[cfg(any(test, target_os = "linux"))]
     fn tp_codec_set_bitrate(codec: *mut c_void, kbps: c_int) -> c_int;
     fn tp_codec_error(error: c_int, buffer: *mut c_char, length: c_int);
@@ -147,7 +157,7 @@ pub struct Config {
     pub height: u32,
     pub fps: u32,
     pub kbps: u32,
-    /// 0 = RGB24, 1 = NV12, 2 = P010LE, 3 = GPU frame (CUDA or VA-API).
+    /// 0 = RGB24, 1 = NV12, 2 = P010LE, 3 = GPU frame (CUDA, VA-API or VideoToolbox).
     pub output: i32,
     /// Encoder keyframe interval in frames; 0 keeps the fps/4 default.
     pub gop: u32,
@@ -238,6 +248,25 @@ pub struct Frame {
 impl Codec {
     pub fn new(config: Config) -> Result<Self> {
         route_log();
+        #[cfg(target_os = "linux")]
+        let config = {
+            let mut config = config;
+            if (config.name == "vaapi" || config.name.ends_with("_vaapi"))
+                && let Some(node) = vaapi::device_override()
+            {
+                config.name.push('@');
+                config.name.push_str(&node);
+            }
+            if let Some((base, node)) = config.name.split_once('@')
+                && (base == "vaapi" || base.ends_with("_vaapi"))
+            {
+                ensure!(
+                    vaapi::valid_node(node),
+                    "invalid VA-API render node {node:?}"
+                );
+            }
+            config
+        };
         let name = CString::new(config.name.as_str())?;
         let mut error = 0;
         let pointer = unsafe {
@@ -463,7 +492,7 @@ unsafe impl Send for TestDmabuf {}
 #[cfg(all(test, target_os = "linux"))]
 unsafe impl Sync for TestDmabuf {}
 
-/// A reference to a decoded CUDA or VA-API frame kept on the GPU (decoder
+/// A reference to a decoded hardware frame kept on the GPU (decoder
 /// output 3). Holding it keeps one decoder surface alive; dropping it
 /// releases it.
 pub struct GpuFrame(NonNull<c_void>);
@@ -471,6 +500,30 @@ pub struct GpuFrame(NonNull<c_void>);
 // Safety: an AVFrame reference is reference-counted and may be released or
 // read (with its CUDA context pushed, or via a VA-API export) from any thread.
 unsafe impl Send for GpuFrame {}
+
+// Safety: on macOS a shared frame exposes only immutable AVFrame metadata
+// and the borrowed, read-only CVPixelBuffer. The last Arc releases it.
+#[cfg(target_os = "macos")]
+unsafe impl Sync for GpuFrame {}
+
+#[cfg(target_os = "macos")]
+impl GpuFrame {
+    /// A borrowed, limited-range BT.709 CVPixelBufferRef, dimensions and
+    /// horizontal chroma siting. Keep the AVFrame alive during GPU use.
+    pub fn videotoolbox_image(&self) -> Result<(NonNull<c_void>, u32, u32, bool)> {
+        let (mut width, mut height, mut cosited) = (0, 0, 0);
+        let pixel = unsafe {
+            tp_videotoolbox_image(self.0.as_ptr(), &mut width, &mut height, &mut cosited)
+        };
+        Ok((
+            NonNull::new(pixel)
+                .context("missing VideoToolbox pixel buffer or unsupported BT.709 metadata")?,
+            width.try_into()?,
+            height.try_into()?,
+            cosited != 0,
+        ))
+    }
+}
 
 impl Drop for GpuFrame {
     fn drop(&mut self) {
@@ -1181,12 +1234,7 @@ mod tests {
             eprintln!("SKIP: set TELEPORT_TEST_HARDWARE=1 on a machine with VA-API and EGL");
             return Ok(());
         }
-        let mut nodes: Vec<String> = std::fs::read_dir("/dev/dri")?
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path().to_string_lossy().into_owned())
-            .filter(|path| path.starts_with("/dev/dri/renderD"))
-            .collect();
-        nodes.sort();
+        let nodes = vaapi::nodes();
         let mut passed = 0;
         use crate::protocol::VideoCodec::{Av1, H264, H265};
         for (width, height, iterations, codec) in [
@@ -1642,16 +1690,14 @@ mod tests {
             ("hevc_nvenc", None, true, false),
             ("hevc_nvenc", None, false, true),
         ];
-        let mut nodes: Vec<String> = std::fs::read_dir("/dev/dri")?
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path().to_string_lossy().into_owned())
-            .filter(|path| path.starts_with("/dev/dri/renderD"))
-            .collect();
-        nodes.sort();
+        let nodes = vaapi::nodes();
         for node in nodes {
             targets.push(("h264_vaapi", Some(node.clone()), false, false));
             targets.push(("hevc_vaapi", Some(node.clone()), false, false));
             targets.push(("hevc_vaapi", Some(node), false, true));
+        }
+        if let Ok(backend) = std::env::var("TELEPORT_TEST_ENCODER") {
+            targets.retain(|(name, ..)| name.split_once('_').is_some_and(|(_, b)| b == backend));
         }
         let mut passed = 0;
         for (name, node, chroma444, ten_bit) in targets {
@@ -1667,7 +1713,9 @@ mod tests {
                     if ten_bit { " 10-bit" } else { "" }
                 );
                 let config = Config {
-                    name: name.into(),
+                    name: node
+                        .as_ref()
+                        .map_or_else(|| name.to_owned(), |node| format!("{name}@{node}")),
                     width: size.0,
                     height: size.1,
                     kbps: 4000,

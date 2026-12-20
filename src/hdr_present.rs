@@ -196,7 +196,7 @@ mod macos {
     }
     struct SurfaceFlight {
         command: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
-        _sample: gstreamer::Sample,
+        _sample: crate::media::NativeSurface,
         _y: CfOwned,
         _uv: CfOwned,
     }
@@ -466,7 +466,7 @@ mod macos {
 
         pub fn present_surface(
             &mut self,
-            sample: &gstreamer::Sample,
+            sample: &crate::media::NativeSurface,
             desktop: Rect,
             overlays: &[Overlay<'_>],
             window_size: (u32, u32),
@@ -485,7 +485,7 @@ mod macos {
 
         fn present_surface_inner(
             &mut self,
-            sample: &gstreamer::Sample,
+            sample: &crate::media::NativeSurface,
             desktop: Rect,
             overlays: &[Overlay<'_>],
             window_size: (u32, u32),
@@ -494,29 +494,41 @@ mod macos {
                 VideoChromaSite, VideoColorMatrix, VideoColorPrimaries, VideoColorRange,
                 VideoFormat, VideoInfo, VideoTransferFunction,
             };
-            let caps = sample.caps().context("native surface has no caps")?;
-            let info = VideoInfo::from_caps(caps)?;
-            crate::protocol::validate_video_size(info.width(), info.height())?;
-            let color = info.colorimetry();
+            let (pixel, width, height, cosited) = match sample {
+                crate::media::NativeSurface::VideoToolbox(frame) => frame.videotoolbox_image()?,
+                crate::media::NativeSurface::Sample(sample) => {
+                    let caps = sample.caps().context("native surface has no caps")?;
+                    let info = VideoInfo::from_caps(caps)?;
+                    let color = info.colorimetry();
+                    ensure!(
+                        info.format() == VideoFormat::Nv12,
+                        "native SDR surfaces must be NV12"
+                    );
+                    ensure!(
+                        color.matrix() == VideoColorMatrix::Bt709
+                            && color.range() == VideoColorRange::Range16_235
+                            && color.transfer() == VideoTransferFunction::Bt709
+                            && color.primaries() == VideoColorPrimaries::Bt709,
+                        "native SDR surface requires limited-range BT.709 metadata"
+                    );
+                    let site = info.chroma_site();
+                    ensure!(
+                        site == VideoChromaSite::MPEG2 || site == VideoChromaSite::JPEG,
+                        "unsupported native NV12 chroma siting: {site:?}"
+                    );
+                    (
+                        pixel_buffer(sample)?,
+                        info.width(),
+                        info.height(),
+                        site == VideoChromaSite::MPEG2,
+                    )
+                }
+            };
+            crate::protocol::validate_video_size(width, height)?;
             ensure!(
-                info.format() == VideoFormat::Nv12
-                    && info.width().is_multiple_of(2)
-                    && info.height().is_multiple_of(2),
-                "native SDR surfaces must be even-sized NV12"
+                width.is_multiple_of(2) && height.is_multiple_of(2),
+                "native NV12 dimensions must be even"
             );
-            ensure!(
-                color.matrix() == VideoColorMatrix::Bt709
-                    && color.range() == VideoColorRange::Range16_235
-                    && color.transfer() == VideoTransferFunction::Bt709
-                    && color.primaries() == VideoColorPrimaries::Bt709,
-                "native SDR surface requires limited-range BT.709 metadata"
-            );
-            let site = info.chroma_site();
-            ensure!(
-                site == VideoChromaSite::MPEG2 || site == VideoChromaSite::JPEG,
-                "unsupported native NV12 chroma siting: {site:?}"
-            );
-            let pixel = pixel_buffer(sample)?;
             let pixel = pixel.as_ptr();
             unsafe {
                 ensure!(
@@ -534,10 +546,9 @@ mod macos {
                 for plane in 0..2 {
                     let divisor = if plane == 0 { 1 } else { 2 };
                     ensure!(
-                        CVPixelBufferGetWidthOfPlane(pixel, plane)
-                            == info.width() as usize / divisor
+                        CVPixelBufferGetWidthOfPlane(pixel, plane) == width as usize / divisor
                             && CVPixelBufferGetHeightOfPlane(pixel, plane)
-                                == info.height() as usize / divisor,
+                                == height as usize / divisor,
                         "Core Video dimensions disagree with negotiated caps"
                     );
                 }
@@ -580,16 +591,16 @@ mod macos {
                 cache,
                 pixel,
                 MTLPixelFormat::R8Unorm,
-                info.width() as usize,
-                info.height() as usize,
+                width as usize,
+                height as usize,
                 0,
             )?;
             let (uv_owner, uv) = import_plane(
                 cache,
                 pixel,
                 MTLPixelFormat::RG8Unorm,
-                info.width() as usize / 2,
-                info.height() as usize / 2,
+                width as usize / 2,
+                height as usize / 2,
                 1,
             )?;
             let pass = MTLRenderPassDescriptor::new();
@@ -612,14 +623,7 @@ mod macos {
                 .context("creating surface render encoder")?;
             encoder.setRenderPipelineState(&self.video_pipeline);
             // MPEG-2 chroma is horizontally co-sited with the left luma sample.
-            let offset = [
-                if site == VideoChromaSite::MPEG2 {
-                    0.5 / info.width() as f32
-                } else {
-                    0.0
-                },
-                0.0f32,
-            ];
+            let offset = [if cosited { 0.5 / width as f32 } else { 0.0 }, 0.0f32];
             unsafe {
                 encoder.setFragmentTexture_atIndex(Some(&y), 0);
                 encoder.setFragmentTexture_atIndex(Some(&uv), 1);

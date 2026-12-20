@@ -18,7 +18,7 @@ let
       ../web/client/tsconfig.json
       ../web/client/build.sh
       ../web/client/src
-      ../web/client/test/unit.test.ts
+      (pkgs.lib.fileset.fileFilter (file: file.hasExt "ts") ../web/client/test)
     ];
   };
 in

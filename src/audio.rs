@@ -5,7 +5,10 @@
 //! way the same way: 10 ms voice-tuned Opus packets, one per MoQ group, played
 //! on the host with the same sequence-timed playout into a virtual source
 //! (`crate::virtual_mic`).
-use crate::{media::Pipeline, protocol::AudioFormat};
+use crate::{
+    media::Pipeline,
+    protocol::{AudioFormat, AudioSettings},
+};
 use anyhow::{Context, Result, ensure};
 use gst::prelude::*;
 use gstreamer as gst;
@@ -18,8 +21,7 @@ use std::{
     time::Duration,
 };
 
-/// Desktop audio players: 48 kHz stereo Opus (CELT, restricted low delay)
-/// with PLC, or uncompressed PCM (G21); 10 ms per packet either way.
+/// Legacy stereo tracks are always stereo, including on shared sessions.
 const OPUS_INPUT: &str =
     "audio/x-opus,rate=48000,channels=2,channel-mapping-family=0 ! opusdec name=opus plc=true";
 const PCM_INPUT: &str = "audio/x-raw,format=S16LE,rate=48000,channels=2,layout=interleaved";
@@ -99,58 +101,108 @@ fn launch(description: &str) -> Result<Pipeline> {
     ))
 }
 
-/// Desktop audio capture: Opus at the session's bitrate, or PCM cut into
-/// 10 ms frames.
+/// Canonical GStreamer speaker positions. Both layouts include the rear
+/// pair. 7.1 adds side left/right (0xc00).
+fn raw_caps(channels: u8) -> &'static str {
+    match channels {
+        6 => {
+            "audio/x-raw,format=S16LE,rate=48000,channels=6,layout=interleaved,channel-mask=(bitmask)0x3f"
+        }
+        8 => {
+            "audio/x-raw,format=S16LE,rate=48000,channels=8,layout=interleaved,channel-mask=(bitmask)0xc3f"
+        }
+        _ => PCM_INPUT,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn encoded_output(settings: AudioSettings, name: &str) -> String {
+    let encode = match settings.format {
+        AudioFormat::Opus => format!(
+            "opusenc bitrate={} frame-size=10 audio-type=restricted-lowdelay ! ",
+            settings.bitrate * 1000
+        ),
+        AudioFormat::Pcm => String::new(),
+    };
+    format!("{encode}appsink name={name} sync=false max-buffers=4 drop=false")
+}
+
+/// Capture the monitor once. When surround is requested, downmix a second
+/// branch for stereo clients joining the same session. The original tracks
+/// never carry a multistream Opus packet or a wider PCM frame.
 #[cfg(target_os = "linux")]
 pub fn capture(
     source: &str,
-    settings: crate::protocol::AudioSettings,
-    track: moq_net::track::Producer,
+    settings: AudioSettings,
+    stereo: moq_net::track::Producer,
+    surround: Option<moq_net::track::Producer>,
 ) -> Result<Pipeline> {
     settings.validate()?;
+    ensure!(
+        surround.is_some() == (settings.channels > 2),
+        "missing or unexpected surround track"
+    );
     let source = capture_description(source)?;
-    let encode = match settings.format {
-        AudioFormat::Opus => format!(
-            "audio/x-raw,rate=48000,channels=2 ! opusenc bitrate={} frame-size=10 \
-             audio-type=restricted-lowdelay",
-            settings.bitrate * 1000
-        ),
-        AudioFormat::Pcm => PCM_INPUT.to_owned(),
+    let stereo_settings = AudioSettings {
+        channels: 2,
+        ..settings
+    };
+    let stereo_out = encoded_output(stereo_settings, "encoded_audio");
+    let output = if surround.is_some() {
+        let surround_out = encoded_output(settings, "encoded_surround");
+        let queue =
+            "queue max-size-time=40000000 max-size-buffers=0 max-size-bytes=0 leaky=downstream";
+        format!(
+            "tee name=layout layout. ! {queue} ! {surround_out} layout. ! {queue} ! audioconvert ! {PCM_INPUT} ! {stereo_out}"
+        )
+    } else {
+        stereo_out
     };
     let pipeline = launch(&format!(
-        "{source} ! audioconvert ! audioresample ! {encode} \
-        ! appsink name=encoded_audio sync=false max-buffers=4 drop=false"
+        "{source} ! audioconvert ! audioresample ! {} ! {output}",
+        raw_caps(settings.channels)
     ))?;
-    let sink = pipeline
-        .0
-        .by_name("encoded_audio")
-        .unwrap()
-        .downcast::<AppSink>()
-        .unwrap();
-    match settings.format {
-        AudioFormat::Opus => publish_packets(&sink, track, None),
-        AudioFormat::Pcm => publish_pcm(&sink, track),
+    let attach = |name, track, settings: AudioSettings| {
+        let sink = pipeline
+            .0
+            .by_name(name)
+            .unwrap()
+            .downcast::<AppSink>()
+            .unwrap();
+        match settings.format {
+            AudioFormat::Opus => publish_packets(&sink, track, None),
+            AudioFormat::Pcm => publish_pcm(&sink, track, settings.pcm_frame_bytes()),
+        }
+    };
+    attach("encoded_audio", stereo, stereo_settings);
+    if let Some(track) = surround {
+        attach("encoded_surround", track, settings);
     }
     pipeline.0.set_state(gst::State::Playing)?;
     Ok(pipeline)
 }
 
 /// Cuts captured PCM, whatever its buffer sizes, into 10 ms frames
-/// ([`crate::protocol::PCM_FRAME_BYTES`]), one per MoQ group as for Opus.
+/// (480 interleaved samples per channel), one per MoQ group as for Opus.
 #[cfg(target_os = "linux")]
-#[derive(Default)]
 struct PcmFramer {
+    frame_bytes: usize,
     pending: Vec<u8>,
 }
 
 #[cfg(target_os = "linux")]
 impl PcmFramer {
+    fn new(frame_bytes: usize) -> Self {
+        Self {
+            frame_bytes,
+            pending: Vec::new(),
+        }
+    }
     fn push(&mut self, bytes: &[u8]) -> Vec<bytes::Bytes> {
-        const FRAME: usize = crate::protocol::PCM_FRAME_BYTES;
         self.pending.extend_from_slice(bytes);
-        let whole = self.pending.len() / FRAME * FRAME;
+        let whole = self.pending.len() / self.frame_bytes * self.frame_bytes;
         let frames = self.pending[..whole]
-            .chunks_exact(FRAME)
+            .chunks_exact(self.frame_bytes)
             .map(bytes::Bytes::copy_from_slice)
             .collect();
         self.pending.drain(..whole);
@@ -159,8 +211,8 @@ impl PcmFramer {
 }
 
 #[cfg(target_os = "linux")]
-fn publish_pcm(sink: &AppSink, mut track: moq_net::track::Producer) {
-    let mut framer = PcmFramer::default();
+fn publish_pcm(sink: &AppSink, mut track: moq_net::track::Producer, frame_bytes: usize) {
+    let mut framer = PcmFramer::new(frame_bytes);
     sink.set_callbacks(
         gstreamer_app::AppSinkCallbacks::builder()
             .new_sample(move |sink| {
@@ -180,12 +232,20 @@ fn publish_pcm(sink: &AppSink, mut track: moq_net::track::Producer) {
     );
 }
 
-/// The desktop audio player's input caps and decoder for `format`.
-fn player_input(format: AudioFormat) -> &'static str {
-    match format {
-        AudioFormat::Opus => OPUS_INPUT,
-        AudioFormat::Pcm => PCM_INPUT,
-    }
+/// Raw Opus packets have no OpusHead on the wire. Reconstruct the family
+/// 1 stream layout produced by opusenc for the negotiated speaker mask.
+fn player_input(settings: AudioSettings) -> Result<&'static str> {
+    settings.validate()?;
+    Ok(match (settings.format, settings.channels) {
+        (AudioFormat::Pcm, channels) => raw_caps(channels),
+        (AudioFormat::Opus, 6) => {
+            r#""audio/x-opus,rate=48000,channels=6,channel-mapping-family=1,stream-count=4,coupled-count=2,channel-mapping=(int)<0,4,1,2,3,5>" ! opusdec name=opus plc=true"#
+        }
+        (AudioFormat::Opus, 8) => {
+            r#""audio/x-opus,rate=48000,channels=8,channel-mapping-family=1,stream-count=5,coupled-count=3,channel-mapping=(int)<0,6,1,2,3,4,5,7>" ! opusdec name=opus plc=true"#
+        }
+        (AudioFormat::Opus, _) => OPUS_INPUT,
+    })
 }
 
 /// `--mic-device`: a PulseAudio/PipeWire source name, or `test` (a tone).
@@ -296,7 +356,7 @@ impl Microphone {
 
 /// The desktop audio player. `echo_probe` lets a microphone cancel what it
 /// plays (`Microphone::start` with echo cancellation).
-pub fn decoder(echo_probe: bool, format: AudioFormat) -> Result<(Pipeline, AppSrc)> {
+pub fn decoder(echo_probe: bool, settings: AudioSettings) -> Result<(Pipeline, AppSrc)> {
     // pulsesink defaults to a 200 ms buffer; 40 ms keeps 4 packets queued
     // and cut measured playout latency by ~40 ms (docs/review-2026-10.md, M8).
     let sink = if cfg!(target_os = "linux") && gst::ElementFactory::find("pulsesink").is_some() {
@@ -312,7 +372,7 @@ pub fn decoder(echo_probe: bool, format: AudioFormat) -> Result<(Pipeline, AppSr
     } else {
         sink.to_owned()
     };
-    decoder_with_sink(player_input(format), &sink)
+    decoder_with_sink(player_input(settings)?, &sink)
 }
 
 /// Play the client's microphone into the host's virtual microphone sink
@@ -341,7 +401,7 @@ pub fn microphone_player(sink: &str) -> Result<(Pipeline, AppSrc)> {
 
 /// Decode without opening the client's audio device, while proving PCM delivery.
 pub fn decoder_for_headless(
-    format: AudioFormat,
+    settings: AudioSettings,
 ) -> Result<(
     Pipeline,
     AppSrc,
@@ -349,7 +409,7 @@ pub fn decoder_for_headless(
 )> {
     use std::sync::atomic::AtomicU64;
     let (pipeline, source) = decoder_with_sink(
-        player_input(format),
+        player_input(settings)?,
         "appsink name=audio_pcm sync=false max-buffers=4 drop=true",
     )?;
     let sink = pipeline
@@ -504,13 +564,18 @@ impl Timeline {
 pub async fn receive(
     mut track: moq_net::track::Subscriber,
     source: AppSrc,
-    format: AudioFormat,
+    settings: AudioSettings,
 ) -> Result<()> {
     let mut sequence = None;
     let mut current: Option<moq_net::group::Consumer> = None;
     let mut timeline = Timeline::default();
+    settings.validate()?;
+    let limit = match settings.format {
+        AudioFormat::Pcm => settings.pcm_frame_bytes(),
+        AudioFormat::Opus => 4096,
+    };
     loop {
-        match crate::media::next_media_event(&mut track, &mut current, sequence, 4096).await? {
+        match crate::media::next_media_event(&mut track, &mut current, sequence, limit).await? {
             crate::media::MediaEvent::Group(next) => {
                 sequence = Some(next.sequence);
                 current = Some(next);
@@ -521,7 +586,7 @@ pub async fn receive(
                     continue;
                 };
                 // A malformed PCM frame is dropped and concealed like a lost one.
-                if format == AudioFormat::Pcm && bytes.len() != crate::protocol::PCM_FRAME_BYTES {
+                if settings.format == AudioFormat::Pcm && bytes.len() != limit {
                     continue;
                 }
                 ensure!(
@@ -727,7 +792,7 @@ mod tests {
     #[test]
     fn pcm_is_cut_into_whole_10_ms_frames() {
         const FRAME: usize = crate::protocol::PCM_FRAME_BYTES;
-        let mut framer = PcmFramer::default();
+        let mut framer = PcmFramer::new(FRAME);
         let audio: Vec<u8> = (0..FRAME * 3 + 100).map(|i| i as u8).collect();
         // Capture buffers of any size: 1000 bytes, then the rest.
         let mut frames = framer.push(&audio[..1000]);
@@ -740,6 +805,96 @@ mod tests {
         let next = framer.push(&audio[..FRAME - 100]);
         assert_eq!(next.len(), 1);
         assert_eq!(next[0][..100], audio[FRAME * 3..]);
+    }
+
+    #[test]
+    fn surround_pcm_is_framed_across_arbitrary_capture_boundaries() {
+        for channels in [6, 8] {
+            let settings = AudioSettings {
+                format: AudioFormat::Pcm,
+                channels,
+                ..Default::default()
+            };
+            let len = settings.pcm_frame_bytes();
+            let mut framer = PcmFramer::new(len);
+            let input = (0..len * 5).map(|n| n as u8).collect::<Vec<_>>();
+            let packets = input
+                .chunks(1379)
+                .flat_map(|bytes| framer.push(bytes))
+                .collect::<Vec<_>>();
+            assert_eq!(packets.len(), 5);
+            assert!(packets.iter().all(|packet| packet.len() == len));
+            assert_eq!(packets.concat(), input);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires GStreamer Opus and audio test plugins"]
+    async fn surround_and_legacy_stereo_round_trip_from_one_capture() -> Result<()> {
+        gst::init()?;
+        for format in [AudioFormat::Opus, AudioFormat::Pcm] {
+            for channels in [6, 8] {
+                let settings = AudioSettings {
+                    format,
+                    channels,
+                    bitrate: 256,
+                };
+                let legacy = AudioSettings {
+                    channels: 2,
+                    ..settings
+                };
+                let mut broadcast = moq_net::broadcast::Info::new().produce();
+                let stereo = broadcast.create_track(legacy.track(), None)?;
+                let surround = broadcast.create_track(settings.track(), None)?;
+                let subscribers = [
+                    (settings, surround.subscribe(None)),
+                    (legacy, stereo.subscribe(None)),
+                ];
+                let capture = capture("test", settings, stereo, Some(surround))?;
+                for (layout, track) in subscribers {
+                    let (decoder, source) = decoder_with_sink(
+                        player_input(layout)?,
+                        "appsink name=pcm sync=false max-buffers=4 drop=true",
+                    )?;
+                    let sink = decoder
+                        .0
+                        .by_name("pcm")
+                        .unwrap()
+                        .downcast::<AppSink>()
+                        .unwrap();
+                    let receiver = tokio::spawn(receive(track, source, layout));
+                    let sample = tokio::time::timeout(Duration::from_secs(3), async {
+                        loop {
+                            if let Some(sample) = sink.try_pull_sample(gst::ClockTime::ZERO) {
+                                return sample;
+                            }
+                            tokio::time::sleep(ms(5)).await;
+                        }
+                    })
+                    .await;
+                    receiver.abort();
+                    capture.error()?;
+                    decoder.error()?;
+                    let sample =
+                        sample.with_context(|| format!("no output for {}", layout.label()))?;
+                    let caps = sample
+                        .caps()
+                        .context("no decoded caps")?
+                        .structure(0)
+                        .unwrap();
+                    assert_eq!(caps.get::<i32>("channels")?, i32::from(layout.channels));
+                    assert_eq!(caps.get::<i32>("rate")?, 48_000);
+                    if layout.channels > 2 {
+                        let mask = caps.get::<gst::Bitmask>("channel-mask")?;
+                        assert_eq!(mask.0, if layout.channels == 6 { 0x3f } else { 0xc3f });
+                    }
+                    let buffer = sample.buffer().context("no decoded data")?;
+                    assert_eq!(buffer.size(), layout.pcm_frame_bytes());
+                    assert!(buffer.map_readable()?.iter().any(|byte| *byte != 0));
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

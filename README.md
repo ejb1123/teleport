@@ -3,7 +3,7 @@
 A native, low-latency remote desktop and game-streaming app for **Linux hosts**
 and **macOS / Linux clients**, written in Rust. Video goes straight from the
 GPU (DMA-BUF capture into NVENC or VA-API) over [Media over QUIC](https://moq.dev/),
-end-to-end encrypted, with no account, no browser and no cloud service in the
+end-to-end encrypted, with no cloud account, browser or hosted service in the
 middle. A self-hosted or public MoQ relay (including Cloudflare's) is optional,
 for hosts you can't reach directly.
 
@@ -31,9 +31,9 @@ for hosts you can't reach directly.
 - **Desktop:** multiple monitors, virtual displays and privacy mode (KDE),
   clipboard, desktop audio (Opus or PCM), microphone passthrough,
   Wake-on-LAN and opt-in unattended start.
-- **Access:** pairing codes or links, Linux-account or Teleport-account
-  login, per-device keys, revocation; invite **guests** to a shared session
-  with per-guest permissions and live approval.
+- **Access** includes a local Teleport account per host, revocable device
+  credentials, one-session Quick Support, optional Linux login and owner
+  pairing. Guest invitations support per-guest permissions and live approval.
 
 ## What has been verified where
 
@@ -67,14 +67,25 @@ nix build
 ./result/bin/teleport            # opens the launcher
 ```
 
-On the Linux host, start sharing with a one-time pairing code:
+On the Linux host, start sharing from the graphical session and approve
+any desktop permission prompt.
 
 ```sh
-nix run . -- host --listen 0.0.0.0:4443 --pair
+nix run . -- host --listen 0.0.0.0:4443 \
+  --identity-dir "$HOME/.local/state/teleport/host"
 ```
 
+In a second host terminal, run `nix run . -- host-admin set-password work`
+and enter a unique passphrase of at least 12 characters twice. This sets up
+the host's single local Teleport account with username `work`. Skip this step
+if already configured.
+
 In the client's launcher, **Add desktop** with the host's `address:4443`,
-then click **Connect** and choose **Pairing code**. Open **•••** on the desktop row for relay settings, sign-in and available power controls. **Stream settings** at the bottom applies to the next connection. The native egui launcher uses software rendering on macOS and Linux. It reads the system appearance on startup and focus, with an optional `TELEPORT_THEME=light` or `dark` override.
+then choose **Connect**. **Teleport account** is the default. Enter the host's
+Teleport username and passphrase, then verify the first-contact fingerprint
+against **Host settings**. For one-time help, see [Quick Support](docs/access.md#quick-support).
+
+Open **•••** on the desktop row for relay settings, sign-in and available power controls. **Stream settings** at the bottom applies to the next connection. The native egui launcher uses software rendering on macOS and Linux. It reads the system appearance on startup and focus, with an optional `TELEPORT_THEME=light` or `dark` override.
 
 NixOS users can use the module instead
 (`services.teleport-desktop`, see [docs/distribution.md](docs/distribution.md)),
@@ -149,7 +160,7 @@ On the **Linux machine**, from a terminal inside your graphical session:
 
 ```sh
 nix run . -- doctor
-nix run . -- host --listen 0.0.0.0:4443 --pair \
+nix run . -- host --listen 0.0.0.0:4443 \
   --identity-dir "$HOME/.local/state/teleport/host" \
   --restore-token "$HOME/.local/state/teleport/host/portal-restore.json"
 ```
@@ -171,53 +182,40 @@ networking.firewall.allowedUDPPorts = [ 4443 ];
 networking.firewall.allowedTCPPorts = [ 4443 ]; # password / code enrollment
 ```
 
-On the **Mac**, run the native client:
+On the **Linux host**, open **Host settings**, enter a Teleport username and
+a unique passphrase of at least 12 characters twice, then choose **Save password**.
+For a new host, the equivalent command in a second terminal is
+`nix run . -- host-admin set-password work`. Keep the host running. If an
+account already exists, use it. Changing the password revokes devices enrolled
+with the previous password.
+
+On the **Mac**, run the native client.
 
 ```sh
 nix run .
 ```
 
 Choose **Add desktop**, enter a name and `LINUX_IP:4443`, then save it.
-Choose **Connect**, select **Pairing code**, and enter the six-digit code shown
-in the Linux host terminal. After **Continue**, verify and approve the host
-fingerprint; the native session opens automatically. Next time select the saved
-desktop and connect without another code or trust prompt. Keep the host's identity
-directory unchanged so saved trust survives restarts. An identity mismatch is
-blocked and cannot be overwritten by signing in or pairing again.
+Choose **Connect**, enter the host's **Teleport account** credentials, then
+**Continue**. Compare the full SHA-256 fingerprint with **Host settings** on
+Linux before accepting. The client saves a device credential and the verified
+fingerprint. It never saves the passphrase. Choose **Connect** next time.
+A changed host certificate blocks connection. Investigate before removing
+existing trust. Media and input travel over TLS-protected QUIC.
 
-The code is valid for five minutes, one successful enrollment, and at most five
-TCP connection attempts. On updated persistent hosts, use **Host settings** or
-`teleport host-admin open-pairing` for a new code without restarting. The TCP
-listener closes afterwards unless persistent password enrollment is enabled;
-subsequent desktop connections need only UDP.
-Treat the displayed code as a secret and don't publish terminal/service logs.
-Code pairing remains experimental LAN/VPN functionality; see
-[pairing security and limitations](docs/pairing.md).
+Other sign-in choices are available from **Connect** or **••• → Sign in again**.
 
-CLI pairing is also available; it asks for the code on stdin rather than putting
-it in process arguments:
-
-```sh
-nix run . -- pair LINUX_IP:4443
-```
-
-A host that uses a [relay](docs/relay.md) also prints a relay pairing link;
-`pair ... --relay URL` reads it instead, so pairing needs no reachable host
-port ([details](docs/pairing.md#pairing-through-a-relay-no-reachable-host-port)).
-
-Manual file import remains available through **Pairing file** on the sign-in screen
-or drag-and-drop onto that screen.
-To use that alternative, copy the file over an existing trusted SSH connection:
-
-```sh
-scp YOUR_USER@LINUX_IP:.local/state/teleport/host/pairing.json ./pairing.json
-chmod 600 pairing.json
-nix run . -- client LINUX_IP:4443 --pairing-file pairing.json --reconnect
-```
-
-Replace `YOUR_USER` and `LINUX_IP`. Do not commit or share the pairing file: it
-grants desktop control. Its host certificate fingerprint is verified before
-the secret is sent. Media and input travel over TLS-protected QUIC.
+- **Quick Support** gives a helper one approved guest session. On the host,
+  choose **Host settings → Quick Support** or run `teleport host-admin open-support`.
+  Give the helper the six digits privately and approve the expected request.
+  The guest can use the keyboard and mouse for up to an hour. No reusable
+  credential is saved. See [limits and permissions](docs/access.md#quick-support).
+- **More options → Linux login** uses the running desktop user's Linux
+  credentials for one session on a [PAM-enabled host](docs/system-login.md).
+- **More options → Pair device** saves owner access. For your own devices,
+  start the host with `--pair` or run `teleport host-admin open-pairing`.
+  Enter that code on the client. See [owner pairing](docs/pairing.md) for
+  CLI and relay instructions.
 
 Click inside the native window to control the remote desktop. Keyboard events
 use physical key positions; the host keyboard layout determines the characters.
@@ -278,10 +276,11 @@ it (GLX), otherwise no vsync wait, so a variable-refresh (FreeSync/G-Sync)
 display follows the stream when the compositor enables VRR for the fullscreen
 window. `--vsync` (launcher: **VSync on**) waits for every refresh instead, for
 fixed-refresh displays that tear.
-For explicit CLI settings:
+For explicit CLI settings, set `DEVICE_FILE` to the local device credential
+path printed by `teleport login` or `teleport pair` on this client.
 
 ```sh
-nix run . -- client LINUX_IP:4443 --pairing-file pairing.json \
+nix run . -- client LINUX_IP:4443 --pairing-file "$DEVICE_FILE" \
   --width 0 --fps 60 --bitrate 20000 --codec h265 --stats
 ```
 
@@ -460,7 +459,7 @@ without entering a shell:
 ```sh
 nix build
 nix run . -- doctor
-nix run . -- client LINUX_IP:4443 --pairing-file pairing.json
+nix run .
 ```
 
 Host mode is Linux-only. macOS builds include the native client. Nixpkgs 26.05
@@ -468,15 +467,20 @@ is pinned to retain Intel Mac support; later upgrades must revisit that target.
 
 ## Synthetic test
 
-This produces an animated test screen without desktop access or input injection:
+Use an isolated host identity and a spare port for an animated test screen
+without desktop access or input injection. Allow TCP and UDP on that port
+from the test client.
 
 ```sh
-nix run . -- host --source test --listen 0.0.0.0:4443 \
-  --pairing-file /tmp/teleport-test-pairing.json
+nix run . -- host --source test --listen 0.0.0.0:4444 \
+  --identity-dir "$HOME/.local/state/teleport/test-host" --pair
 ```
 
-Copy that pairing file to the Mac and connect exactly as above. Test this first
-to separate networking/decoding problems from portal/capture problems.
+On the Mac, add `LINUX_IP:4444`, choose **Connect → More options → Pair device**
+and enter the test host's code. Verify its fingerprint against the output of
+`teleport host-admin --identity-dir "$HOME/.local/state/teleport/test-host" status`
+on the Linux host. This separates networking and decoding problems from
+desktop capture and portal permissions.
 
 ## Current scope and limitations
 
@@ -677,8 +681,8 @@ to check that the wrapper works outside the development shell. Ordinary
 unit tests can run in the Nix build sandbox. Desktop permission dialogs and
 real Mac graphics/input still need manual tests on those systems.
 
-If connection fails, check the IP, UDP firewall, and matching current pairing
-file. If video fails, run `teleport doctor` and try `--source test`. For capture
+If connection fails, check the address, TCP access for sign-in, UDP access for
+streaming and the saved host identity. If video fails, run `teleport doctor` and try `--source test`. For capture
 errors, run the host in the graphical user's session, not via sudo. Portal
 cancellation and unavailable permissions are errors, not automatic fallbacks
 to privileged capture. Use `RUST_LOG=teleport=debug` for application diagnostics.

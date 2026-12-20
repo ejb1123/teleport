@@ -47,6 +47,8 @@ mod overlay;
 mod p2p;
 mod pacing;
 mod pairing;
+#[cfg(target_os = "linux")]
+mod pen;
 mod presence;
 #[cfg(target_os = "linux")]
 mod privacy;
@@ -75,6 +77,8 @@ mod virtual_display;
 #[cfg(target_os = "linux")]
 mod virtual_mic;
 mod wake;
+#[cfg(target_os = "linux")]
+mod window_share;
 mod windowing;
 #[cfg(target_os = "linux")]
 mod x11_cursor;

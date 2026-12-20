@@ -51,7 +51,7 @@ fn network_subscription(track: &str) -> moq_net::track::Subscription {
             .with_group_start(0)
             .with_priority(crate::media::UPDATES_PRIORITY),
         "desktop" => moq_net::track::Subscription::default().with_group_start(0),
-        "opus" => crate::media::audio_subscription(),
+        "opus" | "pcm" | "opus-surround" | "pcm-surround" => crate::media::audio_subscription(),
         name if name.starts_with("ssh-agent") => crate::ssh_agent::subscription(),
         _ => crate::media::video_subscription(),
     }
@@ -79,7 +79,7 @@ fn track_info(track: &str) -> moq_net::track::Info {
         name if name == "desktop" || name.starts_with("ssh-agent") => {
             moq_net::track::Info::default().with_ordered(true)
         }
-        "opus" => moq_net::track::Info::default(),
+        "opus" | "pcm" | "opus-surround" | "pcm-surround" => moq_net::track::Info::default(),
         _ => moq_net::track::Info::default().with_latency_max(Duration::from_millis(500)),
     }
 }

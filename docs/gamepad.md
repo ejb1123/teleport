@@ -45,6 +45,24 @@ connected controllers are forwarded automatically. The session notice shows
   controller unplug. Unplugging a controller removes its pad. Ending the
   session (disconnect, reconnect, host shutdown) removes every pad.
 
+## Remap buttons
+
+Open **Stream settings → Input → Remap buttons** in the native launcher.
+Choose the default layout or a connected controller model. Pick the host
+button for each physical control, or choose **Disabled**. For example, to
+swap A and B, set A to B and B to A. Several buttons can also send the same
+input. It stays pressed until you release the last one.
+
+**Save** applies the layouts to new native sessions, including command-line
+connections. **Cancel** discards unsaved changes. **Reset to SDL** restores
+the original button assignments for the selected layout. **Use default**
+removes a model override. Reopen the editor after connecting a new model.
+Controllers with the same SDL name share a layout.
+
+The launcher stores layouts locally in `gamepad-buttons.json` in Teleport's
+profile directory. A missing or invalid file falls back to SDL assignments
+when streaming. The editor reports invalid files without overwriting them.
+
 ## Host setup
 
 The host offers gamepads (`Desktop::gamepads`) only when the host user can
@@ -190,9 +208,10 @@ into that desktop.
 - An Xbox or Switch controller forced to `ds4`/`dualsense` gets PlayStation
   prompts and the motion sensors SDL reports for it (none for most Xbox
   controllers), but no touchpad.
-- No per-controller mapping beyond SDL's own database. SDL's
-  `SDL_GAMECONTROLLERCONFIG` environment variable on the client can add
-  mappings.
+- Remapping covers SDL buttons only. Analog axes, trigger travel, motion
+  and touch coordinates keep their original behavior. A virtual pad ignores
+  destinations it cannot emulate. SDL's `SDL_GAMECONTROLLERCONFIG` environment
+  variable can add support for other physical controllers.
 - Gamepad events share the reliable input track with keys, so heavy packet
   loss delays them the same way.
 

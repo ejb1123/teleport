@@ -73,6 +73,8 @@ pub struct Capture {
     fail_injection: bool,
     /// Virtual gamepads for this session (no-ops on the test backend).
     gamepads: crate::gamepad::Gamepads,
+    /// Opt-in virtual tablet owned by the current keyboard/mouse holder.
+    pen: Option<crate::pen::Tablet>,
     /// How this capture was opened, so a lost portal session can be recreated.
     source: String,
     restore_token_path: Option<std::path::PathBuf>,
@@ -146,6 +148,10 @@ fn monitor_failure(error: &anyhow::Error) -> MonitorFailure {
         Some(ashpd::Error::Response(ResponseError::Other)) => MonitorFailure::PortalError,
         _ => MonitorFailure::Other,
     }
+}
+
+pub fn portal_cancelled(error: &anyhow::Error) -> bool {
+    monitor_failure(error) == MonitorFailure::Cancelled
 }
 
 /// An open RemoteDesktop + ScreenCast portal session.
@@ -299,7 +305,8 @@ async fn start_portal(
                     "Virtual display".into()
                 } else {
                     stream
-                        .id()
+                        .mapping_id()
+                        .or_else(|| stream.id())
                         .map(str::to_owned)
                         .unwrap_or_else(|| format!("Monitor {}", id + 1))
                 },
@@ -418,6 +425,7 @@ async fn resize_output(output: &mut VirtualOutput, size: Size) {
 }
 
 enum Backend {
+    Window(crate::window_share::WindowShare),
     Portal {
         proxy: RemoteDesktop<'static>,
         session: Session<'static, RemoteDesktop<'static>>,
@@ -519,6 +527,7 @@ impl Capture {
             .context("monitor index is out of range")?;
         let mut fd = None;
         let mut pipeline = match &self.backend {
+            Backend::Window(_) => anyhow::bail!("window sharing has no additional streams"),
             Backend::Test => format!("videotestsrc is-live=true pattern={}", test_pattern(index)),
             Backend::Kms { outputs } => {
                 ensure!(
@@ -598,7 +607,7 @@ impl Capture {
                     )?
                     .check()?;
             }
-            Backend::Test | Backend::Kms { .. } => (),
+            Backend::Test | Backend::Window(_) | Backend::Kms { .. } => (),
         }
         Ok(())
     }
@@ -699,6 +708,7 @@ impl Capture {
             #[cfg(test)]
             fail_injection: false,
             gamepads: crate::gamepad::Gamepads::new(false),
+            pen: None,
             virtual_mode,
             virtual_available: false,
             privacy,
@@ -725,6 +735,38 @@ impl Capture {
                     (result.width, result.height) = (width, height);
                     (result.monitors[0].width, result.monitors[0].height) = (width, height);
                 }
+            }
+            "window" => {
+                ensure!(
+                    !privacy
+                        && monitor == 0
+                        && restore_token_path.is_none()
+                        && virtual_mode != VirtualDisplay::Always,
+                    "window sharing requires a fresh selection and no other display"
+                );
+                register_portal_app().await;
+                let (window, (width, height)) = crate::window_share::WindowShare::open().await?;
+                result.closed_watch =
+                    watch_portal_closed(&window.session, result.portal_closed.clone()).await;
+                if result.closed_watch.is_none() {
+                    let _ = window.session.close().await;
+                    anyhow::bail!("could not monitor window sharing permission");
+                }
+                result.name = "Shared window (view only)";
+                result.monitors = vec![Monitor {
+                    id: 0,
+                    name: "Shared window".into(),
+                    width,
+                    height,
+                    refresh_mhz: 0,
+                    virtual_display: false,
+                }];
+                result.virtual_mode = VirtualDisplay::Never;
+                result.backend = Backend::Window(window);
+                (result.width, result.height) = (width, height);
+                // Keep the original authorized PipeWire socket. There is
+                // no monitor to select and no input device to initialize.
+                return Ok(result);
             }
             "portal" => {
                 register_portal_app().await;
@@ -846,7 +888,7 @@ impl Capture {
         }
         result.gamepads = crate::gamepad::Gamepads::new(!matches!(
             result.backend,
-            Backend::Test | Backend::Kms { .. }
+            Backend::Test | Backend::Window(_) | Backend::Kms { .. }
         ));
         if let Err(error) = result.select_monitor(monitor).await {
             // Never leave a portal session (and a virtual output) behind.
@@ -873,6 +915,12 @@ impl Capture {
     }
 
     async fn refresh_source(&mut self, index: usize) -> Result<()> {
+        if self.window_only() {
+            ensure!(index == 0 && !self.is_lost(), "shared window unavailable");
+            if let Backend::Window(window) = &mut self.backend {
+                return window.refresh().await;
+            }
+        }
         // A new GStreamer pipeline creates a new PipeWire core. Obtain a fresh
         // authorized socket rather than replaying the core handshake on a socket
         // whose previous core has already disconnected.
@@ -904,6 +952,12 @@ impl Capture {
                 let (output, format) = &outputs[self.active_monitor];
                 crate::kms::description(output, format)
             }
+            Backend::Window(window) => format!(
+                "pipewiresrc name={} fd={} path={} do-timestamp=true keepalive-time={KEEPALIVE_MS} ! {PIPEWIRE_SYSTEM_MEMORY}",
+                crate::pw_cursor::source_name(0),
+                window.fd.as_raw_fd(),
+                window.node
+            ),
             Backend::Portal { fd, .. } => format!(
                 "pipewiresrc name={} fd={} path={} do-timestamp=true keepalive-time={KEEPALIVE_MS} ! {PIPEWIRE_SYSTEM_MEMORY}",
                 crate::pw_cursor::source_name(self.active_monitor),
@@ -970,7 +1024,7 @@ impl Capture {
                     )?
                     .check()?;
             }
-            Backend::Test | Backend::Kms { .. } => (),
+            Backend::Test | Backend::Window(_) | Backend::Kms { .. } => (),
         }
         Ok(())
     }
@@ -1004,7 +1058,7 @@ impl Capture {
                     )?
                     .check()?;
             }
-            Backend::Test | Backend::Kms { .. } => (),
+            Backend::Test | Backend::Window(_) | Backend::Kms { .. } => (),
         }
         Ok(())
     }
@@ -1046,7 +1100,7 @@ impl Capture {
                     }
                 }
             }
-            Backend::Test | Backend::Kms { .. } => {
+            Backend::Test | Backend::Window(_) | Backend::Kms { .. } => {
                 if (x, y) != (0, 0) {
                     tracing::info!(x, y, "test host scroll");
                 }
@@ -1070,15 +1124,46 @@ impl Capture {
                 }
                 return Ok(());
             }
-            Backend::Kms { .. } => return Ok(()),
+            Backend::Window(_) | Backend::Kms { .. } => return Ok(()),
         }
         self.scrolling = !finish;
         Ok(())
     }
 
+    /// Verify device setup before offering pen input instead of a mouse.
+    pub fn start_pen(&mut self) {
+        let real = match self.backend {
+            Backend::Portal { .. } | Backend::X11 { .. } => true,
+            Backend::Test => false,
+            Backend::Kms { .. } | Backend::Window(_) => return,
+        };
+        if self.pen.is_none() {
+            match crate::pen::Tablet::new(real, self.width, self.height) {
+                Ok(pen) => self.pen = Some(pen),
+                Err(error) => {
+                    tracing::warn!(%error, "virtual pen unavailable; using ordinary pointer input")
+                }
+            }
+        }
+    }
+
+    pub fn pen_available(&self) -> bool {
+        self.pen.is_some()
+    }
+
     pub async fn input(&mut self, event: Event) -> Result<()> {
+        ensure!(!self.window_only(), "window sharing is view-only");
         event.validate()?;
         match event {
+            Event::Pen(sample) => {
+                if let Some(pen) = &mut self.pen
+                    && let Err(error) = pen.input(sample)
+                {
+                    // A partial report may leave tip contact set.
+                    self.pen = None;
+                    return Err(error);
+                }
+            }
             Event::Key { code, down } => {
                 if down {
                     if !self.keys.contains(&code) {
@@ -1131,7 +1216,7 @@ impl Capture {
                             )?
                             .check()?;
                     }
-                    Backend::Test | Backend::Kms { .. } => (),
+                    Backend::Test | Backend::Window(_) | Backend::Kms { .. } => (),
                 }
             }
             Event::RelativeMotion { dx, dy } => match &self.backend {
@@ -1156,7 +1241,7 @@ impl Capture {
                         )?
                         .check()?;
                 }
-                Backend::Test | Backend::Kms { .. } => (),
+                Backend::Test | Backend::Window(_) | Backend::Kms { .. } => (),
             },
             Event::Scroll { x, y } => self.scroll_notches(x, y).await?,
             Event::ScrollSmooth { dx, dy, finish } => self.smooth_axis(dx, dy, finish).await?,
@@ -1192,6 +1277,7 @@ impl Capture {
 
     /// A `Gamepad*` event from the session owning pad `block` (docs/guests.md).
     pub fn gamepad_input(&mut self, block: u8, event: &Event) -> Result<()> {
+        ensure!(!self.window_only(), "window sharing is view-only");
         self.gamepads.input_block(block, event)
     }
 
@@ -1208,6 +1294,12 @@ impl Capture {
     /// Release held keys and mouse buttons (they belong to the session that
     /// held keyboard and mouse control), not gamepads.
     pub async fn release_keyboard_mouse(&mut self) {
+        if let Some(pen) = &mut self.pen
+            && let Err(error) = pen.release()
+        {
+            tracing::warn!(%error, "pen release failed; removing virtual tablet");
+            self.pen = None;
+        }
         self.scroll_notches = Default::default();
         if self.scrolling
             && let Err(error) = self.smooth_axis(0.0, 0.0, true).await
@@ -1242,6 +1334,7 @@ impl Capture {
     /// its virtual monitor.
     pub async fn end_session(&mut self) {
         self.release_all().await;
+        self.pen = None;
         self.gamepads.destroy_all();
         self.remove_virtual_monitor().await;
     }
@@ -1456,6 +1549,10 @@ impl Capture {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    pub fn window_only(&self) -> bool {
+        matches!(self.backend, Backend::Window(_))
+    }
+
     /// Whether input and capture go through the desktop portal (Wayland).
     pub fn is_portal(&self) -> bool {
         matches!(self.backend, Backend::Portal { .. })
@@ -1468,7 +1565,7 @@ impl Capture {
         match self.backend {
             Backend::X11 { .. } => true,
             Backend::Portal { .. } => self.allow_cursor_metadata && self.cursor_metadata_available,
-            Backend::Test | Backend::Kms { .. } => false,
+            Backend::Test | Backend::Window(_) | Backend::Kms { .. } => false,
         }
     }
 
@@ -1503,13 +1600,61 @@ impl Capture {
         self.reopen_with(self.cursor_metadata).await
     }
 
+    pub fn x11_layout_changed(&self) -> bool {
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        let Backend::X11 {
+            connection,
+            root,
+            origins,
+        } = &self.backend
+        else {
+            return false;
+        };
+        let Ok(reply) = connection.get_geometry(*root) else {
+            return false;
+        };
+        let Ok(size) = reply.reply() else {
+            return false;
+        };
+        let (monitors, positions) =
+            x11_monitors(connection, *root, size.width.into(), size.height.into());
+        positions != *origins
+            || monitors.iter().zip(&self.monitors).any(|(a, b)| {
+                a.name != b.name
+                    || a.width != b.width
+                    || a.height != b.height
+                    || a.refresh_mhz != b.refresh_mhz
+            })
+    }
+
+    pub fn monitor_slots(&self) -> usize {
+        // Tracks must exist before the MoQ broadcast is announced. Reserve
+        // room for up to four new displays without starting their encoders.
+        let extra = if matches!(self.backend, Backend::Portal { .. } | Backend::X11 { .. }) {
+            4
+        } else {
+            0
+        };
+        (self.monitors.len() + extra + usize::from(self.virtual_monitors_available())).min(64)
+    }
+
     async fn reopen_with(&mut self, metadata: bool) -> Result<()> {
-        let monitor = self.active_monitor;
+        ensure!(
+            !self.window_only(),
+            "shared window closed; restart the host to choose a new window"
+        );
+        let selected = self
+            .monitors
+            .get(self.active_monitor)
+            .map(|m| m.name.clone());
         // A portal recreation mid-session keeps the session's (neutralised)
         // pads: uinput does not depend on the portal.
+        self.release_keyboard_mouse().await;
+        let pen = self.pen.take();
         let gamepads = std::mem::replace(&mut self.gamepads, crate::gamepad::Gamepads::new(false));
         self.close().await;
         self.gamepads = gamepads;
+        self.pen = pen;
         self.lost = true;
         // A primary virtual output keeps its size (the client's display).
         let size = self
@@ -1517,30 +1662,30 @@ impl Capture {
             .as_ref()
             .map(|output| output.size)
             .or(self.virtual_size);
-        let open = |monitor| {
-            Self::open_inner(
-                &self.source,
-                self.restore_token_path.as_deref(),
-                monitor,
-                metadata,
-                self.virtual_mode,
-                self.privacy,
-                size,
-            )
-        };
-        let mut fresh = match open(monitor).await {
-            Ok(capture) => capture,
-            // The monitor may be gone after an output change; start on the first.
-            Err(error) if monitor != 0 => {
-                tracing::warn!(%error, monitor, "previous monitor unavailable; reopening on the first");
-                open(0).await?
-            }
-            Err(error) => return Err(error),
-        };
+        // Open the authorized set once. A missing index must never trigger
+        // a second chooser or accidentally select a different output.
+        let mut fresh = Self::open_inner(
+            &self.source,
+            self.restore_token_path.as_deref(),
+            0,
+            metadata,
+            self.virtual_mode,
+            self.privacy,
+            size,
+        )
+        .await?;
+        if let Some(name) = selected
+            && let Some(index) = fresh.monitors.iter().position(|m| m.name == name)
+            && index != 0
+            && fresh.monitors.iter().filter(|m| m.name == name).count() == 1
+        {
+            fresh.select_monitor(index).await?;
+        }
         fresh.local_cursor = self.local_cursor;
         fresh.allow_cursor_metadata = self.allow_cursor_metadata;
         std::mem::swap(self, &mut fresh);
         std::mem::swap(&mut self.gamepads, &mut fresh.gamepads);
+        std::mem::swap(&mut self.pen, &mut fresh.pen);
         Ok(())
     }
 
@@ -1550,6 +1695,9 @@ impl Capture {
             watch.abort();
         }
         self.end_session().await;
+        if let Backend::Window(window) = &self.backend {
+            let _ = window.session.close().await;
+        }
         if let Backend::Portal { session, .. } = &self.backend {
             let _ = session.close().await;
         }
@@ -1779,7 +1927,7 @@ pub fn portal_session_lost(error: &anyhow::Error) -> bool {
 /// next client would find a dead session; with the flag, `is_lost` makes
 /// the host recreate it first (and the idle check does it sooner).
 async fn watch_portal_closed(
-    session: &Session<'static, RemoteDesktop<'static>>,
+    session: &impl serde::Serialize,
     flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     use futures_util::StreamExt;
@@ -1797,12 +1945,11 @@ async fn watch_portal_closed(
     let mut closed = proxy.receive_signal("Closed").await.ok()?;
     Some(tokio::spawn(async move {
         let _proxy = proxy;
-        if closed.next().await.is_some() {
-            flag.store(true, std::sync::atomic::Ordering::Relaxed);
-            tracing::warn!(
-                "the desktop portal closed its session (displays changed or access revoked); recreating it before the next client"
-            );
-        }
+        // Loss of the signal stream also ends our ability to verify
+        // continued access. Our own close aborts this watcher first.
+        let _ = closed.next().await;
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        tracing::warn!("desktop portal session closed or its signal stream ended");
     }))
 }
 
@@ -1839,6 +1986,48 @@ mod tests {
             )),
             MonitorFailure::Other
         );
+    }
+
+    #[tokio::test]
+    async fn reopening_follows_the_selected_output_after_renumbering() -> Result<()> {
+        let mut capture = Capture::open("test").await?;
+        capture.monitors.swap(0, 1);
+        capture.select_monitor(0).await?;
+        assert_eq!(capture.monitors[0].name, "Test portrait");
+        capture.reopen().await?;
+        assert_eq!(capture.active_monitor, 1);
+        assert_eq!((capture.width, capture.height), (720, 1280));
+        capture.monitors[1].name = "disconnected".into();
+        capture.reopen().await?;
+        assert_eq!(capture.active_monitor, 0);
+        assert_eq!(capture.monitor_slots(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pen_is_opt_in_and_released_on_control_handoff_and_teardown() -> Result<()> {
+        let mut capture = Capture::open("test").await?;
+        let stroke = Event::Pen(crate::protocol::PenInput {
+            x: 0.5,
+            y: 0.5,
+            pressure: 0.8,
+            tilt_x: 10,
+            tilt_y: -20,
+            proximity: true,
+            contact: true,
+            ..Default::default()
+        });
+        capture.input(stroke.clone()).await?;
+        assert!(!capture.pen_available());
+        capture.start_pen();
+        capture.input(stroke.clone()).await?;
+        assert!(capture.pen.as_ref().unwrap().in_range());
+        capture.release_keyboard_mouse().await;
+        assert!(!capture.pen.as_ref().unwrap().in_range());
+        capture.input(stroke).await?;
+        capture.end_session().await;
+        assert!(!capture.pen_available());
+        Ok(())
     }
 
     #[tokio::test]

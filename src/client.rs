@@ -177,15 +177,18 @@ pub struct Options {
     /// becomes Ctrl+C on a Linux host, and the other way around.
     #[arg(long)]
     pub swap_ctrl_cmd: bool,
-    /// Desktop audio encoding: `opus`, or `pcm` (uncompressed 48 kHz
-    /// stereo, ~1.5 Mbit/s, for fast, unconstrained links). Default: the
-    /// host's `--audio-format`.
+    /// Desktop audio encoding: `opus`, or `pcm` (48 kHz S16, 1.5 Mbps
+    /// stereo to 6.1 Mbps 7.1). Defaults to the host's `--audio-format`.
     #[arg(long, value_enum)]
     pub audio_format: Option<protocol::AudioFormat>,
     /// Opus bitrate in kbit/s: 64, 96, 128, 192, 256 or 510. Default: the
     /// host's `--audio-bitrate` (128).
     #[arg(long, value_parser = protocol::parse_audio_bitrate)]
     pub audio_bitrate: Option<u32>,
+    /// Desktop speaker layout: 2 (stereo), 6 (5.1), or 8 (7.1).
+    /// Uses the host's default when omitted. Older hosts send stereo.
+    #[arg(long, value_parser = protocol::parse_audio_channels)]
+    pub audio_channels: Option<u8>,
     /// Send this computer's microphone to the host, where applications can
     /// record it as "Teleport Microphone" (hosts started with --microphone).
     /// Ctrl+Alt+V mutes and unmutes it.
@@ -400,6 +403,7 @@ impl Options {
 }
 
 struct Link {
+    host_fingerprint: String,
     path: SessionPath,
     /// Relay handshake and bridges; dropping it ends a relayed session.
     _relay: Option<crate::relay::ClientSession>,
@@ -735,11 +739,17 @@ async fn connect_via(
     let audio_options = desktop.audio_options && desktop.codec_selection;
     let mut audio_notice = None;
     let audio_settings = if desktop.shared_stream && desktop.audio_options {
-        let shared = desktop.audio_settings;
+        let mut shared = desktop.audio_settings;
+        if options.audio_channels == Some(2) || !desktop.audio_surround {
+            shared.channels = 2;
+        }
         let wanted_format = options.audio_format.unwrap_or(shared.format);
         let wanted_bitrate = options.audio_bitrate.unwrap_or(shared.bitrate);
         if desktop.audio
-            && (wanted_format != shared.format
+            && (options
+                .audio_channels
+                .is_some_and(|channels| channels != shared.channels)
+                || wanted_format != shared.format
                 || (shared.format == protocol::AudioFormat::Opus
                     && wanted_bitrate != shared.bitrate))
         {
@@ -752,7 +762,18 @@ async fn connect_via(
         }
         shared
     } else if audio_options {
+        let channels = if desktop.audio_surround {
+            options
+                .audio_channels
+                .unwrap_or(desktop.audio_settings.channels)
+        } else {
+            if desktop.audio && options.audio_channels.is_some_and(|c| c > 2) {
+                audio_notice = Some("This host supports stereo audio only".into());
+            }
+            2
+        };
         protocol::AudioSettings {
+            channels,
             format: options
                 .audio_format
                 .unwrap_or(desktop.audio_settings.format),
@@ -761,11 +782,16 @@ async fn connect_via(
                 .unwrap_or(desktop.audio_settings.bitrate),
         }
     } else {
-        if desktop.audio && (options.audio_format.is_some() || options.audio_bitrate.is_some()) {
+        if desktop.audio
+            && (options.audio_format.is_some()
+                || options.audio_bitrate.is_some()
+                || options.audio_channels.is_some())
+        {
             tracing::warn!("this host does not offer audio options; playing Opus at 128 kbit/s");
         }
         protocol::AudioSettings::default()
     };
+    audio_settings.validate()?;
     ensure!(
         !desktop.shared_stream || decision.codec == desktop.codec,
         "the host is already streaming {} to another session; reconnect with --codec auto or --codec {}",
@@ -863,7 +889,7 @@ async fn connect_via(
     let audio = if desktop.audio {
         Some(
             remote
-                .track(audio_settings.format.track())?
+                .track(audio_settings.track())?
                 .subscribe(media::audio_subscription())
                 .await?,
         )
@@ -871,6 +897,7 @@ async fn connect_via(
         None
     };
     Ok(Link {
+        host_fingerprint: pairing.fingerprint.to_ascii_lowercase(),
         path,
         _relay: relay,
         _p2p: p2p,
@@ -1043,6 +1070,7 @@ pub fn run(options: Options, runtime: &Runtime) -> Result<()> {
     )?;
     client_decoders(&options);
     let mut last_error = None;
+    let mut layout = multi_display::Layout::default();
     loop {
         let link = if options.headless_frames.is_some() {
             Some(
@@ -1058,7 +1086,14 @@ pub fn run(options: Options, runtime: &Runtime) -> Result<()> {
         let Some(link) = link else {
             return Ok(());
         };
-        match run_session(&options, runtime, link) {
+        let mut session_options = options.clone();
+        if options.headless_frames.is_none() {
+            layout.connect(&link.host_fingerprint, options.ticket_file.is_none());
+            if options.monitor.is_none() && !options.privacy {
+                session_options.monitor = layout.primary(&link.desktop);
+            }
+        }
+        match run_session(&session_options, runtime, link, &mut layout) {
             Ok(false) => return Ok(()),
             Ok(true) if options.forward_ssh_agent => anyhow::bail!(
                 "SSH forwarding was revoked; start a new client with --forward-ssh-agent to explicitly enable it again"
@@ -1536,20 +1571,48 @@ fn native_surface_enabled(options: &Options, format: media::VideoFormat) -> Resu
         || options.software_decoder
         || options.software_renderer
         || format.dynamic_range != protocol::DynamicRange::Sdr
+        || format.ten_bit
+        || format.chroma444
     {
         return Ok(false);
     }
-    if crate::ffmpeg::enabled()? || media::hardware_decoder(format)?.as_deref() != Some("vtdec_hw")
-    {
-        tracing::warn!(
-            "native Metal surfaces require TELEPORT_VIDEO_BACKEND=gstreamer and vtdec_hw; using SDL upload"
-        );
+    if !matches!(
+        media::hardware_decoder(format)?.as_deref(),
+        Some("videotoolbox" | "vtdec_hw")
+    ) {
+        tracing::warn!("VideoToolbox unavailable; using SDL upload");
         return Ok(false);
     }
     Ok(true)
 }
 
-fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool> {
+fn fallback_from_metal(pipeline: &media::Pipeline, error: anyhow::Error) -> Result<()> {
+    if !crate::ffmpeg::enabled()? {
+        return Err(error);
+    }
+    tracing::warn!(error = %error, "Metal surface unavailable; switching this window to SDL upload");
+    pipeline.download_gpu_frames()
+}
+
+fn sdr_presenter(
+    window: &sdl2::video::Window,
+    pipeline: &media::Pipeline,
+) -> Result<Option<crate::hdr_present::HdrPresenter>> {
+    match crate::hdr_present::HdrPresenter::new_sdr(window) {
+        Ok(presenter) => Ok(Some(presenter)),
+        Err(error) => {
+            fallback_from_metal(pipeline, error)?;
+            Ok(None)
+        }
+    }
+}
+
+fn run_session(
+    options: &Options,
+    runtime: &Runtime,
+    link: Link,
+    layout: &mut multi_display::Layout,
+) -> Result<bool> {
     let session_path = link.path;
     tracing::info!(path = session_path.as_str(), width = link.desktop.width, height = link.desktop.height, source = %link.desktop.source, "desktop connected; Ctrl+Alt+Q quits locally");
     if options.headless_frames.is_none() {
@@ -1606,7 +1669,13 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
     let native_surface = window_state.is_some() && native_surface_enabled(options, format)?;
     let (pipeline, source, image) = if native_surface {
         tracing::info!("experimental GPU-resident VideoToolbox / Metal video enabled");
-        media::decoder_with_stats_presentation(false, stream_stats.clone(), format, false, true)?
+        media::decoder_with_stats_presentation(
+            false,
+            stream_stats.clone(),
+            format,
+            prefer_nv12,
+            true,
+        )?
     } else if zero_copy.is_some() {
         #[cfg(target_os = "linux")]
         {
@@ -1644,14 +1713,11 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
     let mut audio = if link.audio.is_some() {
         if options.headless_frames.is_some() {
             let (pipeline, source, counter) =
-                crate::audio::decoder_for_headless(link.audio_settings.format)?;
+                crate::audio::decoder_for_headless(link.audio_settings)?;
             decoded_audio = Some(counter);
             Some((pipeline, source))
         } else {
-            Some(crate::audio::decoder(
-                echo_cancel,
-                link.audio_settings.format,
-            )?)
+            Some(crate::audio::decoder(echo_cancel, link.audio_settings)?)
         }
     } else {
         None
@@ -1709,7 +1775,6 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
         let _ = updates_sender.try_send(Update::Notice { text });
     }
     let audio_settings = link.audio_settings;
-    let audio_format = audio_settings.format;
     let audio_notices = updates_sender.clone();
     let local_notices = updates_sender.clone();
     let network_stats = stream_stats.clone();
@@ -1745,7 +1810,7 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
             result = receive_updates(link.updates, updates_sender, update_pongs) => result,
             result = async {
                 if let (Some(track), Some(source)) = (link.audio, audio_source)
-                    && let Err(error) = crate::audio::receive(track, source, audio_format).await {
+                    && let Err(error) = crate::audio::receive(track, source, audio_settings).await {
                         tracing::warn!(%error, "remote audio stopped; desktop remains connected");
                         let _ = audio_notices.send(Update::Notice { text: "Audio stopped; reconnect to retry audio".into() }).await;
                         media::wake_presenter();
@@ -2511,7 +2576,7 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
     };
     let creator = canvas.texture_creator();
     let mut hdr_presenter = if native_surface {
-        Some(crate::hdr_present::HdrPresenter::new_sdr(canvas.window())?)
+        sdr_presenter(canvas.window(), &pipeline)?
     } else if desktop.dynamic_range == protocol::DynamicRange::Hdr10 {
         Some(crate::hdr_present::HdrPresenter::new(canvas.window())?)
     } else {
@@ -2586,7 +2651,9 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
     let mut host_encode_us = 0;
     let mut host_bitrate = desktop.bitrate;
     let mut host_encoder = "Waiting / unavailable".to_owned();
-    let mut displays = multi_display::Displays::new(remote, options, &desktop, events.clone());
+    let mut displays =
+        multi_display::Displays::new(remote, options, &desktop, events.clone(), layout);
+    let mut requested_primary = None;
     let mut keyboard_capture = crate::keyboard_capture::Capture::default();
     // Pointer lock for games; the guard releases it on every exit path.
     let mut pointer_lock = PointerLock::default();
@@ -2601,6 +2668,19 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
         crate::key_options::KeyOptions::new(options.swap_ctrl_cmd, options.keep_local.clone());
     let mut chrome = crate::fullscreen::Chrome::new();
     let mut placement: Option<crate::fullscreen::Placement> = None;
+    if displays.wanted() && desktop.multimonitor {
+        placement = Some(crate::fullscreen::Placement::capture(canvas.window()));
+        let restore = displays.reconnect(&video, canvas.window_mut());
+        if let Err(error) = restore {
+            displays.stop();
+            if let Some(saved) = placement.take() {
+                saved.restore(canvas.window_mut())?;
+            }
+            notice = format!("Could not restore fullscreen displays: {error}");
+        } else {
+            chrome.set_fullscreen(true);
+        }
+    }
     // Input-only redraws (pointer motion, hover) are capped so a 1000 Hz mouse
     // cannot drive a full present per event; new video frames never wait.
     let mut deferred_redraw = false;
@@ -2640,6 +2720,7 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
         let was_bound = keyboard_capture.active();
         keyboard_capture.follow(displays.focused_window(canvas.window()));
         if was_bound && !keyboard_capture.active() {
+            controllers.release_all();
             send(&events, Event::ReleaseAll)?;
             notice = "Keyboard released after leaving session focus".into();
             redraw = true;
@@ -2697,6 +2778,12 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
             }
         }
         remote_cursor.apply(over_video, pointer_lock.active());
+        if !switching
+            && let Err(error) = displays.rebuild_if_due(&video, canvas.window(), &desktop, runtime)
+        {
+            displays.stop();
+            notice = format!("Could not restore additional displays: {error}");
+        }
         displays.draw(runtime, &mut session_fonts)?;
         first_draw = false;
         pipeline.error()?;
@@ -2800,6 +2887,11 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                     );
                     if next.access.is_some() {
                         access = next.access;
+                    }
+                    displays.remote_change(&desktop, &next);
+                    if requested_primary == Some(next.active_monitor) {
+                        displays.remember_primary(&next);
+                        requested_primary = None;
                     }
                     if desktop.active_monitor != next.active_monitor
                         || desktop.smooth_scroll != next.smooth_scroll
@@ -2961,6 +3053,7 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                 shortcuts = crate::keyboard_capture::Shortcuts::default();
                 key_options.reset();
                 // Also centres and releases every host gamepad.
+                controllers.release_all();
                 send(&events, Event::ReleaseAll)?;
             }
             // SDL delivers controller input only while a session window has
@@ -2973,6 +3066,7 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                 match action {
                     Action::Toggle => {
                         motion = None;
+                        controllers.release_all();
                         send(&events, Event::ReleaseAll)?;
                         notice = toggle_keyboard_capture(
                             &mut keyboard_capture,
@@ -3117,6 +3211,7 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
             {
                 motion = None;
                 scroll_queue.send(&events, wheel.reset())?;
+                controllers.release_all();
                 send(&events, Event::ReleaseAll)?;
                 if keyboard_capture_rect().contains_point((x, y)) {
                     notice = toggle_keyboard_capture(
@@ -3126,7 +3221,7 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                     continue;
                 }
                 if display_mode_rect().contains_point((x, y)) {
-                    if chrome.fullscreen() && displays.active() {
+                    if chrome.fullscreen() && displays.wanted() {
                         displays.stop();
                         notice = "Using this local display only".into();
                     } else if desktop.multimonitor
@@ -3161,6 +3256,7 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                     Some(0) if !switching && desktop.monitors.len() > 1 => {
                         let index = (desktop.active_monitor + 1) % desktop.monitors.len();
                         send(&events, Event::SelectMonitor { index })?;
+                        requested_primary = Some(index);
                         switching = true;
                         switch_ack = false;
                         notice = "Switching monitor…".into();
@@ -3417,10 +3513,11 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
             frame
         });
         if let Some(mut frame) = next_frame.filter(|frame| {
-            frame.decoder_recovery
-                == stream_stats
-                    .decoder_recoveries
-                    .load(std::sync::atomic::Ordering::Relaxed)
+            (frame.surface.is_none() || hdr_presenter.is_some())
+                && frame.decoder_recovery
+                    == stream_stats
+                        .decoder_recoveries
+                        .load(std::sync::atomic::Ordering::Relaxed)
                 && video_generation_matches(desktop.video_start_group, frame.video_group)
         }) {
             redraw = true;
@@ -3448,6 +3545,13 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                     break 'frame;
                 }
                 let native_frame = frame.hdr.is_some() || frame.surface.is_some();
+                if !native_frame && hdr_presenter.is_some() {
+                    // A stale hardware probe or runtime decoder recovery can
+                    // switch VideoToolbox to software before the first draw.
+                    hdr_presenter = None;
+                    hdr_frame = None;
+                    hdr_frame_pending = false;
+                }
                 // Software recovery can switch away from a GPU surface at
                 // the same size. Never draw it over the new SDL texture.
                 #[cfg(target_os = "linux")]
@@ -3791,8 +3895,13 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                         format!(
                             "{}{}",
                             audio_settings.label(),
-                            match (options.audio_format, options.audio_bitrate) {
-                                (None, None) if desktop.audio_options => "   |   host default",
+                            match (
+                                options.audio_format,
+                                options.audio_bitrate,
+                                options.audio_channels
+                            ) {
+                                (None, None, None) if desktop.audio_options =>
+                                    "   |   host default",
                                 _ if !desktop.audio_options => "   |   older host: fixed",
                                 _ => "",
                             }
@@ -3932,7 +4041,10 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                 format!("Graphics device       {graphics_name}"),
                 format!(
                     "Pixel path            {}",
-                    if native_surface {
+                    if hdr_frame
+                        .as_ref()
+                        .is_some_and(|frame| frame.surface.is_some())
+                    {
                         "VideoToolbox surface / Metal (no video CPU copy)"
                     } else if gpu_frame.is_some() {
                         #[cfg(target_os = "linux")]
@@ -4192,7 +4304,7 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                 &creator,
                 &mut session_fonts,
                 &mut text_cache,
-                if displays.active() {
+                if displays.wanted() {
                     "Use one display"
                 } else {
                     "Use all displays"
@@ -4418,12 +4530,24 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                 .collect();
             canvas.present();
             let outcome = if let Some(surface) = &frame.surface {
-                presenter.present_surface(
+                match presenter.present_surface(
                     surface,
                     chrome.rect(window_size, size),
                     &overlays,
                     window_size,
-                )?
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        fallback_from_metal(&pipeline, error)?;
+                        hdr_presenter = None;
+                        hdr_frame = None;
+                        hdr_frame_pending = false;
+                        frame_decoded_at = None;
+                        frame_latency = None;
+                        pacer.clear();
+                        continue;
+                    }
+                }
             } else {
                 let hdr = frame
                     .hdr

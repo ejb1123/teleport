@@ -15,9 +15,11 @@ without a corresponding remote monitor are initially left alone.
 - **Display N** on the main toolbar changes the main window's remote monitor.
 - **Local N / Remote N - Next** on an additional window cycles its remote monitor.
   Duplicate remote mappings are allowed; shared streams remain active until their
-  last additional window closes. Mappings currently last for this session only.
+  last additional window closes. A paired client remembers the main monitor
+  and each additional window's selection for the authenticated host.
 - **Use one display** closes additional windows but keeps the main fullscreen
-  window. **Use all displays** restores the default multi-display mapping.
+  window. **Use all displays** restores saved choices, then fills remaining
+  displays with distinct remote monitors.
 - **Window** on the main toolbar exits fullscreen and restores its window size
   and placement. **Ctrl+Alt+Q** disconnects from any session window.
 - The toolbar overlays video, hides after 1.2 seconds away from it, and reappears
@@ -30,6 +32,15 @@ fullscreen, not a separate macOS Space per window. Physical multi-display macOS
 verification is still required. Compositors may constrain requested window
 placement; test the actual Linux display backend in use.
 
+Saved choices match monitor names, so changing the order of the displays does
+not change which remote monitor a window uses. Identically named local displays
+are distinguished by desktop position. Missing, ambiguous, virtual and unnamed
+remote displays fall back to automatic assignment. An explicit `--monitor`
+takes precedence. Each paired host has a private `displays-*.json` file in the
+Teleport profile directory. Ticket connections keep their choices in memory.
+Reconnecting in the same client process restores **Use all displays** when
+it was active. A fresh launch still opens a window.
+
 ## Transport, resources and safety
 
 All windows use one authenticated QUIC session. The main stream and each active
@@ -39,10 +50,19 @@ shared across sibling windows and released when focus leaves the session,
 on remapping, and on disconnect. Focus clicks are forwarded on their first press.
 Captured drag coordinates are routed across sibling window bounds without
 releasing the remote button; this relies on accurate local window positions
-from the display backend. Auxiliary errors
-do not terminate the main stream. Local display-change events close additional
-windows; use **Use all displays** after the new layout settles. Remote monitor
-hotplug/re-enumeration is not implemented.
+from the display backend. Auxiliary errors do not terminate the main stream.
+After a local display is plugged in, removed or rotated, additional windows
+close and reopen once the layout has settled for half a second. **Use one
+display** cancels automatic reopening.
+
+X11 hosts check RandR every two seconds during a session. Wayland hosts use
+the updated set of shared outputs when the compositor closes the screencast
+and the portal session is restored. A monitor the portal has not shared
+cannot be selected. If the compositor leaves the original session open,
+restart host capture to request a different set. Cancelling the chooser
+stops the current recovery attempt. Up to four newly attached displays have
+reserved stream slots, within the 64-monitor limit. KMS and window-only
+capture require a fresh selection to change sources.
 
 Additional streams are created on demand. Each uses the requested resolution,
 FPS, codec, dynamic range and **per-stream** bitrate. Auxiliary encoders

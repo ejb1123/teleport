@@ -17,6 +17,23 @@ mark a single guest device **trusted**; a trusted guest then skips approval,
 but only while an owner session is connected (unless the host keeps guests
 without an owner, see [policy](#session-policy)).
 
+## Share one window on Linux
+
+Start `teleport host --source window` with your usual connection and identity
+options. Pick the window locally in the desktop portal. **Everyone on this
+host sees the same window and has view-only access**, including owners and
+devices previously granted input. Owners can still approve guests. The host
+blocks remote keyboard, mouse, pen, gamepad and monitor controls. Start without
+desktop audio, clipboard, microphone, SSH agent forwarding, power or session
+controls, privacy mode, virtual-only display or a restore token.
+
+The portal must identify exactly one window and report its dimensions.
+If it cannot, sharing fails. Teleport never falls back to a monitor.
+Restart the host to choose another window. The compositor decides which
+pixels belong to the window. Anything shown inside it, including other tabs,
+dialogs, notifications or a shared remote desktop, can appear in the stream.
+This mode does not isolate the application or filter its contents.
+
 ## Invite a guest
 
 On the host, somewhere guests cannot see the screen:
@@ -261,8 +278,7 @@ for approval. `--smoke-*` options drive the same paths in headless tests.
 
 - Per-guest encoders for different codecs or sizes (one shared stream).
 - Detecting physical keyboard/mouse use at the host.
-- Restricting a guest to some applications (Parsec's "approved apps" is a
-  weak boundary; see parsec-comparison section 6).
+- Per-guest application lists or interactive control confined to one window.
 - Launcher UI for invites and approval prompts in the launcher itself (CLI,
   host settings window and the in-session prompt only).
 - A guest's clipboard permission lets it write the host clipboard at any

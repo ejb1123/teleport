@@ -102,9 +102,28 @@ On Intel 8086:A780 with iHD 26.1.6, the 1440p60 scrolling-text test at
 | HEVC | balanced | 8.24 / 12.09 | 47.87 | 0.9822 | 19.8 |
 | HEVC | quality | 10.60 / 14.75 | 49.61 | 0.9912 | 19.8 |
 
-To check sustained 4K60 DMA-BUF capture on Intel, run the following inside
-`nix develop`. Set `TELEPORT_BENCH_RENDER_NODE` if the Intel GPU uses a node
-other than `/dev/dri/renderD128`. Add `TELEPORT_BENCH_CODEC=h265` for HEVC.
+### AMD and multi-GPU hosts
+
+The Linux FFmpeg backend probes each available DRM render node for VA-API
+encoding and decoding. A GPU can offer H.264 but lack the requested HEVC
+profile or DMA-BUF import. Teleport can then try the next node and remembers
+import failures per device. The encoder name includes its render node. On AMD,
+H.264 and HEVC respect the driver's reported maximum slice count.
+
+On a hybrid host, use `TELEPORT_VAAPI_DEVICE=/dev/dri/renderD129` with
+`--encoder vaapi` to select a particular GPU. Use the node from your
+`/dev/dri/by-path` listing. A pin applies to VA-API only. Auto can still
+choose another backend, and a GPU presenter must use its own display device.
+Use `tools/check-gpu.sh amd` to verify every accessible AMD render node, or
+prefix that command with the same variable to select one. It checks PCI
+vendor 0x1002 and requires H.264 and HEVC output, DMA-BUF color checks and
+EGL presentation on that device. An unrelated Intel GPU cannot satisfy the
+AMD check. Physical AMD results remain outstanding.
+
+To check sustained 4K60 DMA-BUF capture on a VA-API GPU, run the following inside
+`nix develop`. The benchmark uses the verified encoder's render node.
+`TELEPORT_BENCH_RENDER_NODE` remains a test-only alias for the device pin.
+Add `TELEPORT_BENCH_CODEC=h265` for HEVC.
 The test uses a static synthetic source, verifies decoded colors and fails
 on CPU fallback or throughput below the requested minimum.
 

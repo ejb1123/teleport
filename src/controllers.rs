@@ -1,7 +1,7 @@
 //! Client game controllers: SDL2 GameController → `Gamepad*` events.
 //!
-//! SDL normalises every supported controller to the Xbox layout, so its
-//! button/axis numbers go on the wire unchanged. Pads are only announced to
+//! Saved button mappings apply after SDL normalises each controller to
+//! the Xbox layout. Pads are only announced to
 //! hosts advertising `Desktop::gamepads`; older hosts reject unknown events.
 //! Buttons are sent at once and reliably. Axis motion is coalesced to the
 //! latest value per axis and flushed once per loop iteration; an axis whose
@@ -14,6 +14,7 @@
 //! LEDs and DualSense trigger effects play on it.
 
 use super::send;
+use crate::launcher::remap::{Layout, Profiles};
 use crate::protocol::{
     Event, GAMEPAD_AXES, GamepadOffer, GamepadType, MAX_GAMEPAD_NAME, MAX_GAMEPADS, MAX_MOTION,
     TOUCHPAD_FINGERS, TRIGGER_EFFECT_LEN,
@@ -78,6 +79,8 @@ fn player_index(leds: u8) -> Option<u32> {
 
 struct Slot<C> {
     handle: C,
+    layout: Layout,
+    held: [bool; crate::protocol::GAMEPAD_BUTTONS as usize],
     instance: u32,
     name: String,
     announced: bool,
@@ -101,12 +104,14 @@ struct Slot<C> {
 
 /// Slot bookkeeping, independent of SDL so it can be unit tested.
 pub struct Pads<C> {
+    profiles: Profiles,
     slots: [Option<Slot<C>>; MAX_GAMEPADS as usize],
 }
 
 impl<C> Default for Pads<C> {
     fn default() -> Self {
         Self {
+            profiles: Profiles::default(),
             slots: std::array::from_fn(|_| None),
         }
     }
@@ -159,6 +164,8 @@ impl<C> Pads<C> {
         let index = self.slots.iter().position(Option::is_none)?;
         self.slots[index] = Some(Slot {
             handle,
+            layout: self.profiles.layout(name),
+            held: [false; crate::protocol::GAMEPAD_BUTTONS as usize],
             instance,
             name: wire_name(name),
             announced: false,
@@ -344,17 +351,47 @@ impl<C> Pads<C> {
         }
     }
 
-    /// The wire event for a button, only once the host knows the pad.
-    pub fn button(&self, instance: u32, button: u8, down: bool) -> Option<Event> {
+    /// Multiple physical buttons may share a destination. Send only its
+    /// first press and final release, even if SDL repeats a down event.
+    pub fn button(&mut self, instance: u32, source: u8, down: bool) -> Option<Event> {
         let index = self.slot(instance)?;
-        self.slots[index]
-            .as_ref()
-            .filter(|slot| slot.announced)
-            .map(|_| Event::GamepadButton {
-                pad: index as u8,
-                button,
-                down,
-            })
+        let slot = self.slots[index].as_mut().filter(|slot| slot.announced)?;
+        let button = slot.layout.target(source)?;
+        let source = usize::from(source);
+        if slot.held[source] == down {
+            return None;
+        }
+        slot.held[source] = down;
+        if slot
+            .held
+            .iter()
+            .enumerate()
+            .any(|(i, &held)| held && i != source && slot.layout.target(i as u8) == Some(button))
+        {
+            return None;
+        }
+        Some(Event::GamepadButton {
+            pad: index as u8,
+            button,
+            down,
+        })
+    }
+
+    /// Match the host's ReleaseAll. Discard unsent samples so a retry
+    /// cannot immediately move the pad again after focus leaves.
+    fn release_all(&mut self) {
+        for slot in self.slots.iter_mut().flatten() {
+            slot.held.fill(false);
+            slot.current.fill(0);
+            slot.sent.fill(0);
+            slot.touch.fill(None);
+            slot.touch_sent.fill(None);
+            slot.gyro_sum.fill(0.);
+            slot.gyro_samples = 0;
+            slot.gyro.fill(0.);
+            slot.accel.fill(0.);
+            slot.motion_dirty = false;
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -408,7 +445,13 @@ impl Controllers {
             .ok();
         let mut controllers = Self {
             subsystem,
-            pads: Pads::default(),
+            pads: Pads {
+                profiles: Profiles::load().unwrap_or_else(|error| {
+                    tracing::warn!(%error, "using SDL defaults for gamepad buttons");
+                    Profiles::default()
+                }),
+                ..Pads::default()
+            },
             choice,
             notice: None,
             unsupported_noticed: false,
@@ -645,6 +688,10 @@ impl Controllers {
         self.flush_axes(events, None)
     }
 
+    pub fn release_all(&mut self) {
+        self.pads.release_all();
+    }
+
     pub fn take_notice(&mut self) -> Option<String> {
         self.notice.take()
     }
@@ -689,6 +736,54 @@ mod tests {
         );
         pads.detach(7);
         assert!(pads.handle_mut(0).is_none(), "unplugged");
+    }
+
+    #[test]
+    fn shared_buttons_release_once_and_clear_on_focus_loss_or_unplug() {
+        let mut pads = Pads::<()>::default();
+        let mut targets: [Option<u8>; crate::protocol::GAMEPAD_BUTTONS as usize] =
+            std::array::from_fn(|i| Some(i as u8));
+        targets[0] = Some(1);
+        targets[2] = None;
+        pads.profiles = serde_json::from_value(serde_json::json!({
+            "default": targets, "models": {}
+        }))
+        .unwrap();
+        pads.attach(7, "One", [0; AXES], GamepadType::Ds4, ());
+        pads.announce(EVERY);
+        assert!(matches!(
+            pads.button(7, 0, true),
+            Some(Event::GamepadButton {
+                button: 1,
+                down: true,
+                ..
+            })
+        ));
+        assert!(pads.button(7, 0, true).is_none());
+        assert!(pads.button(7, 1, true).is_none());
+        assert!(pads.button(7, 2, true).is_none());
+        assert!(pads.button(7, 0, false).is_none());
+        assert!(matches!(
+            pads.button(7, 1, false),
+            Some(Event::GamepadButton {
+                button: 1,
+                down: false,
+                ..
+            })
+        ));
+        assert!(pads.button(7, 1, true).is_some());
+        pads.axis(7, 0, 70);
+        pads.touch(7, 0, Some((0.1, 0.2)));
+        pads.gyro(7, [1.; 3]);
+        assert_eq!(pads.dirty(None).len(), 3);
+        pads.release_all();
+        assert!(pads.dirty(None).is_empty());
+        assert!(pads.button(7, 1, false).is_none());
+        assert!(pads.button(7, 0, true).is_some());
+        pads.detach(7);
+        pads.attach(8, "Other", [0; AXES], GamepadType::Xbox, ());
+        pads.announce(EVERY);
+        assert!(pads.button(8, 1, true).is_some());
     }
 
     #[test]

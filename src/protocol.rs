@@ -99,8 +99,7 @@ pub enum AudioFormat {
     /// 10 ms Opus packets at the chosen bitrate.
     #[default]
     Opus,
-    /// Uncompressed 48 kHz stereo S16LE, ~1.5 Mbit/s, for unconstrained links
-    /// (Parsec's `network_raw_audio`): [`PCM_FRAME_BYTES`] per group.
+    /// Uncompressed 48 kHz S16LE (1.5 Mbps stereo, 4.6 Mbps 5.1, 6.1 Mbps 7.1).
     Pcm,
 }
 
@@ -110,6 +109,15 @@ impl AudioFormat {
         match self {
             Self::Opus => "opus",
             Self::Pcm => "pcm",
+        }
+    }
+
+    /// Keep legacy stereo tracks decodable even for guests joining a
+    /// surround stream. Only clients opting into the layout use these.
+    pub fn surround_track(self) -> &'static str {
+        match self {
+            Self::Opus => "opus-surround",
+            Self::Pcm => "pcm-surround",
         }
     }
 }
@@ -164,12 +172,31 @@ pub fn parse_audio_bitrate(value: &str) -> Result<u32, String> {
         .ok_or_else(|| format!("expected one of {AUDIO_BITRATES:?} (kbit/s)"))
 }
 
+pub fn parse_audio_channels(value: &str) -> Result<u8, String> {
+    match value {
+        "2" | "stereo" => Ok(2),
+        "6" | "5.1" => Ok(6),
+        "8" | "7.1" => Ok(8),
+        _ => Err("expected 2 (stereo), 6 (5.1), or 8 (7.1)".into()),
+    }
+}
+
+fn stereo_channels() -> u8 {
+    2
+}
+fn is_stereo(channels: &u8) -> bool {
+    *channels == 2
+}
+
 /// A session's desktop audio: Opus at `bitrate` kbit/s, or PCM.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioSettings {
     pub format: AudioFormat,
     /// Opus bitrate in kbit/s, one of [`AUDIO_BITRATES`]; unused for PCM.
     pub bitrate: u32,
+    /// Audio channels in standard speaker order. Missing means legacy stereo.
+    #[serde(default = "stereo_channels", skip_serializing_if = "is_stereo")]
+    pub channels: u8,
 }
 
 impl Default for AudioSettings {
@@ -177,6 +204,7 @@ impl Default for AudioSettings {
         Self {
             format: AudioFormat::Opus,
             bitrate: DEFAULT_AUDIO_BITRATE,
+            channels: 2,
         }
     }
 }
@@ -187,15 +215,37 @@ impl AudioSettings {
             AUDIO_BITRATES.contains(&self.bitrate),
             "unsupported audio bitrate"
         );
+        ensure!(
+            matches!(self.channels, 2 | 6 | 8),
+            "unsupported desktop audio layout"
+        );
         Ok(())
     }
 
+    pub fn track(self) -> &'static str {
+        if self.channels > 2 {
+            self.format.surround_track()
+        } else {
+            self.format.track()
+        }
+    }
+
+    pub fn pcm_frame_bytes(self) -> usize {
+        PCM_FRAME_BYTES / 2 * usize::from(self.channels)
+    }
+
     pub fn label(&self) -> String {
+        let layout = match self.channels {
+            6 => "5.1",
+            8 => "7.1",
+            _ => "stereo",
+        };
         match self.format {
-            AudioFormat::Opus => format!("Opus {} kbps", self.bitrate),
+            AudioFormat::Opus if self.channels == 2 => format!("Opus {} kbps", self.bitrate),
+            AudioFormat::Opus => format!("Opus {layout} {} kbps", self.bitrate),
             AudioFormat::Pcm => format!(
-                "PCM 48 kHz stereo ({:.1} Mbps)",
-                f64::from(PCM_KBPS) / 1000.0
+                "PCM 48 kHz {layout} ({:.1} Mbps)",
+                f64::from(PCM_KBPS) * f64::from(self.channels) / 2000.0
             ),
         }
     }
@@ -346,6 +396,9 @@ pub struct Desktop {
     /// Host reads pointer datagrams once the client declares them.
     #[serde(default)]
     pub pointer_datagrams: bool,
+    /// Host has a virtual tablet. Pen samples use the ordered input track.
+    #[serde(default)]
+    pub pen: bool,
     /// Host injects `Event::RelativeMotion` (pointer lock for games).
     #[serde(default)]
     pub relative_pointer: bool,
@@ -465,6 +518,9 @@ pub struct Desktop {
     /// audio tracks; older hosts send Opus at 128 kbit/s on `opus` only.
     #[serde(default)]
     pub audio_options: bool,
+    /// Can send 5.1 or 7.1 on separate tracks alongside stereo.
+    #[serde(default)]
+    pub audio_surround: bool,
     /// The host's desktop audio settings for clients that do not choose.
     #[serde(default)]
     pub audio_settings: AudioSettings,
@@ -1009,6 +1065,21 @@ pub struct PointerInput {
     pub event: Event,
 }
 
+/// One complete state of the primary pen. X, Y and pressure are normalized,
+/// and tilt is in degrees as in browser Pointer Events.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default)]
+pub struct PenInput {
+    pub x: f64,
+    pub y: f64,
+    pub pressure: f64,
+    pub tilt_x: i16,
+    pub tilt_y: i16,
+    pub proximity: bool,
+    pub contact: bool,
+    pub eraser: bool,
+    pub barrel: bool,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
@@ -1030,6 +1101,8 @@ pub enum Event {
         x: f64,
         y: f64,
     },
+    /// Only when the host advertises `Desktop::pen`. Includes tip releases.
+    Pen(PenInput),
     /// X11 numbering: 1 left, 2 middle, 3 right; [`BUTTON_BACK`] and
     /// [`BUTTON_FORWARD`] only to hosts advertising
     /// `Desktop::extra_mouse_buttons` (older hosts reject them).
@@ -1359,6 +1432,17 @@ impl Event {
                     && (0.0..=1.0).contains(y),
                 "invalid pointer coordinates"
             ),
+            Self::Pen(pen) => {
+                Self::Motion { x: pen.x, y: pen.y }.validate()?;
+                ensure!(
+                    (0.0..=1.0).contains(&pen.pressure)
+                        && (-90..=90).contains(&pen.tilt_x)
+                        && (-90..=90).contains(&pen.tilt_y)
+                        && (pen.contact || pen.pressure == 0.0)
+                        && (pen.proximity || !(pen.contact || pen.eraser || pen.barrel)),
+                    "invalid pen state"
+                );
+            }
             Self::Button { button, .. } => ensure!(
                 matches!(*button, 1..=3 | BUTTON_BACK | BUTTON_FORWARD),
                 "unsupported button"
@@ -1893,6 +1977,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pen_samples_round_trip_and_reject_invalid_state() {
+        let event: Event = serde_json::from_str(
+            r#"{"type":"pen","x":0.25,"y":0.5,"pressure":0.75,"tilt_x":-30,"tilt_y":90,"proximity":true,"contact":true,"eraser":false,"barrel":true}"#,
+        )
+        .unwrap();
+        event.validate().unwrap();
+        assert!(!event.is_lossy());
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["pressure"], 0.75);
+        assert_eq!(value["tilt_x"], -30);
+        let Event::Pen(sample) = event else { panic!() };
+        for invalid in [
+            PenInput {
+                pressure: f64::NAN,
+                ..sample
+            },
+            PenInput {
+                pressure: 1.01,
+                ..sample
+            },
+            PenInput { x: -0.1, ..sample },
+            PenInput {
+                tilt_y: 91,
+                ..sample
+            },
+            PenInput {
+                tilt_x: -91,
+                ..sample
+            },
+            PenInput {
+                contact: false,
+                ..sample
+            },
+            PenInput {
+                proximity: false,
+                ..sample
+            },
+        ] {
+            assert!(Event::Pen(invalid).validate().is_err());
+        }
+        Event::Pen(PenInput::default()).validate().unwrap();
+    }
+
+    #[test]
     fn legacy_pointer_datagrams_need_no_ordered_input() {
         let pointer: PointerInput = serde_json::from_value(serde_json::json!({
             "motion": 7, "event": {"type": "motion", "x": 0.25, "y": 0.5}
@@ -2062,6 +2190,7 @@ mod tests {
         let old: Desktop = serde_json::from_value(serde_json::json!({ "version": 2, "width": 1, "height": 1, "fps": 1,
             "source": "test", "monitors": [], "active_monitor": 0, "audio": false, "clipboard": false })).unwrap();
         assert!(!old.relative_pointer);
+        assert!(!old.pen);
     }
     #[test]
     fn gamepad_events_are_bounded_negotiated_and_roundtrip() {
@@ -2306,12 +2435,46 @@ mod tests {
             "width": 1, "height": 1, "fps": 1, "source": "test", "monitors": [],
             "active_monitor": 0, "audio": true, "clipboard": false }))
         .unwrap();
-        assert!(!old.audio_options);
+        assert!(!old.audio_options && !old.audio_surround);
+        assert_eq!(
+            serde_json::from_str::<AudioSettings>(r#"{"format":"opus","bitrate":128}"#)
+                .unwrap()
+                .channels,
+            2
+        );
+        for (channels, size, label) in [(6, 5760, "5.1"), (8, 7680, "7.1")] {
+            let settings = AudioSettings {
+                channels,
+                ..Default::default()
+            };
+            assert_eq!(parse_audio_channels(label), Ok(channels));
+            assert_eq!(parse_audio_channels(&channels.to_string()), Ok(channels));
+            assert!(settings.validate().is_ok());
+            assert_eq!(settings.pcm_frame_bytes(), size);
+            assert_eq!(settings.track(), "opus-surround");
+            assert!(settings.label().contains(label));
+            let wire = serde_json::to_string(&settings).unwrap();
+            assert_eq!(
+                serde_json::from_str::<AudioSettings>(&wire).unwrap(),
+                settings
+            );
+        }
+        for channels in [0, 1, 3, 4, 5, 7, 9, 255] {
+            assert!(
+                AudioSettings {
+                    channels,
+                    ..Default::default()
+                }
+                .validate()
+                .is_err()
+            );
+            assert!(parse_audio_channels(&channels.to_string()).is_err());
+        }
         assert_eq!(old.audio_settings, AudioSettings::default());
         assert_eq!(old.audio_settings.format.track(), "opus");
         let pcm = AudioSettings {
             format: AudioFormat::Pcm,
-            bitrate: DEFAULT_AUDIO_BITRATE,
+            ..Default::default()
         };
         let chosen = Event::SelectCodec {
             codec: VideoCodec::H264,
@@ -2341,6 +2504,7 @@ mod tests {
             audio: Some(AudioSettings {
                 format: AudioFormat::Opus,
                 bitrate: 1000,
+                channels: 2,
             }),
             chroma_444: false,
             ten_bit: false,
@@ -2362,7 +2526,7 @@ mod tests {
     fn codec_selection_combinations_have_minimal_wire_forms_and_validate() {
         let audio = AudioSettings {
             format: AudioFormat::Pcm,
-            bitrate: DEFAULT_AUDIO_BITRATE,
+            ..Default::default()
         };
         for codec in VideoCodec::ALL {
             for encoder_preset in [None, Some(EncoderPreset::Balanced)] {

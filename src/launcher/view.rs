@@ -290,6 +290,17 @@ impl Launcher {
                     self.confirm(ui, esc);
                     return;
                 }
+                if let Some(editor) = &mut self.remap_editor {
+                    if (esc && !egui::Popup::is_any_open(ui.ctx()))
+                        || egui::Frame::NONE
+                            .inner_margin(16)
+                            .show(ui, |ui| editor.show(ui))
+                            .inner
+                    {
+                        self.remap_editor = None;
+                    }
+                    return;
+                }
                 if self.page == Page::Home {
                     self.home(ui);
                     return;
@@ -326,6 +337,9 @@ impl Launcher {
         self.focus = false;
     }
     fn choose(&mut self, index: usize) {
+        self.mode = AuthMode::Teleport;
+        self.username.clear();
+        self.secret.zeroize();
         let profile = &self.profiles[index];
         self.agent_consent.select(&profile.address);
         self.selected = Some(profile.clone());
@@ -783,32 +797,31 @@ impl Launcher {
                 )
             }
             Page::Auth => {
-                if !busy
-                    && let Some(path) =
-                        ui.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
-                {
-                    self.mode = AuthMode::File;
-                    self.secret.zeroize();
-                    *self.secret = path.display().to_string();
-                }
                 let mut reset = focus;
-                for (i, (mode, label)) in [
-                    (AuthMode::Linux, "Linux account"),
-                    (AuthMode::Teleport, "Teleport account"),
-                    (AuthMode::Code, "Pairing code"),
-                    (AuthMode::File, "Pairing file"),
-                ]
-                .iter()
-                .enumerate()
-                {
-                    let step = (w - 40.) / 4.;
-                    if button(
-                        ui,
-                        rect(24. + i as f32 * step, y + 80., step - 8., 36.),
-                        label,
-                        self.mode == *mode,
-                    )
-                    .clicked()
+                let more = matches!(self.mode, AuthMode::Linux | AuthMode::Code);
+                let modes = if more {
+                    [
+                        (AuthMode::Linux, "Linux login"),
+                        (AuthMode::Code, "Pair device"),
+                        (AuthMode::Teleport, "Back"),
+                    ]
+                } else {
+                    [
+                        (AuthMode::Teleport, "Teleport account"),
+                        (AuthMode::Support, "Quick Support"),
+                        (AuthMode::Linux, "More options"),
+                    ]
+                };
+                for (i, (mode, label)) in modes.iter().enumerate() {
+                    let step = (w - 40.) / 3.;
+                    if !busy
+                        && button(
+                            ui,
+                            rect(24. + i as f32 * step, y + 80., step - 8., 36.),
+                            label,
+                            self.mode == *mode,
+                        )
+                        .clicked()
                     {
                         self.mode = *mode;
                         self.secret.zeroize();
@@ -832,8 +845,8 @@ impl Launcher {
                         ui,
                         24.,
                         y + 176.,
-                        if self.mode == AuthMode::File {
-                            "Drop a trusted pairing file here or enter its path."
+                        if self.mode == AuthMode::Support {
+                            "Enter the host’s one-time code. The host must approve access."
                         } else {
                             "Enter the six-digit code shown by the host."
                         },
@@ -842,7 +855,7 @@ impl Launcher {
                     );
                 }
                 let label = match self.mode {
-                    AuthMode::File => "Pairing file path",
+                    AuthMode::Support => "Quick Support code",
                     AuthMode::Code => "Pairing code",
                     _ => "Password",
                 };
@@ -858,7 +871,18 @@ impl Launcher {
                 (
                     if busy { "Please wait…" } else { "Continue" },
                     295.,
-                    "Passwords are never saved.",
+                    match self.mode {
+                        AuthMode::Support => {
+                            "One guest session with keyboard and mouse. No saved access."
+                        }
+                        AuthMode::Code => "Only pair your own devices. This saves owner access.",
+                        AuthMode::Teleport => {
+                            "Use this host’s Teleport account. Saves device access, never your password."
+                        }
+                        AuthMode::Linux => {
+                            "One session using the host’s Linux account. No saved access."
+                        }
+                    },
                 )
             }
             _ => return,
@@ -884,7 +908,7 @@ impl Launcher {
                     Err(e) => self.status = format!("Could not add desktop: {e}"),
                 },
                 Page::Auth => {
-                    if self.mode == AuthMode::Code {
+                    if matches!(self.mode, AuthMode::Code | AuthMode::Support) {
                         let mut code = String::new();
                         append_code(&mut code, &self.secret);
                         self.secret.zeroize();
@@ -1046,6 +1070,22 @@ impl Launcher {
                 23 => select!("Scroll speed", self.scroll_speed, SCROLL_SPEED),
                 24 => toggle!("Record session metrics", self.record_metrics),
                 25 => select!("Scroll device", self.scroll_device, SCROLL_DEVICE),
+                26 => {
+                    text(
+                        ui,
+                        24.,
+                        cy,
+                        "Gamepad buttons",
+                        15.,
+                        ui.visuals().text_color(),
+                    );
+                    if button(ui, value, "Remap buttons", false).clicked() {
+                        match remap::Editor::open() {
+                            Ok(editor) => self.remap_editor = Some(editor),
+                            Err(error) => self.status = format!("Could not load mappings. {error}"),
+                        }
+                    }
+                }
                 _ => unreachable!(),
             }
         }
@@ -1159,6 +1199,7 @@ mod tests {
             address: "studio:4443".into(),
             fingerprint: "ab".repeat(32),
             pairing: None,
+            session_only: false,
             presented: false,
         });
         click(&ctx, &mut app, 220., 315.);
@@ -1178,7 +1219,11 @@ mod tests {
         assert_eq!(app.selected.as_ref().unwrap().name, "Studio PC");
         app.submit().unwrap();
         assert!(app.page == Page::Auth);
-        click(&ctx, &mut app, 390., 98.);
+        assert!(app.mode == AuthMode::Teleport);
+        click(&ctx, &mut app, 320., 98.);
+        assert!(app.mode == AuthMode::Support);
+        click(&ctx, &mut app, 540., 98.);
+        click(&ctx, &mut app, 320., 98.);
         assert!(app.mode == AuthMode::Code);
         frame(&ctx, &mut app, vec![egui::Event::Text("123456".into())]);
         assert_eq!(app.secret.as_str(), "123456");

@@ -575,7 +575,12 @@ fn launcher_authentication(password_mode: bool) {
         wait_blue(&connection, window, x, 86, "selected sign-in mode");
     };
     let sign_in = || {
-        select_mode(if password_mode { 245 } else { 390 });
+        if password_mode {
+            select_mode(110);
+        } else {
+            click(&connection, root, window, 540, 98);
+            select_mode(320);
+        }
         if password_mode {
             wait_field_focus(&connection, window, 175);
             type_ascii(&connection, root, window, "work");
@@ -706,17 +711,13 @@ fn launcher_authentication(password_mode: bool) {
             95,
             "Connect button after disconnect",
         );
-        // An alias is an ordinary saved desktop; explicitly importing an
-        // already trusted private file still shows first-contact approval.
+        // An alias requires first-contact approval and its own device credential.
         let alias = format!("127.0.0.1:0{}", address.rsplit(':').next().unwrap());
         add_desktop(&connection, root, window, "Work alias", &alias);
         wait_blue(&connection, window, 485, 177, "alias Connect button");
         click(&connection, root, window, 520, 179);
         wait_authentication_form(&connection, window);
-        select_mode(540);
-        wait_field_focus(&connection, window, 250);
-        type_ascii(&connection, root, window, saved);
-        click(&connection, root, window, 220, 315);
+        sign_in();
         wait_host_approval(&connection, window);
         click(&connection, root, window, 220, 375);
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -729,7 +730,8 @@ fn launcher_authentication(password_mode: bool) {
                     &std::fs::read(profiles[1]["pairing_file"].as_str().unwrap()).unwrap(),
                 )
                 .unwrap();
-                assert_eq!(aliased, saved_pairing);
+                assert_eq!(aliased["fingerprint"], saved_pairing["fingerprint"]);
+                assert_ne!(aliased["token"], saved_pairing["token"]);
                 break;
             }
             assert!(

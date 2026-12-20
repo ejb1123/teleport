@@ -252,7 +252,7 @@ fn lock_and_reload(directory: &Path, profiles: &mut Vec<Profile>) -> Result<fs::
     Ok(lock)
 }
 
-fn private_write(path: &Path, data: &[u8]) -> Result<()> {
+pub(crate) fn private_write(path: &Path, data: &[u8]) -> Result<()> {
     let temporary = path.with_extension(format!("{}.tmp", rand::random::<u64>()));
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);

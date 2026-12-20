@@ -2,7 +2,9 @@
 //! no GStreamer encoder, decoder, parser or gst-libav element is used here.
 use super::*;
 use crate::ffmpeg::{Codec, Config};
-use std::{collections::BTreeMap, sync::OnceLock};
+use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
+use std::sync::OnceLock;
 
 /// Reopen-and-continue budget for encoder errors; reset by any encoded frame.
 #[cfg(target_os = "linux")]
@@ -65,7 +67,6 @@ impl State {
     pub fn decoder_backend(&self) -> String {
         self.codec.lock().unwrap().config.name.clone()
     }
-    #[cfg(target_os = "linux")]
     pub fn download_gpu_frames(&self) {
         use_cpu_output(&mut self.codec.lock().unwrap().config);
     }
@@ -73,10 +74,9 @@ impl State {
         let mut codec = self.codec.lock().unwrap();
         ensure!(!codec.config.encoder, "not a decoder");
         let mut config = codec.config.clone();
-        config.name = "software".into();
-        // A software decoder cannot supply CUDA or VA-API surfaces. The
-        // presenter already verified NV12 upload before requesting them.
+        // A software decoder cannot supply hardware surfaces.
         use_cpu_output(&mut config);
+        config.name = "software".into();
         *codec = Codec::new(config)?;
         Ok(decoder_label(&codec.config))
     }
@@ -891,13 +891,23 @@ mod tests {
         Ok(())
     }
 
-    /// GPUs with a zero-copy encoder here: NVENC fed by the NVIDIA EGL
-    /// device, VA-API fed by the first render node's EGL device.
-    fn zero_copy_targets() -> Vec<(EncoderKind, Option<&'static str>)> {
-        vec![
-            (EncoderKind::Nvidia, None),
-            (EncoderKind::Vaapi, Some("/dev/dri/renderD128")),
-        ]
+    /// Feed the VA encoder from its own EGL device, including hybrid systems
+    /// where renderD128 supports display but cannot encode the requested codec.
+    fn vaapi_test_node() -> Option<String> {
+        let codec = match std::env::var("TELEPORT_BENCH_CODEC").as_deref() {
+            Ok("h265") => VideoCodec::H265,
+            Ok("av1") => VideoCodec::Av1,
+            _ => VideoCodec::H264,
+        };
+        let name = hardware_encoder(EncoderKind::Vaapi, codec.into())?;
+        Some(name.split_once('@')?.1.to_owned())
+    }
+    fn zero_copy_targets() -> Vec<(EncoderKind, Option<String>)> {
+        let mut targets = vec![(EncoderKind::Nvidia, None)];
+        if let Some(node) = vaapi_test_node() {
+            targets.push((EncoderKind::Vaapi, Some(node)));
+        }
+        targets
     }
 
     /// DMA-BUF capture through the real encoder pipeline on each GPU: the
@@ -917,7 +927,7 @@ mod tests {
         let size = (1280, 720);
         let mut passed = 0;
         for (kind, node) in zero_copy_targets() {
-            let Some(capture) = TestCapture::new(true, node, size)? else {
+            let Some(capture) = TestCapture::new(true, node.as_deref(), size)? else {
                 eprintln!("SKIP {kind:?}: no EGL device exporting DMA-BUFs");
                 continue;
             };
@@ -937,7 +947,7 @@ mod tests {
             );
             let (.., decoded) = run_capture(
                 kind,
-                TestCapture::new(true, node, size)?.context("source vanished")?,
+                TestCapture::new(true, node.as_deref(), size)?.context("source vanished")?,
                 size,
                 60,
                 0.3,
@@ -1183,7 +1193,7 @@ mod tests {
         for (kind, node) in zero_copy_targets() {
             for size in [(1920, 1080), (3840, 2160)] {
                 for dmabuf in [false, true] {
-                    let Some(capture) = TestCapture::new(dmabuf, node, size)? else {
+                    let Some(capture) = TestCapture::new(dmabuf, node.as_deref(), size)? else {
                         eprintln!("SKIP {kind:?}: no EGL device exporting DMA-BUFs");
                         continue;
                     };
@@ -1390,10 +1400,14 @@ mod tests {
                 Some((width.parse().ok()?, height.parse().ok()?))
             })
             .unwrap_or((2560, 1440));
-        let node = std::env::var("TELEPORT_BENCH_RENDER_NODE")
-            .unwrap_or_else(|_| "/dev/dri/renderD128".into());
         let (kind, node) = match std::env::var("TELEPORT_TEST_ENCODER").as_deref() {
-            Ok("vaapi") => (EncoderKind::Vaapi, Some(node.as_str())),
+            Ok("vaapi") => (
+                EncoderKind::Vaapi,
+                Some(
+                    vaapi_test_node()
+                        .context("no verified VA-API encoder on the requested render node")?,
+                ),
+            ),
             Ok("nvenc") | Err(_) => (EncoderKind::Nvidia, None),
             Ok(other) => anyhow::bail!("unsupported DMA-BUF encoder: {other}"),
         };
@@ -1407,7 +1421,7 @@ mod tests {
         );
         for fps in rates {
             ensure!((1..=240).contains(&fps), "invalid capture rate");
-            let capture = TestCapture::new(true, node, size)?
+            let capture = TestCapture::new(true, node.as_deref(), size)?
                 .context("no EGL device exporting DMA-BUFs for the requested GPU")?;
             let (label, frames, cpu, capture, encode, pushed, decoded) =
                 run_capture(kind, capture, size, fps, seconds)?;
@@ -1501,13 +1515,16 @@ fn probe_decoder_inner(
 // another session has exhausted the driver's surface budget.
 const DECODER_RETRY: Duration = Duration::from_secs(30);
 
+#[cfg(target_os = "linux")]
+type GpuDecoderKey = (String, &'static str, bool, bool);
+#[cfg(target_os = "linux")]
+static GPU_DECODERS: Mutex<BTreeMap<GpuDecoderKey, (Instant, bool)>> = Mutex::new(BTreeMap::new());
+
 /// Whether `name` (e.g. "vaapi@/dev/dri/renderD128", the presenter's own GPU)
 /// decodes GPU-resident frames of `format`. Cached per process.
 #[cfg(target_os = "linux")]
 fn gpu_decoder_verified(name: &str, format: VideoFormat) -> bool {
-    type Cache = BTreeMap<(String, &'static str, bool, bool), (Instant, bool)>;
-    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
-    let mut cache = CACHE.get_or_init(Mutex::default).lock().unwrap();
+    let mut cache = GPU_DECODERS.lock().unwrap();
     let key = (
         name.to_owned(),
         format.codec.track(),
@@ -1539,11 +1556,21 @@ fn gpu_decoder_verified(name: &str, format: VideoFormat) -> bool {
     verified
 }
 
-fn hardware_decoders() -> &'static [&'static str] {
-    if cfg!(target_os = "macos") {
-        &["videotoolbox"]
-    } else {
-        &["cuda", "vaapi", "qsv"]
+fn hardware_decoders() -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut devices = vec!["cuda".to_owned()];
+        devices.extend(crate::ffmpeg::vaapi::candidates("vaapi"));
+        devices.push("qsv".to_owned());
+        devices
+    }
+    #[cfg(target_os = "macos")]
+    {
+        vec!["videotoolbox".to_owned()]
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        vec!["cuda".into(), "vaapi".into(), "qsv".into()]
     }
 }
 
@@ -1561,10 +1588,8 @@ pub(super) fn doctor_codecs(report: &mut Vec<String>) -> Result<()> {
             }
         };
         let decoders = hardware_decoders()
-            .iter()
-            .copied()
+            .into_iter()
             .filter(|name| probe_decoder(name, format, &packets, 1).is_ok())
-            .map(str::to_owned)
             .collect();
         report.push(format!(
             "FFmpeg {codec:?} hardware decode: {}",
@@ -1601,11 +1626,36 @@ pub(super) fn doctor_codecs(report: &mut Vec<String>) -> Result<()> {
     Ok(())
 }
 
+type DecoderKey = (bool, &'static str, bool, bool, bool);
+static DECODERS: Mutex<BTreeMap<DecoderKey, (Instant, String)>> = Mutex::new(BTreeMap::new());
+
+fn invalidate_decoder(name: &str, format: VideoFormat) {
+    let key = (
+        false,
+        format.codec.track(),
+        format.hdr(),
+        format.chroma444,
+        format.ten_bit,
+    );
+    let mut cache = DECODERS.lock().unwrap();
+    if cache.get(&key).is_some_and(|(_, cached)| cached == name) {
+        cache.remove(&key);
+    }
+    #[cfg(target_os = "linux")]
+    GPU_DECODERS.lock().unwrap().insert(
+        (
+            name.to_owned(),
+            format.codec.track(),
+            format.chroma444,
+            format.ten_bit,
+        ),
+        (Instant::now(), false),
+    );
+}
+
 pub(super) fn select_decoder(software: bool, format: VideoFormat) -> Result<String> {
-    type Cache = BTreeMap<(bool, &'static str, bool, bool, bool), (Instant, String)>;
-    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
     format.validate()?;
-    let mut cache = CACHE.get_or_init(Mutex::default).lock().unwrap();
+    let mut cache = DECODERS.lock().unwrap();
     let key = (
         software,
         format.codec.track(),
@@ -1620,12 +1670,12 @@ pub(super) fn select_decoder(software: bool, format: VideoFormat) -> Result<Stri
     }
     let packets = probe_packets(format)?;
     let hardware = if software {
-        &[][..]
+        Vec::new()
     } else {
         hardware_decoders()
     };
     let mut last = None;
-    for name in hardware.iter().copied().chain(["software"]) {
+    for name in hardware.iter().map(String::as_str).chain(["software"]) {
         match probe_decoder(name, format, &packets, output_format(format, false)) {
             // A forced software check (`teleport doctor`, host start) is not
             // a decoder choice worth reporting at info.
@@ -1669,7 +1719,13 @@ fn output_format(format: VideoFormat, nv12: bool) -> i32 {
 
 fn use_cpu_output(config: &mut Config) {
     if config.output == 3 {
-        config.output = if config.chroma444 { 0 } else { 1 };
+        // Linux probed NV12 upload before selecting GL interop. The native
+        // Mac path can run even on an SDL renderer without NV12 textures.
+        config.output = if config.chroma444 || config.name == "videotoolbox" {
+            0
+        } else {
+            1
+        };
     }
 }
 
@@ -1683,6 +1739,40 @@ fn decoder_label(config: &Config) -> String {
     )
 }
 
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "requires VideoToolbox GPU decoding on a Mac"]
+fn videotoolbox_preserves_the_pixel_buffer_through_decoder_teardown() -> Result<()> {
+    for codec in [VideoCodec::H264, VideoCodec::H265] {
+        let format = VideoFormat::from(codec);
+        let mut decoder = Codec::new(config("videotoolbox", format, 3))?;
+        let mut held = None;
+        for (i, packet) in probe_packets(format)?.into_iter().enumerate() {
+            decoder.submit(packet, i as u64)?;
+            while let Some(frame) = decoder.receive()? {
+                ensure!(frame.bytes.is_empty(), "unexpected CPU download");
+                held = frame.gpu;
+            }
+        }
+        drop(decoder);
+        let frame = held.context("VideoToolbox returned no native surface")?;
+        let (_, width, height, _) = frame.videotoolbox_image()?;
+        assert_eq!((width, height), probe_size(format));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn metal_upload_fallback_preserves_non_surface_output_modes() {
+    let format = VideoFormat::from(VideoCodec::H265);
+    for (before, after) in [(0, 0), (1, 1), (2, 2), (3, 0)] {
+        let mut config = config("videotoolbox", format, before);
+        use_cpu_output(&mut config);
+        assert_eq!(config.output, after);
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 #[ignore = "requires CUDA or VA-API decoding"]
@@ -1692,16 +1782,7 @@ fn gpu_presentation_fallback_downloads_the_next_frame_in_place() -> Result<()> {
         return Ok(());
     }
     let mut backends = vec!["cuda".to_owned()];
-    if let Ok(entries) = std::fs::read_dir("/dev/dri") {
-        for node in entries.flatten().map(|entry| entry.path()) {
-            if node
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with("renderD"))
-            {
-                backends.push(format!("vaapi@{}", node.display()));
-            }
-        }
-    }
+    backends.extend(crate::ffmpeg::vaapi::candidates("vaapi"));
     let format = VideoFormat::from(VideoCodec::H264);
     let mut verified = 0;
     for name in backends {
@@ -1789,6 +1870,7 @@ fn open_decoder(
         match Codec::new(config(name, format, 3)) {
             Ok(codec) => return Ok(codec),
             Err(error) => {
+                invalidate_decoder(name, format);
                 tracing::warn!(%error, name, "GPU decoder open failed; trying CPU upload")
             }
         }
@@ -1802,6 +1884,7 @@ fn open_decoder(
         match Codec::new(config(selected, format, output)) {
             Ok(codec) => return Ok(codec),
             Err(error) => {
+                invalidate_decoder(selected, format);
                 tracing::warn!(%error, selected, "hardware decoder open failed; trying software")
             }
         }
@@ -1832,8 +1915,9 @@ pub(super) fn decoder(
 ) -> Result<(Pipeline, AppSrc, LatestImage)> {
     format.validate()?;
     ensure!(
-        !native,
-        "direct FFmpeg native-surface presentation is not integrated yet; unset TELEPORT_MAC_GPU_VIDEO or explicitly select TELEPORT_VIDEO_BACKEND=gstreamer"
+        !native
+            || (cfg!(target_os = "macos") && !software && !format.depth10() && !format.chroma444),
+        "native Metal surfaces require macOS hardware decoding of 8-bit 4:2:0 SDR"
     );
     let selected = select_decoder(software, format)?;
     // GPU-resident frames only for an 8-bit decode on the presenter's own GPU
@@ -1849,9 +1933,11 @@ pub(super) fn decoder(
             && (*preferred == selected || gpu_decoder_verified(preferred, format))
     });
     #[cfg(not(target_os = "linux"))]
-    let gpu = gpu.filter(|preferred| {
-        !format.hdr() && !format.chroma444 && !format.ten_bit && *preferred == selected
-    });
+    let gpu = if native && selected == "videotoolbox" {
+        Some("videotoolbox")
+    } else {
+        gpu.filter(|preferred| !format.depth10() && !format.chroma444 && *preferred == selected)
+    };
     let codec = open_decoder(&selected, gpu, format, nv12)?;
     if selected != "software" && codec.config.name == "software" {
         stats.software_fallback.store(true, Ordering::Relaxed);
@@ -1957,6 +2043,14 @@ pub(super) fn decoder(
                                 });
                             }
                         }
+                        #[cfg(target_os = "macos")]
+                        let (surface, gpu_frame) = if native {
+                            (gpu_frame.map(|f| NativeSurface::VideoToolbox(Arc::new(f))), None)
+                        } else {
+                            (None, gpu_frame)
+                        };
+                        #[cfg(not(target_os = "macos"))]
+                        let surface = None;
                         let mut latest = latest.lock().unwrap();
                         if latest.is_some() {
                             stats.overwritten_frames.fetch_add(1, Ordering::Relaxed);
@@ -1972,7 +2066,7 @@ pub(super) fn decoder(
                             stride,
                             hdr,
                             nv12,
-                            surface: None,
+                            surface,
                             gpu: gpu_frame,
                         });
                         if group.is_some() {
@@ -2299,6 +2393,18 @@ fn encoder_name(kind: EncoderKind, codec: VideoCodec) -> String {
     }
 }
 
+/// Probe the entire codec on each VA device. A working device context alone
+/// does not guarantee support for a codec, profile or import modifier.
+#[cfg(target_os = "linux")]
+fn encoder_names(kind: EncoderKind, codec: VideoCodec) -> Vec<String> {
+    let base = encoder_name(kind, codec);
+    if matches!(kind, EncoderKind::Vaapi) {
+        crate::ffmpeg::vaapi::candidates(&base)
+    } else {
+        vec![base]
+    }
+}
+
 /// Opens `config` and requires a keyframe from three neutral frames.
 #[cfg(target_os = "linux")]
 fn probe_encoder(config: &Config) -> Result<()> {
@@ -2355,10 +2461,10 @@ pub(super) fn hardware_encoder(kind: EncoderKind, format: VideoFormat) -> Option
         dynamic_range: crate::protocol::DynamicRange::Sdr,
         ..format
     };
-    let found = kinds.iter().find_map(|&choice| {
+    let found = kinds.iter().flat_map(|&choice| encoder_names(choice, codec)).find_map(|name| {
         let config = Config {
             encoder: true,
-            name: encoder_name(choice, codec),
+            name,
             width: 1280,
             height: 720,
             fps: 60,
@@ -2472,8 +2578,11 @@ pub(super) fn encoder(
     let cpu = !source.contains("video/x-raw(memory:DMABuf)");
     let choices = encoder_candidates(kind, zero_copy.is_some(), cpu, format.chroma444);
     let mut last = None;
-    for (choice, gpu_input) in choices {
-        let name = encoder_name(choice, format.codec);
+    for (choice, gpu_input, name) in choices.into_iter().flat_map(|(choice, gpu_input)| {
+        encoder_names(choice, format.codec)
+            .into_iter()
+            .map(move |name| (choice, gpu_input, name))
+    }) {
         let intra_refresh = intra_refresh_frames(&name, fps);
         let config = Config {
             encoder: true,

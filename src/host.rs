@@ -94,10 +94,11 @@ pub struct Options {
     /// Bind address (UDP). Use 0.0.0.0:4443 for LAN access.
     #[arg(long, default_value = "127.0.0.1:4443")]
     pub listen: String,
-    /// What to capture: `portal` (Wayland), `x11`, `kms` (the framebuffer a
+    /// What to capture: `window` (one locally selected portal window,
+    /// view-only for everyone), `portal` (Wayland), `x11`, `kms` (the framebuffer a
     /// display shows, for kiosk compositors; needs CAP_SYS_ADMIN and is
     /// view-only, docs/kms-capture.md), `test`, or `auto` (portal or X11).
-    #[arg(long, default_value = "auto", value_parser = ["auto", "portal", "x11", "kms", "test"])]
+    #[arg(long, default_value = "auto", value_parser = ["auto", "portal", "window", "x11", "kms", "test"])]
     pub source: String,
     /// With `--source kms`: the DRM device (default: the first /dev/dri/card*
     /// with an active display).
@@ -193,14 +194,18 @@ pub struct Options {
     #[arg(long)]
     pub audio_source: Option<String>,
     /// Desktop audio encoding for clients that do not choose: `opus`, or
-    /// `pcm` (uncompressed 48 kHz stereo, ~1.5 Mbit/s, for unconstrained
-    /// links). Clients from before audio options always get Opus.
+    /// `pcm` (48 kHz S16, 1.5 Mbps stereo to 6.1 Mbps 7.1).
+    /// Clients from before audio options always get Opus.
     #[arg(long, value_enum, default_value_t = protocol::AudioFormat::Opus)]
     pub audio_format: protocol::AudioFormat,
     /// Opus bitrate in kbit/s for clients that do not choose: 64, 96, 128,
     /// 192, 256 or 510.
     #[arg(long, default_value_t = protocol::DEFAULT_AUDIO_BITRATE, value_parser = protocol::parse_audio_bitrate)]
     pub audio_bitrate: u32,
+    /// Desktop audio layout for compatible clients: 2 (stereo), 6 (5.1),
+    /// or 8 (7.1). Choose a monitor with matching speaker channels.
+    #[arg(long, default_value_t = 2, value_parser = protocol::parse_audio_channels)]
+    pub audio_channels: u8,
     /// Offer clients a virtual microphone: while a client sends its
     /// microphone (`teleport client --mic`), applications here can record it
     /// from the "Teleport Microphone" input (PipeWire; audio.md).
@@ -212,6 +217,10 @@ pub struct Options {
     /// Allow explicit text clipboard send/fetch requests from the paired client.
     #[arg(long)]
     pub clipboard: bool,
+    /// Offer a system-wide virtual pen to clients with keyboard/mouse
+    /// control. Requires write access to /dev/uinput.
+    #[arg(long)]
+    pub pen: bool,
     /// Open one-time code enrollment on TCP at the same port for five minutes.
     #[arg(long)]
     pub pair: bool,
@@ -362,6 +371,21 @@ pub struct HardwareFormats {
 }
 
 pub async fn run(mut options: Options) -> Result<()> {
+    if options.source == "window" {
+        ensure!(
+            options.audio_source.is_none()
+                && !options.clipboard
+                && !options.pen
+                && !options.microphone
+                && !options.allow_ssh_agent
+                && !options.allow_suspend
+                && !options.wake_relay
+                && !options.unlock_on_system_login
+                && !options.lock_on_last_disconnect
+                && options.privacy_mode == PrivacyMode::Off,
+            "--source window is view-only and incompatible with desktop audio, clipboard, pen, microphone, agent forwarding, power, session controls or privacy mode"
+        );
+    }
     if let Some(path) = &options.events_file {
         crate::events::open(path)?;
     }
@@ -451,11 +475,11 @@ pub async fn run(mut options: Options) -> Result<()> {
         options.wake_relay,
         options.allow_suspend,
     );
-    let test_source = options.source == "test";
+    let disable_session_control = matches!(options.source.as_str(), "window" | "test");
     let (wake, secure_attention) = tokio::task::spawn_blocking(move || {
         (
             crate::wake::host::info(&listen, wake_relay, suspend),
-            !test_source && crate::session_lock::available(),
+            !disable_session_control && crate::session_lock::available(),
         )
     })
     .await?;
@@ -474,7 +498,7 @@ pub async fn run(mut options: Options) -> Result<()> {
             crate::docs::page("wake-and-unattended.md")
         );
     }
-    options.wake = Some(wake);
+    options.wake = (options.source != "window").then_some(wake);
     options.secure_attention = secure_attention;
     // The session engine owns the capture while sessions run; it is back
     // here whenever serve() returns.
@@ -823,6 +847,7 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
                 if let Some(capture) = idle.as_mut()
                     && capture.portal_closed()
                 {
+                    ensure!(!capture.window_only(), "window sharing ended");
                     restore_capture(capture).await;
                 }
                 continue;
@@ -1254,12 +1279,16 @@ async fn engine_run(
 /// not (the displays may have been off). Failures are logged; the session then
 /// reports the capture error to the client.
 async fn restore_capture(capture: &mut Capture) {
+    if capture.window_only() {
+        return;
+    }
     for attempt in 1..=5 {
         if !capture.is_lost() {
             return;
         }
         match capture.reopen().await {
             Ok(()) => tracing::info!("desktop portal session recreated before the next client"),
+            Err(error) if crate::capture::portal_cancelled(&error) => return,
             Err(error) => {
                 tracing::warn!(
                     attempt,
@@ -1295,7 +1324,10 @@ async fn reopen_capture(capture: &mut Capture) -> Result<()> {
         attempt += 1;
         match capture.reopen().await {
             Ok(()) => return Ok(()),
-            Err(error) if attempt < PORTAL_REOPEN_ATTEMPTS => {
+            Err(error)
+                if attempt < PORTAL_REOPEN_ATTEMPTS
+                    && !crate::capture::portal_cancelled(&error) =>
+            {
                 tracing::warn!(
                     attempt,
                     error = format!("{error:#}"),
@@ -1380,6 +1412,7 @@ struct Shared {
     monitors: Vec<moq_net::track::Producer>,
     /// Desktop audio in the first session's format and bitrate.
     audio: Option<(protocol::AudioSettings, moq_net::track::Producer)>,
+    surround: Option<moq_net::track::Producer>,
 }
 
 /// What a session's client declared (`Event::ClientFeatures`).
@@ -1437,6 +1470,7 @@ enum Screen {
 /// Every session on the desktop, keyboard/mouse arbitration and the
 /// session policy (docs/guests.md).
 struct Members {
+    window_only: bool,
     sessions: BTreeMap<crate::guests::SessionId, Session>,
     /// Join order: the stream leader is the first owner, else the first
     /// session.
@@ -1458,8 +1492,9 @@ struct Members {
 }
 
 impl Members {
-    fn new(policy: crate::guests::Policy) -> Self {
+    fn new(policy: crate::guests::Policy, window_only: bool) -> Self {
         Self {
+            window_only,
             sessions: BTreeMap::new(),
             order: Vec::new(),
             arbiter: crate::guests::Arbiter::default(),
@@ -1470,6 +1505,14 @@ impl Members {
             primary: None,
             stream_audio: None,
         }
+    }
+
+    fn current_role(&self, member: &Member) -> Option<crate::access::SessionRole> {
+        let mut role = member.current_role()?;
+        if self.window_only {
+            role.permissions = Default::default();
+        }
+        Some(role)
     }
 
     fn leader(&self) -> Option<crate::guests::SessionId> {
@@ -1566,6 +1609,8 @@ impl Members {
         };
         desktop.ssh_agent = info.ssh_agent && session.ssh_agent;
         desktop.clipboard = info.clipboard && session.role.permissions.clipboard;
+        desktop.pen =
+            info.pen && (session.role.is_owner() || session.role.permissions.keyboard_mouse);
         if !session.role.is_owner() {
             // Xbox pads only (`crate::guests::guest_pad`).
             desktop.gamepad_types.clear();
@@ -1647,8 +1692,21 @@ impl Members {
     /// Whether `from` may send `event` now: permissions, keyboard/mouse
     /// control and stream leadership, decided here before anything is
     /// injected or changed.
-    fn screen(&mut self, from: crate::guests::SessionId, event: &Event, now: Instant) -> Screen {
+    fn screen(
+        &mut self,
+        from: crate::guests::SessionId,
+        event: &Event,
+        now: Instant,
+        capture: &Capture,
+    ) -> Screen {
         use crate::guests::{Admission, Need, need};
+        // An unavailable tablet must never take control from another session.
+        if matches!(event, Event::Pen(_)) && !capture.pen_available() {
+            return Screen::Drop;
+        }
+        if self.window_only && !crate::window_share::permits(event) {
+            return Screen::Drop;
+        }
         let Some(session) = self.sessions.get(&from) else {
             // Left (or removed) while this was queued.
             return Screen::Drop;
@@ -1966,7 +2024,7 @@ impl Members {
         let Some(session) = self.sessions.get(&id) else {
             return false;
         };
-        match session.member.current_role() {
+        match self.current_role(&session.member) {
             Some(role) if role == session.role => true,
             _ => {
                 self.refresh(capture).await;
@@ -1983,7 +2041,7 @@ impl Members {
             let Some(session) = self.sessions.get(&id) else {
                 continue;
             };
-            let Some(role) = session.member.current_role() else {
+            let Some(role) = self.current_role(&session.member) else {
                 revoked.push(id);
                 continue;
             };
@@ -2161,7 +2219,7 @@ impl Members {
         if self.sessions.len() >= self.policy.max_sessions {
             return refuse(member, "the host's session limit is reached");
         }
-        let Some(role) = member.current_role() else {
+        let Some(role) = self.current_role(&member) else {
             return refuse(member, "device access revoked");
         };
         if member.needs_owner && !self.sessions.values().any(|s| s.role.is_owner()) {
@@ -2228,6 +2286,13 @@ impl Members {
                         idle.push(track);
                     }
                 }
+            }
+            if let (Some((settings, _)), Some(surround)) = (&shared.audio, &shared.surround) {
+                let track = broadcast.create_track(settings.format.surround_track(), None)?;
+                tasks.push(AbortOnDrop(tokio::spawn(forward_track(
+                    surround.clone(),
+                    track,
+                ))));
             }
             Ok((idle, tasks, metadata, updates))
         })
@@ -2340,6 +2405,9 @@ async fn run_session(
             anyhow::bail!("device access revoked");
         }
     };
+    if capture.window_only() {
+        first.role.permissions = Default::default();
+    }
     // A trusted guest let in because an owner was there: not alone.
     if first.needs_owner {
         first.close();
@@ -2369,6 +2437,9 @@ async fn run_session(
     // Each client opts in again; a new session starts with the pointer in video.
     capture.local_cursor = false;
     capture.select_monitor(capture.active_monitor).await?;
+    if options.pen {
+        capture.start_pen();
+    }
     // Announced only once every track below exists (see `desktop_broadcast`).
     let mut broadcast = first
         .outgoing
@@ -2388,8 +2459,7 @@ async fn run_session(
     // Likewise for the per-monitor tracks, which clients may subscribe to
     // before they send anything; one more for a virtual monitor the client
     // may add.
-    let monitor_slots =
-        (capture.monitors.len() + usize::from(capture.virtual_monitors_available())).min(64);
+    let monitor_slots = capture.monitor_slots();
     let mut monitor_codec_tracks = Vec::new();
     for codec in protocol::VideoCodec::ALL {
         let mut tracks = Vec::new();
@@ -2419,7 +2489,11 @@ async fn run_session(
     let mut audio_tracks = Vec::new();
     if options.audio_source.is_some() {
         for format in [protocol::AudioFormat::Opus, protocol::AudioFormat::Pcm] {
-            audio_tracks.push((format, broadcast.create_track(format.track(), None)?));
+            audio_tracks.push((
+                format,
+                broadcast.create_track(format.track(), None)?,
+                broadcast.create_track(format.surround_track(), None)?,
+            ));
         }
     }
     broadcast.set_route(moq_net::broadcast::Route::announced())?;
@@ -2483,7 +2557,7 @@ async fn run_session(
         deferred: Default::default(),
     };
     let (departures_sender, mut departures) = tokio::sync::mpsc::unbounded_channel();
-    let mut members = Members::new(hub.policy.clone());
+    let mut members = Members::new(hub.policy.clone(), capture.window_only());
     {
         let pointer_order = Arc::new(Mutex::new(PointerOrder::default()));
         // A task of its own, so input keeps arriving while the session loop
@@ -2560,6 +2634,8 @@ async fn run_session(
     let mut audio_settings = protocol::AudioSettings {
         format: protocol::AudioFormat::Opus,
         bitrate: options.audio_bitrate,
+        // Before SelectCodec or without a layout request, always send stereo.
+        channels: 2,
     };
     let chosen_by_client = match first_event {
         Ok(Some((
@@ -2632,21 +2708,25 @@ async fn run_session(
         .find_map(|(codec, tracks)| (codec == options.codec).then_some(tracks))
         .context("no monitor tracks for the session codec")?;
     // Desktop audio in the first session's format and bitrate; later
-    // sessions forward this one track (docs/guests.md).
-    let audio_track = match options.audio_source {
-        Some(_) => Some(
-            audio_tracks
-                .into_iter()
-                .find_map(|(format, track)| (format == audio_settings.format).then_some(track))
-                .context("no track for the session audio format")?,
-        ),
-        None => None,
+    // sessions receive the same track and a stereo mix when applicable.
+    let (audio_track, surround) = if options.audio_source.is_some() {
+        let (_, stereo, surround) = audio_tracks
+            .into_iter()
+            .find(|(format, _, _)| *format == audio_settings.format)
+            .context("no track for the session audio format")?;
+        (
+            Some(stereo),
+            (audio_settings.channels > 2).then_some(surround),
+        )
+    } else {
+        (None, None)
     };
     let shared = Shared {
         codec: options.codec,
         video: video.clone(),
         monitors: monitor_tracks.clone(),
         audio: audio_track.clone().map(|track| (audio_settings, track)),
+        surround: surround.clone(),
     };
     members.stream_audio = shared.audio.as_ref().map(|(settings, _)| *settings);
     let started = start_encoder(
@@ -2689,7 +2769,12 @@ async fn run_session(
     let audio = match (options.audio_source.as_deref(), audio_track) {
         (Some(source), Some(track)) => {
             tracing::info!(audio = audio_settings.label(), "session desktop audio");
-            Some(crate::audio::capture(source, audio_settings, track)?)
+            Some(crate::audio::capture(
+                source,
+                audio_settings,
+                track,
+                surround,
+            )?)
         }
         _ => None,
     };
@@ -2751,6 +2836,7 @@ async fn run_session(
     let mut privacy: Option<crate::privacy::Privacy> = None;
     let mut privacy_check = Instant::now();
     let mut monitors_check = Instant::now();
+    let mut x11_check = Instant::now();
     // Capture changes waiting for a full restart (privacy, virtual resize).
     let mut display_change = (options.privacy_mode == PrivacyMode::Always
         && options.privacy_available)
@@ -2856,7 +2942,8 @@ async fn run_session(
                     while let Err(error) = capture.set_cursor_metadata(local).await {
                         attempt += 1;
                         ensure!(
-                            attempt < PORTAL_REOPEN_ATTEMPTS,
+                            attempt < PORTAL_REOPEN_ATTEMPTS
+                                && !crate::capture::portal_cancelled(&error),
                             error.context("changing the portal cursor mode")
                         );
                         tracing::warn!(
@@ -2990,16 +3077,18 @@ async fn run_session(
         }
         if portal_lost {
             portal_lost = false;
-            let now = Instant::now();
-            portal_recoveries.retain(|at| now.duration_since(*at) < Duration::from_secs(60));
-            ensure!(
-                portal_recoveries.len() < MAX_PORTAL_RECOVERIES_PER_MINUTE,
-                "desktop portal session keeps failing; check the compositor and reconnect"
-            );
-            portal_recoveries.push(now);
-            tracing::warn!(
-                "desktop portal session lost (displays changed or session revoked); recreating it"
-            );
+            if capture.is_portal() {
+                let now = Instant::now();
+                portal_recoveries.retain(|at| now.duration_since(*at) < Duration::from_secs(60));
+                ensure!(
+                    portal_recoveries.len() < MAX_PORTAL_RECOVERIES_PER_MINUTE,
+                    "desktop portal session keeps failing; check the compositor and reconnect"
+                );
+                portal_recoveries.push(now);
+                tracing::warn!(
+                    "desktop portal session lost (displays changed or session revoked); recreating it"
+                );
+            }
             capture.release_all().await;
             // Stop the dead PipeWire stream before opening the new session.
             while_starting(retire(pipeline), &mut events, capture, &mut members).await?;
@@ -3023,7 +3112,10 @@ async fn run_session(
                 attempt += 1;
                 match capture.reopen().await {
                     Ok(()) => break,
-                    Err(error) if attempt < PORTAL_REOPEN_ATTEMPTS => {
+                    Err(error)
+                        if attempt < PORTAL_REOPEN_ATTEMPTS
+                            && !crate::capture::portal_cancelled(&error) =>
+                    {
                         tracing::warn!(
                             attempt,
                             error = format!("{error:#}"),
@@ -3037,6 +3129,11 @@ async fn run_session(
                 }
             }
             rates.restore(options);
+            if let Some(display) = &client_display {
+                let choice = negotiate_stream(display, capture);
+                (options.width, options.fps, options.bitrate) =
+                    (choice.width, choice.fps, choice.bitrate);
+            }
             video_start_group = video_barrier(&video)?;
             let info = desktop(options, capture, video_start_group)?;
             pipeline = while_starting(
@@ -3071,7 +3168,7 @@ async fn run_session(
             if capture.fallback_virtual() {
                 monitors_check = Instant::now() + Duration::from_secs(55);
             }
-            tracing::info!("desktop portal session recreated");
+            tracing::info!(source = capture.name, "display capture recreated");
         }
         tokio::select! {
             result = crate::ssh_agent::closed(&mut ssh_agent) => {
@@ -3296,6 +3393,7 @@ async fn run_session(
                 }
             },
             _ = check.tick() => {
+                ensure!(!capture.window_only() || !capture.is_lost(), "window sharing ended");
                 // The compositor closed the portal session (e.g. monitors
                 // woke from power saving): recreate it before input fails.
                 if capture.is_portal() && capture.is_lost() {
@@ -3305,10 +3403,18 @@ async fn run_session(
                 if let Err(error) = pipeline.error() {
                     // On Wayland a capture failure is usually the portal stream
                     // going away with its outputs; try a fresh session first.
-                    ensure!(capture.is_portal(), error);
+                    ensure!(capture.is_portal() || capture.x11_layout_changed(), error);
                     tracing::warn!(error = format!("{error:#}"), "capture pipeline failed");
                     portal_lost = true;
                     continue;
+                }
+                if x11_check.elapsed() >= Duration::from_secs(2) {
+                    x11_check = Instant::now();
+                    if capture.x11_layout_changed() {
+                        tracing::info!("X11 display layout changed, restarting capture");
+                        portal_lost = true;
+                        continue;
+                    }
                 }
                 // A CPU pipeline can report caps after the initial display
                 // request. Retry until the source has negotiated its size.
@@ -3477,7 +3583,7 @@ async fn run_session(
                 {
                     continue;
                 }
-                let release = match members.screen(from, &event, Instant::now()) {
+                let release = match members.screen(from, &event, Instant::now(), capture) {
                     Screen::Drop => continue,
                     Screen::Pass { release } => release,
                 };
@@ -3500,7 +3606,7 @@ async fn run_session(
                             members.to(from, update)?;
                             continue;
                         }
-                        if monitor_streams.len() >= 4 || index >= monitor_tracks.len() {
+                        if monitor_streams.len() >= 4 || index >= monitor_tracks.len() || index >= capture.monitors.len() {
                             members.to(from, Update::MonitorStreamStopped { index, reason: "Monitor unavailable or four additional streams already active".into(), requested: false })?;
                             continue;
                         }
@@ -4142,7 +4248,7 @@ fn desktop_for_monitor(
         ((width as u64 * monitor.height as u64 / monitor.width as u64) as u32 / 2 * 2).max(2);
     protocol::validate_video_size(width, height)?;
     Ok(Desktop {
-        multimonitor: true,
+        multimonitor: !capture.window_only(),
         ssh_agent: options.allow_ssh_agent,
         dynamic_range: options.dynamic_range,
         codec: options.codec,
@@ -4163,8 +4269,9 @@ fn desktop_for_monitor(
         bitrate: options.bitrate,
         video_start_group,
         keyframe_requests: true,
-        pointer_datagrams: true,
-        relative_pointer: true,
+        pointer_datagrams: !capture.window_only(),
+        pen: capture.pen_available(),
+        relative_pointer: !capture.window_only(),
         local_cursor: capture.supports_local_cursor(),
         gamepads: capture.gamepads_available(),
         gamepad_types: capture.gamepad_types(),
@@ -4186,7 +4293,7 @@ fn desktop_for_monitor(
         ten_bit_selection: offers_format(options, &options.hardware_formats.ten_bit),
         hardware_ten_bit: options.hardware_formats.ten_bit.clone(),
         ten_bit: options.ten_bit,
-        extra_mouse_buttons: true,
+        extra_mouse_buttons: !capture.window_only(),
         smooth_scroll: capture.smooth_scroll(),
         encoder_presets: true,
         encoder_preset: options.encoder_preset,
@@ -4201,9 +4308,11 @@ fn desktop_for_monitor(
         privacy_active: capture.privacy(),
         microphone: false,
         audio_options: true,
+        audio_surround: true,
         audio_settings: protocol::AudioSettings {
             format: options.audio_format,
             bitrate: options.audio_bitrate,
+            channels: options.audio_channels,
         },
         // Session-wide offers are in the session's own `Desktop`
         // (`Members::customize`); an auxiliary monitor's, which may go to a
@@ -4478,7 +4587,7 @@ async fn while_starting<T: Send + 'static>(
                         if !members.recheck(from, capture).await {
                             continue;
                         }
-                        let release = match members.screen(from, &event, Instant::now()) {
+                        let release = match members.screen(from, &event, Instant::now(), capture) {
                             Screen::Drop => continue,
                             Screen::Pass { release } => release,
                         };
@@ -4689,7 +4798,7 @@ impl SessionMicrophone {
             receive: AbortOnDrop(tokio::spawn(crate::audio::receive(
                 track,
                 source,
-                protocol::AudioFormat::Opus,
+                protocol::AudioSettings::default(),
             ))),
             player,
             virtual_mic,

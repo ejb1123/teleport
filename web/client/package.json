@@ -1,7 +1,7 @@
 {
   "name": "@teleport/web",
   "version": "0.1.0",
-  "description": "Open a Teleport remote desktop session in the browser (view only): WebTransport, end-to-end encryption in WebAssembly, WebCodecs.",
+  "description": "Open a Teleport remote desktop session in the browser with optional controls and stereo playback.",
   "license": "MIT",
   "type": "module",
   "private": true,

@@ -1,6 +1,9 @@
 //! Additional independently decoded remote monitors on local fullscreen displays.
 use super::*;
 use std::{ptr::NonNull, sync::Arc};
+#[path = "display_layout.rs"]
+mod layout;
+pub(super) use layout::Layout;
 
 struct Texture(NonNull<sdl2::sys::SDL_Texture>);
 impl Drop for Texture {
@@ -17,6 +20,7 @@ struct Screen {
     zero_copy: Option<ZeroCopy>,
     canvas: sdl2::render::Canvas<sdl2::video::Window>,
     local: i32,
+    local_name: String,
     remote: usize,
     desktop: Option<Desktop>,
     chrome: crate::fullscreen::Chrome,
@@ -36,7 +40,10 @@ struct Screen {
     buttons: u32,
 }
 
-pub(super) struct Displays {
+pub(super) struct Displays<'a> {
+    layout: &'a mut Layout,
+    rebuild: Option<Instant>,
+    host_changed: bool,
     screens: Vec<Screen>,
     remote: moq_net::broadcast::Consumer,
     options: Options,
@@ -49,15 +56,19 @@ pub(super) struct Displays {
     events: mpsc::Sender<Event>,
 }
 
-impl Displays {
+impl<'a> Displays<'a> {
     /// `desktop` is the session's (its codec is the one in use).
     pub fn new(
         remote: moq_net::broadcast::Consumer,
         options: &Options,
         desktop: &Desktop,
         events: mpsc::Sender<Event>,
+        layout: &'a mut Layout,
     ) -> Self {
         Self {
+            layout,
+            rebuild: None,
+            host_changed: false,
             screens: Vec::new(),
             remote,
             options: options.clone(),
@@ -69,6 +80,66 @@ impl Displays {
     }
     pub fn active(&self) -> bool {
         !self.screens.is_empty()
+    }
+    pub fn wanted(&self) -> bool {
+        self.layout.all
+    }
+
+    pub fn reconnect(
+        &mut self,
+        video: &sdl2::VideoSubsystem,
+        primary: &mut sdl2::video::Window,
+    ) -> Result<()> {
+        let names = layout::local_names(video)?;
+        let local = names
+            .iter()
+            .find(|(_, name)| self.layout.primary_local.as_ref() == Some(name))
+            .map(|(i, _)| *i)
+            .unwrap_or(primary.display_index().map_err(anyhow::Error::msg)?);
+        crate::fullscreen::enter(primary, video, local)?;
+        // Let any saved primary monitor request receive its acknowledgement
+        // before assigning the remaining local displays.
+        self.schedule();
+        Ok(())
+    }
+
+    pub fn remember_primary(&mut self, desktop: &Desktop) {
+        self.layout
+            .remember(None, &desktop.monitors, desktop.active_monitor);
+    }
+
+    pub fn remote_change(&mut self, old: &Desktop, next: &Desktop) {
+        let changed = old
+            .monitors
+            .iter()
+            .map(|m| (&m.name, m.virtual_display))
+            .ne(next.monitors.iter().map(|m| (&m.name, m.virtual_display)));
+        if changed || self.host_changed || old.active_monitor != next.active_monitor {
+            self.host_changed = false;
+            self.schedule();
+        }
+    }
+
+    fn schedule(&mut self) {
+        if self.wanted() {
+            self.close_screens();
+            self.rebuild = Some(Instant::now() + Duration::from_millis(500));
+        }
+    }
+
+    pub fn rebuild_if_due(
+        &mut self,
+        video: &sdl2::VideoSubsystem,
+        primary: &sdl2::video::Window,
+        desktop: &Desktop,
+        runtime: &Runtime,
+    ) -> Result<()> {
+        if self.rebuild.is_some_and(|when| Instant::now() >= when) {
+            self.rebuild = None;
+            let local = primary.display_index().map_err(anyhow::Error::msg)?;
+            self.start(video, local, desktop, runtime)?;
+        }
+        Ok(())
     }
     pub fn owns_keyboard_focus(&self, primary: &sdl2::video::Window) -> bool {
         self.focused_window(primary).is_some()
@@ -115,6 +186,7 @@ impl Displays {
         }
     }
     pub fn stopped(&mut self, index: usize, reason: String) {
+        self.host_changed |= reason == "Host display changed";
         for screen in &mut self.screens {
             if screen.remote == index {
                 if screen.error.is_none() {
@@ -184,6 +256,15 @@ impl Displays {
         Ok(())
     }
     pub fn stop(&mut self) {
+        self.layout.all = false;
+        self.rebuild = None;
+        self.close_screens();
+    }
+
+    fn close_screens(&mut self) {
+        if self.screens.is_empty() {
+            return;
+        }
         for screen in &mut self.screens {
             let _ =
                 screen
@@ -191,9 +272,11 @@ impl Displays {
                     .send_scroll(&self.events, screen.remote, screen.wheel.reset());
         }
         let _ = self.events.try_send(Event::ReleaseAll);
-        for screen in self.screens.drain(..) {
+        let indices: std::collections::BTreeSet<_> =
+            self.screens.drain(..).map(|s| s.remote).collect();
+        for index in indices {
             let _ = self.events.try_send(Event::MonitorStream {
-                index: screen.remote,
+                index,
                 enabled: false,
             });
         }
@@ -205,18 +288,21 @@ impl Displays {
         desktop: &Desktop,
         runtime: &Runtime,
     ) -> Result<()> {
-        self.stop();
+        self.close_screens();
+        self.rebuild = None;
         ensure!(
             desktop.multimonitor,
             "host does not support independent monitor streams"
         );
-        let monitors: Vec<_> = (0..desktop.monitors.len())
-            .filter(|i| *i != desktop.active_monitor)
-            .collect();
-        for (local, remote) in (0..video.num_video_displays().map_err(anyhow::Error::msg)?)
-            .filter(|i| *i != primary)
-            .zip(monitors)
-            .take(4)
+        self.layout.all = true;
+        let locals = layout::local_names(video)?;
+        self.layout.primary_local = locals
+            .iter()
+            .find(|(i, _)| *i == primary)
+            .map(|(_, name)| name.clone());
+        for (local, local_name, remote) in
+            self.layout
+                .mappings(&locals, primary, desktop.active_monitor, &desktop.monitors)
         {
             let window = video
                 .window("Teleport - Additional Display", 1280, 720)
@@ -239,6 +325,7 @@ impl Displays {
                 zero_copy: None,
                 canvas,
                 local,
+                local_name,
                 remote,
                 desktop: None,
                 chrome,
@@ -321,7 +408,7 @@ impl Displays {
             return Ok(false);
         }
         if matches!(event, SdlEvent::Display { .. }) {
-            self.stop();
+            self.schedule();
             return Ok(false);
         }
         let Some(id) = event.get_window_id() else {
@@ -392,7 +479,7 @@ impl Displays {
                 .scroll_queue
                 .send_scroll(&self.events, screen.remote, screen.wheel.reset())?;
             send(&self.events, Event::ReleaseAll)?;
-            if x < 260 && desktop.monitors.len() > 1 && screen.ready {
+            if x < 260 && desktop.monitors.len() > 1 && (screen.ready || screen.error.is_some()) {
                 let old = screen.remote;
                 let mappings: Vec<_> = self.screens.iter().map(|s| s.remote).collect();
                 let shared = mapping_shared(&mappings, position);
@@ -409,6 +496,8 @@ impl Displays {
                     }
                     screen.remote = next;
                     screen.start(&self.remote, &self.options, &self.events, runtime, desktop)?;
+                    self.layout
+                        .remember(Some(&screen.local_name), &desktop.monitors, next);
                 }
             } else if x >= 260 {
                 self.stop();
@@ -535,7 +624,7 @@ impl Displays {
             .iter()
             .any(|screen| screen.canvas.window().display_index().is_err())
         {
-            self.stop();
+            self.schedule();
             return Ok(());
         }
         let mut failed = Vec::new();
@@ -588,9 +677,9 @@ impl ScrollQueue {
     }
 }
 
-impl Drop for Displays {
+impl Drop for Displays<'_> {
     fn drop(&mut self) {
-        self.stop();
+        self.close_screens();
     }
 }
 
@@ -674,9 +763,7 @@ impl Screen {
         #[cfg(not(target_os = "linux"))]
         let (pipeline, source, image) = uploaded()?;
         self.presenter = if native {
-            Some(crate::hdr_present::HdrPresenter::new_sdr(
-                self.canvas.window(),
-            )?)
+            sdr_presenter(self.canvas.window(), &pipeline)?
         } else if desktop.dynamic_range == protocol::DynamicRange::Hdr10 {
             Some(crate::hdr_present::HdrPresenter::new(self.canvas.window())?)
         } else {
@@ -719,6 +806,7 @@ impl Screen {
         let frame = self.image.as_ref().and_then(|i| i.lock().unwrap().take());
         let mut new_frame = false;
         if let Some(frame) = frame
+            && (frame.surface.is_none() || self.presenter.is_some())
             && self.desktop.as_ref().is_some_and(|d| {
                 video_generation_matches(d.video_start_group, frame.video_group)
                     && frame.width == d.width
@@ -734,6 +822,9 @@ impl Screen {
             new_frame = true;
             self.size = (frame.width, frame.height);
             self.ready = frame.surface.is_none() && frame.hdr.is_none() && frame.gpu.is_none();
+            if self.ready {
+                self.presenter = None;
+            }
             #[cfg(target_os = "linux")]
             if frame.gpu.is_none() {
                 self.zero_copy = None;
@@ -936,7 +1027,19 @@ impl Screen {
                 .collect();
             self.canvas.present();
             let outcome = if let Some(surface) = &frame.surface {
-                presenter.present_surface(surface, dest, &overlays, window)?
+                match presenter.present_surface(surface, dest, &overlays, window) {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        fallback_from_metal(
+                            self.pipeline.as_ref().context("missing monitor decoder")?,
+                            error,
+                        )?;
+                        self.presenter = None;
+                        self.frame = None;
+                        self.ready = false;
+                        return self.startup.check(false, Instant::now());
+                    }
+                }
             } else {
                 let hdr = frame.hdr.as_ref().context("native planes missing")?;
                 presenter.present(

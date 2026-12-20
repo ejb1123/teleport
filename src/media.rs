@@ -96,7 +96,6 @@ impl Drop for Pipeline {
     }
 }
 impl Pipeline {
-    #[cfg(target_os = "linux")]
     pub fn download_gpu_frames(&self) -> Result<()> {
         let state = ffmpeg_media::state(&self.0).context("missing direct video decoder")?;
         state.download_gpu_frames();
@@ -780,6 +779,18 @@ pub fn encoder(
     Ok(pipeline)
 }
 
+/// Metal holds this owner until command completion, including after a
+/// decoder reset or a resolution change.
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+pub enum NativeSurface {
+    Sample(gst::Sample),
+    VideoToolbox(Arc<crate::ffmpeg::GpuFrame>),
+}
+
+#[cfg(not(target_os = "macos"))]
+pub type NativeSurface = gst::Sample;
+
 pub struct Image {
     pub decoded_at: Instant,
     /// Host stamps and receive/decode times, when the host sent them.
@@ -793,8 +804,8 @@ pub struct Image {
     pub hdr: Option<HdrImage>,
     pub nv12: Option<Nv12Image>,
     /// Native decoder surface retained without mapping its video planes.
-    pub surface: Option<gst::Sample>,
-    /// Decoded CUDA frame for zero-copy presentation (never downloaded).
+    pub surface: Option<NativeSurface>,
+    /// Decoded CUDA or VA-API frame for GL presentation.
     pub gpu: Option<crate::ffmpeg::GpuFrame>,
 }
 
@@ -1182,6 +1193,8 @@ pub fn decoder_with_stats_presentation(
                 if native_surface {
                     // Keep the decoder buffer (and its CVPixelBuffer owner) alive.
                     // Never VideoFrame-map, lock, convert or copy these pixels.
+                    #[cfg(target_os = "macos")]
+                    let sample = NativeSurface::Sample(sample);
                     let (video_group, latency) = stats.decoded_with_latency(key);
                     let mut latest = latest.lock().unwrap();
                     if latest.is_some() {

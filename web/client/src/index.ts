@@ -1,5 +1,5 @@
 /**
- * `@teleport/web`: open a Teleport session in the browser (view only).
+ * `@teleport/web`: open a Teleport session in the browser (view only by default).
  *
  *   const session = await openSession(canvas, { redeemUrl, onState });
  *   session.close();
@@ -18,6 +18,8 @@ import init, { ClientKey, TicketSession, namespace, random_hex } from "../wasm/t
 import { base64url, hexBytes } from "./b64.js";
 import { H264Decoder } from "./h264.js";
 import { type GroupWriter, InputWriter } from "./input.js";
+import { type Access, allowed, bindControls, ticketAllowsInput } from "./controls.js";
+import { DesktopAudio, type SoundFormat } from "./audio.js";
 
 export type State = "connecting" | "live" | "ended" | "error";
 
@@ -30,6 +32,10 @@ export interface Options {
   relayUrl?: string;
   /** Called with each decoded frame's size (tests, stats). */
   onFrame?: (width: number, height: number) => void;
+  /** Update local controls when the host changes permissions or a viewer yields control. */
+  onInputChange?: (available: boolean, enabled: boolean) => void;
+  /** A playback error leaves the video session open. */
+  onAudioError?: (error: unknown) => void;
 }
 
 export interface Session {
@@ -39,6 +45,17 @@ export interface Session {
   readonly frames: number;
   /** The host's display name from the grant. */
   readonly name: string;
+  readonly canControl: boolean;
+  readonly inputEnabled: boolean;
+  /** Enable from a button click after the first frame, or disable at any time. */
+  setInputEnabled(enabled: boolean): void;
+  /** Open a local soft-keyboard field from a user gesture. */
+  showKeyboard(): void;
+  readonly audioAvailable: boolean;
+  readonly audioEnabled: boolean;
+  readonly audioFrames: number;
+  /** Enable from a button click or mute at any time. */
+  setAudioEnabled(enabled: boolean): Promise<void>;
 }
 
 interface Grant {
@@ -50,6 +67,40 @@ interface Grant {
 
 const HANDSHAKE_TIMEOUT_MS = 15_000;
 const HEARTBEAT_MS = 500;
+
+function requireGesture() {
+  if (!navigator.userActivation?.isActive || document.hidden) {
+    throw new Error("Enable this feature with a click or tap in the active tab");
+  }
+}
+
+// A shared native stream can include the optional 28-byte timing header.
+function videoPayload(data: Uint8Array): Uint8Array {
+  return data.length >= 28 && data[0] === 84 && data[1] === 80 && data[2] === 84 && data[3] === 49
+    ? data.subarray(28) : data;
+}
+
+// MoQ prioritizes ordered groups but QUIC streams may still arrive out of
+// order. Process every authenticated control update, including revocations.
+async function followAccess(track: Moq.Track.Subscriber, open: (group: number, bytes: Uint8Array) => Uint8Array,
+    change: (access?: Access) => void): Promise<void> {
+  const pending = new Map<number, Moq.Group.Consumer>();
+  for (let next = 0; ; next++) {
+    while (!pending.has(next)) {
+      const group = pending.size ? await timeout(track.recvGroup(), 3000, "waiting for a missing update") : await track.recvGroup();
+      if (!group || group.sequence < next || group.sequence > next + 16 || pending.has(group.sequence)) {
+        throw new Error("host permission updates interrupted");
+      }
+      pending.set(group.sequence, group);
+    }
+    const frame = await timeout(pending.get(next)!.readFrame(), 3000, "reading a host update");
+    pending.delete(next);
+    if (!frame) throw new Error("missing host update");
+    const update = JSON.parse(new TextDecoder().decode(open(next, frame.payload)));
+    if (update.type === "access") change(update.access);
+    if (update.type === "desktop") change(update.desktop?.access);
+  }
+}
 
 let wasmReady: Promise<unknown> | undefined;
 
@@ -142,11 +193,17 @@ export async function openSession(canvas: HTMLCanvasElement, options: Options): 
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   let closed = false;
   let frames = 0;
+  let bindings: ReturnType<typeof bindControls> | undefined;
+  let sound: DesktopAudio | undefined;
   const keep: { close(): void }[] = [];
   const close = (state: State = "ended", detail?: string) => {
     if (closed) return;
     closed = true;
     if (heartbeat) clearInterval(heartbeat);
+    bindings?.close();
+    bindings = undefined;
+    sound?.close();
+    sound = undefined;
     for (const item of keep) {
       try {
         item.close();
@@ -191,7 +248,7 @@ export async function openSession(canvas: HTMLCanvasElement, options: Options): 
     keep.push(publishMessage(conn, `${sid}/confirm`, confirmation));
 
     // Our controls: the host subscribes to `input` (and may ask for others,
-    // which a view-only client does not have).
+    // which this browser client does not publish).
     const controls = new Moq.Broadcast.Producer();
     const inputTrack = controls.createTrack("input", { ordered: true } as Partial<Moq.Track.Info>);
     conn.publish(Moq.Path.from(`${sid}/controls`), controls);
@@ -200,7 +257,7 @@ export async function openSession(canvas: HTMLCanvasElement, options: Options): 
       for (;;) {
         const request = await controls.requested();
         if (!request) return;
-        request.reject(new Error("not published by a view-only client"));
+        request.reject(new Error("not published by the browser client"));
       }
     })();
     const input = new InputWriter(
@@ -227,6 +284,31 @@ export async function openSession(canvas: HTMLCanvasElement, options: Options): 
     if (info.version !== 2) throw new Error("incompatible Teleport host version");
     if (info.codec_selection && !info.shared_stream) input.sendAlone({ type: "select_codec", codec: "h264" });
     else if (info.codec !== "h264") throw new Error("the host streams a codec this client does not decode");
+    const eligible = info.guests === true && ticketAllowsInput(grant.ticket);
+    let permitted = eligible && allowed(info.access);
+    const canControl = () => !closed && frames > 0 && permitted;
+    const notify = () => {
+      try { options.onInputChange?.(canControl(), !!bindings); } catch { /* Page callback. */ }
+    };
+    const disable = () => {
+      const current = bindings;
+      bindings = undefined;
+      current?.close();
+      notify();
+    };
+    if (eligible) {
+      const updates = desktop.subscribe("updates", { startGroup: 0, ordered: true, priority: 3 });
+      keep.push(updates);
+      void followAccess(updates, (n, data) => session.open("updates", BigInt(n), data), access => {
+        if (closed) return;
+        permitted = allowed(access);
+        if (!permitted) disable();
+        else notify();
+      }).catch(error => close("error", String(error)));
+      input.send({ type: "client_features", guests: true, frame_timing: info.frame_timing === true });
+    }
+    const format: SoundFormat = info.shared_stream && info.audio_settings?.format === "pcm" ? "pcm" : "opus";
+    const audioAvailable = info.audio === true;
     input.send({ type: "ping" });
     heartbeat = setInterval(() => {
       try {
@@ -255,7 +337,10 @@ export async function openSession(canvas: HTMLCanvasElement, options: Options): 
         context.drawImage(frame, 0, 0);
         frames += 1;
         options.onFrame?.(frame.displayWidth, frame.displayHeight);
-        if (frames === 1) report("live");
+        if (frames === 1) {
+          notify();
+          report("live");
+        }
       } finally {
         frame.close();
       }
@@ -280,7 +365,7 @@ export async function openSession(canvas: HTMLCanvasElement, options: Options): 
             } catch {
               continue; // not ours: never decoded
             }
-            await decoder.decode(plain, frame.timestamp.value * 1000);
+            await decoder.decode(videoPayload(plain), frame.timestamp.value * 1000);
           }
         }
       } catch (error) {
@@ -301,6 +386,49 @@ export async function openSession(canvas: HTMLCanvasElement, options: Options): 
         return frames;
       },
       name: grant.name ?? "",
+      get canControl() { return canControl(); },
+      get inputEnabled() { return !!bindings; },
+      setInputEnabled(enabled) {
+        if (!enabled) return disable();
+        if (!canControl()) throw new Error("This session does not have keyboard and mouse control");
+        requireGesture();
+        if (bindings) return;
+        bindings = bindControls(canvas, info, event => {
+          try { input.send(event); } catch (error) { close("error", String(error)); }
+        }, disable);
+        notify();
+      },
+      showKeyboard() {
+        if (!canControl() || !bindings) throw new Error("Enable keyboard and mouse control first");
+        requireGesture();
+        bindings.showKeyboard();
+      },
+      get audioAvailable() { return !closed && audioAvailable; },
+      get audioEnabled() { return !!sound; },
+      get audioFrames() { return sound?.frames ?? 0; },
+      async setAudioEnabled(enabled) {
+        if (!enabled) {
+          sound?.close();
+          sound = undefined;
+          return;
+        }
+        if (closed || !audioAvailable) throw new Error("The host is not sharing audio");
+        requireGesture();
+        if (sound) return;
+        const player = sound = new DesktopAudio();
+        const failed = (error: unknown) => {
+          if (sound !== player) return;
+          sound = undefined;
+          player.close();
+          try { options.onAudioError?.(error); } catch { /* Page callback. */ }
+        };
+        try {
+          await player.start(format, desktop, (n, data) => session.open(format, BigInt(n), data), failed);
+        } catch (error) {
+          failed(error);
+          throw error;
+        }
+      },
     };
   } catch (error) {
     close("error", String((error as Error)?.message ?? error));

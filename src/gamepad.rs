@@ -39,8 +39,8 @@ use std::{
 const UINPUT_PATH: &str = "/dev/uinput";
 
 const EV_SYN: u16 = 0x00;
-const EV_KEY: u16 = 0x01;
-const EV_ABS: u16 = 0x03;
+pub(crate) const EV_KEY: u16 = 0x01;
+pub(crate) const EV_ABS: u16 = 0x03;
 const EV_FF: u16 = 0x15;
 /// Kernel requests read from the uinput fd: force-feedback upload and erase.
 const EV_UINPUT: u16 = 0x0101;
@@ -95,11 +95,11 @@ pub struct RawEvent {
     pub value: i32,
 }
 
-const fn raw(kind: u16, code: u16, value: i32) -> RawEvent {
+pub(crate) const fn raw(kind: u16, code: u16, value: i32) -> RawEvent {
     RawEvent { kind, code, value }
 }
 
-const SYN: RawEvent = raw(EV_SYN, SYN_REPORT, 0);
+pub(crate) const SYN: RawEvent = raw(EV_SYN, SYN_REPORT, 0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
@@ -353,6 +353,7 @@ const UI_SET_EVBIT: u64 = ioc(IOC_WRITE, 100, size_of::<libc::c_int>());
 const UI_SET_KEYBIT: u64 = ioc(IOC_WRITE, 101, size_of::<libc::c_int>());
 const UI_SET_ABSBIT: u64 = ioc(IOC_WRITE, 103, size_of::<libc::c_int>());
 const UI_SET_FFBIT: u64 = ioc(IOC_WRITE, 107, size_of::<libc::c_int>());
+const UI_SET_PROPBIT: u64 = ioc(IOC_WRITE, 110, size_of::<libc::c_int>());
 const UI_BEGIN_FF_UPLOAD: u64 = ioc(
     IOC_READ | IOC_WRITE,
     200,
@@ -371,17 +372,37 @@ const fn ui_get_sysname(len: usize) -> u64 {
 }
 
 /// A created `/dev/uinput` device; dropping it destroys the device.
-pub struct UinputPad {
+pub struct UinputDevice {
     file: std::fs::File,
 }
 
-impl UinputPad {
+impl UinputDevice {
     /// `force_feedback` offers `FF_RUMBLE`; the owner must then serve the
     /// kernel's requests ([`serve_force_feedback`]).
     pub fn create(slot: u8, force_feedback: bool) -> Result<Self> {
+        Self::create_device(
+            &format!("Teleport X-Box 360 pad {}", slot + 1),
+            (0x045e, 0x028e),
+            &KEYS,
+            AXES.map(|(code, min, max, fuzz, flat)| (code, min, max, fuzz, flat, 0)),
+            force_feedback,
+            false,
+        )
+    }
+
+    /// Configure a host-defined virtual input device. Capabilities and
+    /// device identity are fixed by the host, never chosen by a client.
+    pub(crate) fn create_device(
+        name: &str,
+        id: (u16, u16),
+        keys: &[u16],
+        axes: impl IntoIterator<Item = (u16, i32, i32, i32, i32, i32)>,
+        force_feedback: bool,
+        direct: bool,
+    ) -> Result<Self> {
         use std::os::unix::fs::OpenOptionsExt;
         let file = std::fs::OpenOptions::new()
-            .read(true)
+            .read(force_feedback)
             .write(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open(UINPUT_PATH)
@@ -404,10 +425,13 @@ impl UinputPad {
         };
         control(UI_SET_EVBIT, EV_KEY.into(), "enable keys")?;
         control(UI_SET_EVBIT, EV_ABS.into(), "enable axes")?;
-        for code in KEYS {
+        if direct {
+            control(UI_SET_PROPBIT, 1, "enable direct input")?; // INPUT_PROP_DIRECT
+        }
+        for &code in keys {
             control(UI_SET_KEYBIT, code.into(), "enable button")?;
         }
-        for (code, minimum, maximum, fuzz, flat) in AXES {
+        for (code, minimum, maximum, fuzz, flat, resolution) in axes {
             control(UI_SET_ABSBIT, code.into(), "enable axis")?;
             let mut setup: libc::uinput_abs_setup = unsafe { std::mem::zeroed() };
             setup.code = code;
@@ -415,6 +439,7 @@ impl UinputPad {
             setup.absinfo.maximum = maximum;
             setup.absinfo.fuzz = fuzz;
             setup.absinfo.flat = flat;
+            setup.absinfo.resolution = resolution;
             let pointer = &setup as *const libc::uinput_abs_setup;
             control(UI_ABS_SETUP, pointer as libc::c_ulong, "axis setup")?;
         }
@@ -425,10 +450,8 @@ impl UinputPad {
             setup.ff_effects_max = FF_EFFECTS;
         }
         setup.id.bustype = 0x03; // BUS_USB
-        setup.id.vendor = 0x045e;
-        setup.id.product = 0x028e;
+        (setup.id.vendor, setup.id.product) = id;
         setup.id.version = 0x0110;
-        let name = format!("Teleport X-Box 360 pad {}", slot + 1);
         for (target, byte) in setup.name.iter_mut().zip(name.bytes()) {
             *target = byte as libc::c_char;
         }
@@ -458,7 +481,7 @@ impl UinputPad {
         }
         self.file
             .write_all(&bytes)
-            .context("writing virtual gamepad events")
+            .context("writing virtual input events")
     }
 
     /// Kernel name (`inputN`) of the created device, under /sys/devices/virtual/input.
@@ -482,7 +505,7 @@ impl UinputPad {
     }
 }
 
-impl Drop for UinputPad {
+impl Drop for UinputDevice {
     fn drop(&mut self) {
         // Closing the fd also destroys it; destroy explicitly to be prompt.
         unsafe { libc::ioctl(self.file.as_raw_fd(), UI_DEV_DESTROY as _) };
@@ -635,13 +658,13 @@ fn serve_force_feedback(
 }
 
 enum Device {
-    Uinput(UinputPad),
+    Uinput(UinputDevice),
     Uhid(uhid::UhidPad),
 }
 
 #[cfg(test)]
 impl Device {
-    /// Kernel name of a uinput pad (see [`UinputPad::sysname`]).
+    /// Kernel name of a uinput pad (see [`UinputDevice::sysname`]).
     fn sysname(&self) -> Result<String> {
         match self {
             Self::Uinput(device) => device.sysname(),
@@ -839,7 +862,7 @@ impl Gamepads {
                 }
             }
         }
-        let device = UinputPad::create(pad, rumble)?;
+        let device = UinputDevice::create(pad, rumble)?;
         if rumble && let Some(sender) = feedback.sender {
             let stop = Arc::new(AtomicBool::new(false));
             let (file, flag) = (device.file.try_clone()?, stop.clone());
