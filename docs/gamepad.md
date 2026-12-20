@@ -27,6 +27,37 @@ pair [supported Xbox controllers](https://support.apple.com/en-us/111101)
 in Bluetooth settings. Selecting Xbox mode changes what the host sees.
 It does not pair the physical controller with a USB receiver.
 
+## Xbox Wireless Adapter on macOS
+
+The original Xbox Elite (1698) has no Bluetooth. Its Microsoft USB receiver
+can feed Teleport through the optional [xow-mac driver](https://github.com/aberguecio/xow-mac).
+This is a per-user input path for a native Teleport session. It does not
+create a system-wide gamepad, install a kernel extension or require changes
+to macOS security settings. The receiver path supports buttons, sticks,
+D-pad and triggers. It does not return rumble to the controller.
+
+1. Install the Xcode command line tools, Homebrew, `libusb` and `cabextract`.
+2. Review and run `tools/macos-xbox-adapter.sh install` as your login user.
+   The installer fetches a pinned GPL-2.0 xow-mac source tree, downloads
+   Microsoft's firmware from Windows Update and checks the firmware digest
+   before building the driver. The firmware is subject to
+   [Microsoft's terms](https://www.microsoft.com/en-us/legal/terms-of-use).
+   Neither driver nor firmware is bundled in Teleport.
+3. Plug in the adapter. Press its pairing button or run
+   `tools/macos-xbox-adapter.sh pair`, then hold the controller's sync
+   button until the Xbox light flashes. Open a session and move a stick.
+   The first input report also attaches a previously paired controller.
+
+The login agent `local.teleport.xow-mac` waits for the receiver. Its log,
+driver sources and private PadLink socket are in
+`~/.local/share/teleport-xow`. Only one session at a time owns this socket.
+The session uses SDL virtual controllers, so the same forwarding toggle
+and button remaps apply. To pause or resume the agent use
+`tools/macos-xbox-adapter.sh stop` or `tools/macos-xbox-adapter.sh start`.
+To uninstall, stop the agent, then remove its plist from
+`~/Library/LaunchAgents/local.teleport.xow-mac.plist` and the driver
+directory. Leave the Teleport pairing files in place.
+
 ## Supported controllers
 
 - The client reads controllers through SDL2's GameController API. Any

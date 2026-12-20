@@ -40,6 +40,9 @@ mod controllers;
 mod multi_display;
 #[path = "stream_settings.rs"]
 pub mod stream_settings;
+#[cfg(target_os = "macos")]
+#[path = "xow.rs"]
+mod xow;
 
 #[derive(Args, Clone)]
 pub struct Options {
@@ -2633,6 +2636,11 @@ fn run_session(
     tracing::info!(presentation, "session presentation sync");
     // Dropped with the session: the host removes its pads when it ends.
     let mut controllers = controllers::Controllers::new(&sdl, options.gamepad_type);
+    #[cfg(target_os = "macos")]
+    let mut receiver = controllers
+        .available()
+        .then(xow::Bridge::installed)
+        .flatten();
     let mut graphics_name =
         graphics_renderer(&video).unwrap_or_else(|| "Not exposed by this backend".into());
     tracing::info!(graphics = %graphics_name, "local graphics device");
@@ -3099,6 +3107,10 @@ fn run_session(
         let can_forward = controllers.available() && gamepads.any();
         let mut motion = None;
         let mut relative = (0_i32, 0_i32);
+        #[cfg(target_os = "macos")]
+        if let Some(receiver) = &mut receiver {
+            receiver.poll();
+        }
         for mut event in event_pump.poll_iter() {
             if matches!(event, SdlEvent::User { type_, .. } if type_ == WAKE_EVENT.load(Ordering::Relaxed))
             {
