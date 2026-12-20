@@ -17,10 +17,10 @@ different intervals. No head-to-head result is available.
 
 | Area | Verified progress | Still to prove or build |
 |---|---|---|
-| High ping and video quality | No 240→60 FPS switches in the [24 retests](parsec-ping-retest.csv). All [20 network scenarios](parsec-network-results.csv) passed their checks. | The 5 Mbps startup still reached 1.23 s p95 capture-to-ready. Measure moving text and detail over a real WAN. |
+| High ping and video quality | No 240→60 FPS switches in the [24 retests](parsec-ping-retest.csv). All [20 network scenarios](parsec-network-results.csv) passed their checks. | The startup retest reduced 5 Mbps queueing. Very narrow links still stall. Measure moving text and detail over a real WAN. |
 | Input to display | A synthetic flash test saw 26.9/52.8 ms median/p95 click-to-frame across 25 presses. The [camera analyzer](click-to-photon.md) has synthetic fixture tests. | Film real input and display scanout on both products. |
-| Windows host and client | The [x64 viewer](windows.md) passed 212 checks under Wine, including two explicitly run tests. | Windows hardware streaming, GPU drivers and hosting. Wine rejected the QUIC socket options. |
-| macOS hosting | The Mac client builds separately from the Linux host. | Host capture, permissions, streaming and control on a physical Mac. |
+| Windows host and client | The [Windows preview](windows.md) passed 218 checks under Wine, including GDI capture, H.264 encode and decode. The host is view-only. | Native networking, GPU drivers and host input. Wine rejected the QUIC socket options. |
+| macOS hosting | A [view-only host preview](../README.md#view-only-host-preview) shares the primary screen. The shared host protocol passed a Linux synthetic stream test. | Screen Recording consent, capture and streaming on a physical Mac. Remote input is unavailable. |
 | Mac GPU rendering | Optional [VideoToolbox to Metal](hdr-presentation.md) path for supported SDR, with direct FFmpeg fallback to SDL. | Verify IOSurface import and frame pacing on a Mac. |
 | AMD acceleration | Per-device VA-API probing, explicit device selection and a strict AMD check. Intel and NVIDIA passed hardware checks. | A physical AMD encode, decode and presentation run. |
 | Android | The [installable web app](../web/client/README.md) passed Chromium phone and tablet checks with a live host and relay. | Physical Android playback, mobile keyboards and native packaging. |
@@ -38,7 +38,7 @@ different intervals. No head-to-head result is available.
 | --- | --- | --- |
 | 1 | **High-RTT startup.** At 40–60 ms of simulated ping, some 1080p240 sessions switched to 60 FPS with and without inline inspection. The source stayed at 1080p. | Repeat cold starts on abundant bandwidth, then on a constrained link. Check that a short startup queue cannot trigger a sustained downgrade and genuine congestion still reduces the rate. |
 | 2 | **Real image quality and input latency.** Offscreen benchmarks exclude display scanout, physical input and a separate network. The simple pattern compresses easily. | Run Teleport and Parsec on the same displays and network. Use the closest available host configurations, document OS differences and compare scrolling text, fast games and click-to-photon p50/p95. Include jitter, loss and relay routes. |
-| 3 | **Platform coverage.** Teleport hosts on Linux and has native Linux and macOS clients. The [Windows x64 preview](windows.md) has passed client tests under Wine. [Parsec](https://parsec.app/downloads) also supports Windows and macOS hosting and native Android viewing. | Install the Windows client on a clean physical machine. Verify pairing, hardware decode, input, sound and reconnect against a Linux host before listing it as supported. Windows and macOS hosting remain open. |
+| 3 | **Platform coverage.** Linux offers full hosting. Windows and macOS offer one-viewer H.264 host previews. The [Windows x64 preview](windows.md) has passed tests under Wine. [Parsec](https://parsec.app/downloads) also supports Windows and macOS hosting and native Android viewing. | Install the Windows client on a clean physical machine. Verify pairing, hardware decode, input, sound and reconnect against a Linux host before listing it as supported. Windows and Mac hosts still need audio, remote input, persistent accounts and native acceptance tests. |
 | 4 | **GPU offload.** Linux now [probes VA-API devices individually](ffmpeg.md#amd-and-multi-gpu-hosts) and supports pinning a render node. On macOS, `TELEPORT_MAC_GPU_VIDEO=1` enables experimental [VideoToolbox-to-Metal presentation](../src/client.rs) with direct FFmpeg for 8-bit 4:2:0 SDR. The default path can still copy frames through CPU memory. | Run `tools/check-gpu.sh amd` on AMD hardware. On a Mac, compare CPU use, frame age and scrolling with Metal on and off. Verify fallback on a failed surface, VRR and mixed-DPI reconnects. Hardware AV1 encoding still needs a supporting device. |
 | 5 | **Displays.** [Paired desktops remember monitor choices](multi-monitor.md). The client rebuilds windows after local hotplug and restores multi-display fullscreen on reconnect. X11 hosts poll RandR. Wayland follows the outputs authorized when the portal session reopens. KDE still allows one extra Teleport virtual monitor alongside physical outputs. | Dock and undock real Linux and Mac clients during a drag. Reorder monitors, cancel a portal request and reconnect with a missing display. Confirm pointer targeting and aggregate bitrate. Independent quality controls per display and more [virtual displays](https://support.parsec.app/hc/en-us/articles/32381733729044-Multiple-Monitors-and-Virtual-Displays) remain open. |
 | 6 | **Browser and pen input.** The [browser client](../web/client/README.md) starts muted and view-only. Authorized users can enable keyboard, mouse and touch controls and play stereo desktop audio. Compatible Linux hosts with `--pen` can receive stylus pressure and tilt. The virtual tablet acts across the desktop. | Test permission revocation while a key or stylus is down, two-finger scrolling on mobile, and audio recovery on actual browsers. Check physical tablets in drawing applications. Pen rotation, general mobile text entry and microphone forwarding remain gaps. |
@@ -94,6 +94,25 @@ Concurrent builds on this machine affected scheduling during the retest.
 Some lower-RTT runs were slower than the original sample, so these runs
 establish the absence of the observed downgrade in this sample, without
 establishing a general latency or throughput improvement.
+
+### Narrow-link startup
+
+The 20-profile run predates a subsequent startup change. A passing FPS
+check on the 5 Mbps link masked a 1.23 s p95 capture-to-ready delay.
+With the same 16 Mbps target, a paired baseline measured 1,436.8 ms p95,
+and the new startup probe measured 63.6 ms at 30 FPS with zero freezes.
+The final part of the run used 3.35 Mbps instead of 3.82 Mbps, so lower
+latency came with reduced link use. These are separate software-encoder
+trials from the 240 FPS GPU tests. At 1.2 Mbps, the new trial still
+had 17 freezes and a 1,099 ms longest gap. It stepped down to 960 pixels
+wide and delivered 24.6 FPS. That profile needs further work.
+
+When an adaptive x264 or NVENC session has at least twice the initial
+bitrate budget available in its requested target, the encoder starts
+lower. It can grow on clear feedback without waiting for a queue to form.
+The initial target for the 1080p240 GPU tests bypasses this probe. Retests
+at 40, 50 and 60 ms delivered 233.2, 235.4 and 234.7 FPS respectively,
+without a resolution or refresh change.
 
 ### Already implemented or deliberate
 
