@@ -17,6 +17,7 @@ pub(super) enum Control {
     Audio,
     Stats,
     Keyboard,
+    Mouse,
     Displays,
     Send,
     Get,
@@ -27,16 +28,17 @@ pub(super) enum Control {
 }
 use Control::*;
 
-const BUTTONS: [(Control, i32, u32); 12] = [
+const BUTTONS: [(Control, i32, u32); 13] = [
     (Monitor, 202, 92),
     (ActualSize, 155, 38),
     (Audio, 296, 32),
     (Stats, 328, 32),
-    (Keyboard, 366, 32),
-    (Displays, 398, 32),
-    (Send, 430, 32),
-    (Get, 462, 32),
-    (Fullscreen, 494, 32),
+    (Keyboard, 366, 27),
+    (Mouse, 393, 27),
+    (Displays, 420, 27),
+    (Send, 447, 27),
+    (Get, 474, 27),
+    (Fullscreen, 501, 27),
     (Reconnect, 532, 32),
     (Disconnect, 564, 32),
     (Hide, 596, 32),
@@ -79,6 +81,8 @@ pub(super) struct State {
     pub muted: bool,
     pub stats: bool,
     pub keyboard: bool,
+    pub mouse_locked: bool,
+    pub can_lock: bool,
     pub displays: bool,
     pub clipboard: bool,
     pub fullscreen: bool,
@@ -93,8 +97,11 @@ impl State {
             Audio if self.muted => "Unmute audio",
             Audio => "Mute audio",
             Stats => "Cycle streaming statistics (F8)",
-            Keyboard if self.keyboard => "Release keyboard (Ctrl+Alt+K)",
-            Keyboard => "Bind keyboard to this session (Ctrl+Alt+K)",
+            Mouse if !self.can_lock => "Host does not support mouse lock",
+            Mouse if self.mouse_locked => super::shortcut!("Release mouse", "M"),
+            Mouse => super::shortcut!("Lock mouse for games", "M"),
+            Keyboard if self.keyboard => super::shortcut!("Release keyboard", "K"),
+            Keyboard => super::shortcut!("Bind keyboard to this session", "K"),
             Displays if self.displays => "Use one local display",
             Displays => "Use all local displays",
             Send => "Send local clipboard text to the remote desktop",
@@ -102,7 +109,7 @@ impl State {
             Fullscreen if self.fullscreen => "Leave fullscreen",
             Fullscreen => "Enter fullscreen",
             Reconnect => "Reconnect to this desktop",
-            Disconnect => "Disconnect (Ctrl+Alt+Q)",
+            Disconnect => super::shortcut!("Disconnect", "Q"),
             Hide => "Hide controls. Move to the top center to show them again.",
         })
     }
@@ -172,12 +179,14 @@ impl State {
             let enabled = match control {
                 Monitor => self.can_switch,
                 Audio => self.audio,
+                Mouse => self.can_lock,
                 Send | Get => self.clipboard,
                 _ => true,
             };
             let selected = match control {
                 ActualSize => self.pixel_perfect,
                 Keyboard => self.keyboard,
+                Mouse => self.mouse_locked,
                 Displays => self.displays,
                 Stats => self.stats,
                 Fullscreen => self.fullscreen,
@@ -274,6 +283,22 @@ fn icon(
             }
         }
         Stats => line(&[(0, 8), (4, 8), (6, 1), (10, 15), (12, 8), (16, 8)])?,
+        Mouse => {
+            line(&[
+                (8, 0),
+                (12, 1),
+                (14, 5),
+                (14, 11),
+                (12, 15),
+                (8, 16),
+                (4, 15),
+                (2, 11),
+                (2, 5),
+                (4, 1),
+                (8, 0),
+            ])?;
+            line(&[(8, 3), (8, 6)])?;
+        }
         Keyboard => {
             line(&[(0, 3), (16, 3), (16, 13), (0, 13), (0, 3)])?;
             for y in [6, 8] {

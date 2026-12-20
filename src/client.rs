@@ -18,6 +18,18 @@ use std::{
 };
 use tokio::{runtime::Runtime, sync::mpsc};
 
+// SDL reports Option as Alt on macOS. Label the physical client keys.
+macro_rules! shortcut {
+    ($action:literal, $key:literal) => {
+        if cfg!(target_os = "macos") {
+            concat!($action, " (Control+Option+", $key, ")")
+        } else {
+            concat!($action, " (Ctrl+Alt+", $key, ")")
+        }
+    };
+}
+use shortcut;
+
 #[path = "client_toolbar.rs"]
 mod toolbar;
 use crate::fullscreen::reveal_rect;
@@ -109,10 +121,10 @@ pub struct Options {
     #[arg(long)]
     pub embedded_cursor: bool,
     /// Relative mouse (pointer lock) for games: `auto` locks while the host
-    /// hides its pointer (needs a local cursor; Ctrl+Alt+M releases until
-    /// the pointer reappears), `always` whenever a session window has focus,
-    /// `never` only by Ctrl+Alt+M.
-    #[arg(long, value_enum, default_value_t = RelativeMouse::Auto)]
+    /// hides its pointer (needs a local cursor), `always` whenever a session window has focus,
+    /// `never` only by the toolbar or shortcut.
+    #[arg(long, value_enum, default_value_t = RelativeMouse::Auto,
+        long_help = format!("Auto locks when the host hides its cursor. Always locks on focus. In never mode, lock manually. Use the toolbar or {}.", shortcut!("toggle mouse lock", "M")))]
     pub relative_mouse: RelativeMouse,
     /// Trackpad scrolling speed (0.1-10): host pixels per local scroll unit
     /// are ten times this. Mouse wheels always scroll whole notches.
@@ -2721,6 +2733,9 @@ fn run_session(
     let mut pointer_lock = PointerLock::default();
     // Host cursor shapes (X11 hosts); dropped before the video subsystem.
     let mut remote_cursor = RemoteCursor::default();
+    // Relative mode hides the OS cursor. Composite the host pointer instead.
+    let mut cursor_image = None;
+    let mut cursor_texture = None;
     // Automatic pointer lock (`--relative-mouse`) and where the host pointer
     // is (`Update::CursorPosition`), to put the local one there on release.
     let mut auto_lock = AutoLock::new(options.relative_mouse);
@@ -2806,9 +2821,19 @@ fn run_session(
                 redraw = true;
             }
         }
+        let toolbar_pointer = if pointer_lock.active() {
+            locked_point(
+                cursor_image.as_ref(),
+                host_pointer,
+                desktop.active_monitor,
+                chrome.rect(canvas.window().size(), size),
+            )
+        } else {
+            pointer_here.then_some((mouse.x(), mouse.y()))
+        };
         redraw |= chrome.update(
             canvas.window().size().0,
-            pointer_here.then_some((mouse.x(), mouse.y())),
+            toolbar_pointer,
             pointer_here && (mouse.left() || mouse.middle() || mouse.right()),
         );
         // Auxiliary monitor windows are all video; the primary has a toolbar.
@@ -2842,12 +2867,7 @@ fn run_session(
                 }
                 notice = "Mouse released: the host pointer is back".into();
             } else if pointer_lock.set(true) {
-                notice = if options.relative_mouse == RelativeMouse::Always {
-                    "Relative mouse \u{2014} Ctrl+Alt+M releases"
-                } else {
-                    "Mouse locked: the host hid its pointer \u{2014} Ctrl+Alt+M releases"
-                }
-                .into();
+                notice = lock_notice(options.relative_mouse == RelativeMouse::Auto);
             } else {
                 // Do not retry every frame on a display without relative mode.
                 auto_lock.released_by_user();
@@ -3027,8 +3047,16 @@ fn run_session(
                 Update::Cursor { cursor } => {
                     auto_lock.host_cursor(cursor.is_none());
                     remote_cursor.set_shape(cursor.as_ref());
+                    cursor_image = cursor.filter(|image| image.validate().is_ok());
+                    cursor_texture = None;
                 }
-                Update::CursorPosition { monitor, x, y } => host_pointer = Some((monitor, x, y)),
+                Update::CursorPosition { monitor, x, y } => {
+                    host_pointer = Some((monitor, x, y));
+                    // KWin can send positions before the first bitmap.
+                    if cursor_image.is_none() && !auto_lock.host_hidden {
+                        cursor_image = Some(fallback_pointer());
+                    }
+                }
                 Update::Rumble {
                     pad,
                     low,
@@ -3155,17 +3183,8 @@ fn run_session(
                     }
                     Action::PointerLock => {
                         motion = None;
-                        notice = if pointer_lock.active() {
-                            pointer_lock.set(false);
-                            auto_lock.released_by_user();
-                            "Mouse released".into()
-                        } else if !desktop.relative_pointer {
-                            "Host does not support mouse lock; update the host".into()
-                        } else if pointer_lock.set(true) {
-                            "Mouse locked for games \u{2014} Ctrl+Alt+M releases".into()
-                        } else {
-                            "Mouse lock unavailable on this display".into()
-                        };
+                        relative = (0, 0);
+                        notice = pointer_lock.toggle(&mut auto_lock, desktop.relative_pointer);
                     }
                     Action::Microphone => {
                         notice = match &microphone {
@@ -3272,6 +3291,7 @@ fn run_session(
             if let SdlEvent::MouseMotion {
                 x, y, mousestate, ..
             } = event
+                && !pointer_lock.active()
             {
                 redraw |= chrome.update(
                     canvas.window().size().0,
@@ -3293,7 +3313,17 @@ fn run_session(
             if let SdlEvent::MouseButtonDown {
                 mouse_btn, x, y, ..
             } = event
-                && !pointer_lock.active()
+                && let Some((x, y)) = (if pointer_lock.active() {
+                    // Never act on SDL's frozen pre-lock position.
+                    locked_point(
+                        cursor_image.as_ref(),
+                        host_pointer,
+                        desktop.active_monitor,
+                        chrome.rect(canvas.window().size(), size),
+                    )
+                } else {
+                    Some((x, y))
+                })
                 && chrome.blocks_pointer(x, y, canvas.window().size().0)
             {
                 if !local_buttons.contains(&mouse_btn) {
@@ -3305,12 +3335,17 @@ fn run_session(
                 {
                     continue;
                 }
+                // Do not forward a toolbar click or disconnect on a delayed position.
+                let control = toolbar::hit(x, y, canvas.window().size().0);
+                if pointer_lock.active() && control != Some(Control::Mouse) {
+                    notice = shortcut!("Release mouse to use controls", "M").into();
+                    continue;
+                }
                 // Toolbar is local UI. Release held modifiers before actions.
                 motion = None;
                 scroll_queue.send(&events, wheel.reset())?;
                 controllers.release_all();
                 send(&events, Event::ReleaseAll)?;
-                let control = toolbar::hit(x, y, canvas.window().size().0);
                 if control == Some(Control::Keyboard) {
                     notice = toggle_keyboard_capture(
                         &mut keyboard_capture,
@@ -3440,6 +3475,10 @@ fn run_session(
                     Some(Control::Disconnect) => break 'running,
                     Some(Control::Stats) => {
                         stats_page = (stats_page + 1) % (crate::overlay::STATS_PAGES + 1)
+                    }
+                    Some(Control::Mouse) => {
+                        relative = (0, 0);
+                        notice = pointer_lock.toggle(&mut auto_lock, desktop.relative_pointer);
                     }
                     Some(Control::Hide) => chrome.hide(),
                     _ => (),
@@ -4342,7 +4381,16 @@ fn run_session(
             layers.push("toolbar");
             let mouse = event_pump.mouse_state();
             let state = toolbar::State {
-                hover: if pointer_here && !pointer_lock.active() {
+                hover: if pointer_lock.active() {
+                    locked_point(
+                        cursor_image.as_ref(),
+                        host_pointer,
+                        desktop.active_monitor,
+                        chrome.rect(window_size, size),
+                    )
+                    .and_then(|(x, y)| toolbar::hit(x, y, window_size.0))
+                    .filter(|control| *control == Control::Mouse)
+                } else if pointer_here {
                     toolbar::hit(mouse.x(), mouse.y(), window_size.0)
                 } else {
                     None
@@ -4354,6 +4402,8 @@ fn run_session(
                 muted,
                 stats: stats_page != 0,
                 keyboard: keyboard_capture.active(),
+                mouse_locked: pointer_lock.active(),
+                can_lock: desktop.relative_pointer,
                 displays: displays.wanted(),
                 clipboard: clipboard_enabled(options, &desktop, access),
                 fullscreen: chrome.fullscreen(),
@@ -4392,7 +4442,7 @@ fn run_session(
             toast_text = format!("SSH AGENT SHARED   {toast_text}");
         }
         if keyboard_capture.active() {
-            toast_text = format!("Ctrl+Alt+K releases keys   {toast_text}");
+            toast_text = format!("{}   {toast_text}", shortcut!("Release keyboard", "K"));
         }
         // Overlays, laid out so none covers another (src/overlay.rs).
         let shown = warnings.visible(Instant::now());
@@ -4561,6 +4611,42 @@ fn run_session(
         }
         let (stats_panel, warning_panel, guest_rect, toast_rect) =
             (placed.stats, placed.warnings, placed.guests, placed.toast);
+        let mut metal_cursor = None;
+        if pointer_lock.active()
+            && let Some(image) = cursor_image.as_ref()
+            && let Some((x, y)) = locked_point(
+                Some(image),
+                host_pointer,
+                desktop.active_monitor,
+                chrome.rect(window_size, size),
+            )
+        {
+            let w = u32::from(image.width);
+            let h = u32::from(image.height);
+            let rect = Rect::new(x - i32::from(image.hot_x), y - i32::from(image.hot_y), w, h);
+            if hdr_presenter.is_some() && hdr_frame.is_some() {
+                metal_cursor = Some(crate::hdr_present::Overlay {
+                    rect: text_pixel_rect(rect, window_size, output_size),
+                    width: w,
+                    height: h,
+                    stride: w as usize * 4,
+                    rgba: &image.rgba,
+                });
+            } else {
+                if cursor_texture.is_none() {
+                    let mut texture =
+                        creator.create_texture_static(PixelFormatEnum::RGBA32, w, h)?;
+                    texture.update(None, &image.rgba, w as usize * 4)?;
+                    texture.set_blend_mode(sdl2::render::BlendMode::Blend);
+                    cursor_texture = Some(texture);
+                }
+                if let Some(texture) = &cursor_texture {
+                    canvas
+                        .copy(texture, None, rect)
+                        .map_err(anyhow::Error::msg)?;
+                }
+            }
+        }
         if snapshot_request.window {
             snapshot_request.window = false;
             notice = match save_window_snapshot(&mut canvas) {
@@ -4605,7 +4691,11 @@ fn run_session(
                 {
                     ui.push(read_hdr_overlay(&mut canvas, panel, window_size)?);
                 }
-                let overlays: Vec<_> = ui.iter().map(HdrOverlayPixels::overlay).collect();
+                let overlays: Vec<_> = ui
+                    .iter()
+                    .map(HdrOverlayPixels::overlay)
+                    .chain(metal_cursor)
+                    .collect();
                 canvas.present();
                 if let Some(surface) = &frame.surface {
                     presenter.present_surface(surface, destination, &overlays, output_size)
@@ -5252,7 +5342,11 @@ fn toggle_keyboard_capture(
         capture.release();
         "Keyboard released locally".into()
     } else if window.is_some_and(|window| capture.bind(window)) {
-        "Keyboard capture requested; Ctrl+Alt+K releases, Ctrl+Alt+Q disconnects".into()
+        format!(
+            "{} · {}",
+            shortcut!("Release keyboard", "K"),
+            shortcut!("Disconnect", "Q")
+        )
     } else {
         "Keyboard capture unavailable on this window/backend".into()
     }
@@ -5491,7 +5585,30 @@ struct PointerLock {
     active: bool,
 }
 
+fn lock_notice(hidden: bool) -> String {
+    let reason = if hidden {
+        "Host hid its pointer"
+    } else {
+        "Mouse locked"
+    };
+    format!("{reason} — {}", shortcut!("Release mouse", "M"))
+}
+
 impl PointerLock {
+    fn toggle(&mut self, auto: &mut AutoLock, supported: bool) -> String {
+        if self.active() {
+            self.set(false);
+            auto.released_by_user();
+            "Mouse released".into()
+        } else if !supported {
+            "Host does not support mouse lock".into()
+        } else if self.set(true) {
+            lock_notice(false)
+        } else {
+            "Mouse lock unavailable on this display".into()
+        }
+    }
+
     fn active(&self) -> bool {
         self.active
     }
@@ -5529,7 +5646,7 @@ pub enum RelativeMouse {
     Auto,
     /// Whenever a session window has focus (Parsec's "Always Relative").
     Always,
-    /// Only by Ctrl+Alt+M.
+    /// Only by the toolbar or shortcut.
     Never,
 }
 
@@ -5585,7 +5702,7 @@ impl AutoLock {
     /// Ctrl+Alt+M while locked: an automatic lock stays off until the next
     /// trigger.
     fn released_by_user(&mut self) {
-        if self.engaged {
+        if self.engaged || self.wanted(true, true) {
             self.suppressed = true;
         }
         self.engaged = false;
@@ -5625,9 +5742,11 @@ impl AutoLock {
 
     fn state(&self, locked: bool) -> &'static str {
         match (locked, self.engaged, self.suppressed) {
-            (true, true, _) if self.mode == RelativeMouse::Always => "locked (always)",
-            (true, true, _) => "locked (host pointer hidden)",
-            (true, false, _) => "locked (Ctrl+Alt+M)",
+            (true, true, _) if self.mode == RelativeMouse::Always => {
+                shortcut!("locked: always", "M")
+            }
+            (true, true, _) => shortcut!("locked: host pointer hidden", "M"),
+            (true, false, _) => shortcut!("locked", "M"),
             (false, _, true) => "released by user",
             (false, _, false) if self.mode == RelativeMouse::Auto && self.host_hidden => {
                 "waiting (focus video)"
@@ -5737,6 +5856,52 @@ impl Drop for RemoteCursor {
             self.stale = true;
             self.apply(false, false);
         }
+    }
+}
+
+// Position and hit testing must use the same letterboxed video rectangle.
+fn locked_point(
+    image: Option<&protocol::CursorImage>,
+    position: Option<(usize, f64, f64)>,
+    active: usize,
+    video: Rect,
+) -> Option<(i32, i32)> {
+    image?;
+    let (monitor, x, y) = position?;
+    if monitor != active || !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+        return None;
+    }
+    let offset =
+        |v: f64, length: u32| (v * f64::from(length)).floor().min(f64::from(length - 1)) as i32;
+    Some((
+        video.x() + offset(x, video.width()),
+        video.y() + offset(y, video.height()),
+    ))
+}
+
+fn fallback_pointer() -> protocol::CursorImage {
+    // Small high-contrast pointer until a portal sends its first shape.
+    let mut rgba = vec![0; 12 * 16 * 4];
+    for y in 0..16 {
+        for x in 0..=y.min(11) {
+            if y > 11 && x > 15 - y {
+                continue;
+            }
+            let i = (y * 12 + x) * 4;
+            let shade = if x == 0 || x == y || y == 11 && x >= 4 || x + y == 15 && y > 11 {
+                0
+            } else {
+                255
+            };
+            rgba[i..i + 4].copy_from_slice(&[shade, shade, shade, 255]);
+        }
+    }
+    protocol::CursorImage {
+        width: 12,
+        height: 16,
+        hot_x: 0,
+        hot_y: 0,
+        rgba,
     }
 }
 
@@ -5961,6 +6126,38 @@ mod tests {
     }
 
     #[test]
+    fn locked_pointer_respects_visibility_monitor_and_letterboxing() {
+        let image = fallback_pointer();
+        image.validate().unwrap();
+        let video = Rect::new(15, 40, 800, 600);
+        let point = Some((1, 0.5, 1.0));
+        assert_eq!(
+            locked_point(Some(&image), point, 1, video),
+            Some((415, 639))
+        );
+        assert_eq!(locked_point(None, point, 1, video), None);
+        assert_eq!(locked_point(Some(&image), None, 1, video), None);
+        assert_eq!(locked_point(Some(&image), point, 0, video), None);
+    }
+
+    #[test]
+    fn mouse_release_label_names_client_keys() {
+        let chord = if cfg!(target_os = "macos") {
+            "Control+Option+M"
+        } else {
+            "Ctrl+Alt+M"
+        };
+        for hidden in [false, true] {
+            assert!(lock_notice(hidden).contains(chord));
+        }
+        assert!(
+            AutoLock::new(RelativeMouse::Never)
+                .state(true)
+                .contains(chord)
+        );
+    }
+
+    #[test]
     fn auto_lock_follows_the_host_pointer_and_never_traps() {
         let mut lock = AutoLock::new(RelativeMouse::Auto);
         // Visible pointer: nothing happens.
@@ -5991,7 +6188,10 @@ mod tests {
         // A manual lock is never released automatically.
         let mut manual = AutoLock::new(RelativeMouse::Auto);
         assert_eq!(manual.decide(true, true, true, true), None);
-        assert_eq!(manual.state(true), "locked (Ctrl+Alt+M)");
+        assert_eq!(manual.state(true), shortcut!("locked", "M"));
+        manual.host_cursor(true);
+        manual.released_by_user();
+        assert_eq!(manual.decide(true, true, true, false), None);
     }
 
     #[test]

@@ -22,8 +22,9 @@ GNOME's portal offers it too, untested).
   (`SDL_CreateRGBSurfaceFrom` + `SDL_CreateColorCursor`). It is shown while
   the pointer is over remote video, including auxiliary monitor windows. The
   toolbar, letterbox bars and the time before the first frame use the normal
-  arrow. A hidden host cursor hides the local pointer over video. Mouse lock
-  (Ctrl+Alt+M) still hides the pointer independently. The cursor is freed when
+  arrow. A hidden host cursor hides the local pointer over video. Mouse lock hides the local OS
+  cursor. The host cursor stays visible when the host sends its position
+  and a visible shape. The cursor is freed when
   replaced and on session exit, and the arrow is restored.
 
 ### X11 hosts
@@ -67,22 +68,33 @@ GNOME's portal offers it too, untested).
 
 ## Automatic pointer lock (relative mouse)
 
+Use the mouse icon beside the keyboard in the session toolbar to lock the
+mouse. Press **Control+Option+M** on macOS or **Ctrl+Alt+M** on Linux and
+Windows to release it, even when a game hides the pointer. Press the same
+shortcut to lock again.
+
+On a Wayland host with pointer metadata, the client draws the visible remote
+pointer at its reported position while locked. A small arrow stands in until
+the first shape arrives. You can click the mouse icon again to release.
+Other toolbar actions require releasing first. On hosts without position
+updates, use the shortcut to release.
+
 Games hide the pointer and read relative motion. With a local cursor the
 client sees that as `Update::Cursor { cursor: None }` and, by default
 (`--relative-mouse auto`, launcher **Mouse: auto lock**), switches to SDL
-relative mode (the same pointer lock as Ctrl+Alt+M, `Event::RelativeMotion`):
+relative mode (the same pointer lock as the shortcut, `Event::RelativeMotion`):
 
 - It locks only while a session window has focus and the pointer is over
   the video, and releases when the host pointer reappears (a menu). On
   release the local pointer is warped to the host pointer's last
   `Update::CursorPosition` (Wayland hosts), so it continues where the game
   left it.
-- Ctrl+Alt+M releases an automatic lock until the host pointer reappears and
+- The shortcut releases an automatic lock until the host pointer reappears and
   hides again. Focus loss releases it as before; returning re-locks while
   the pointer is still hidden.
 - `--relative-mouse always` (**Mouse: always relative**) locks whenever a
-  session window has focus; Ctrl+Alt+M releases it until focus leaves and
-  returns. `never` (**Mouse: lock by hotkey**) only locks on Ctrl+Alt+M.
+  session window has focus. The shortcut releases it until focus leaves and
+  returns. `never` (**Mouse: lock by hotkey**) only locks on request.
 - F8 shows the mode and state (`locked (host pointer hidden)`, `released by
   user`, ...). Hosts without relative input (`Desktop.relative_pointer`)
   never lock. Clients with `--embedded-cursor` get no shapes, so auto never
