@@ -109,6 +109,13 @@ fn desktop_window(
 }
 
 fn click(connection: &RustConnection, root: u32, window: u32, x: i16, y: i16) {
+    // Xvfb has no window manager to focus a clicked window. egui needs
+    // keyboard focus to paint the active field, including after a restart.
+    connection
+        .set_input_focus(xproto::InputFocus::PARENT, window, x11rb::CURRENT_TIME)
+        .unwrap()
+        .check()
+        .unwrap();
     let position = connection
         .translate_coordinates(window, root, x, y)
         .unwrap()
@@ -234,14 +241,18 @@ fn rendered_pixel(connection: &RustConnection, window: u32, x: i16, y: i16, rgb:
 }
 
 fn wait_field_focus(connection: &RustConnection, window: u32, y: i16) {
+    wait_blue(connection, window, 24, y, "focused field");
+}
+
+fn wait_blue(connection: &RustConnection, window: u32, x: i16, y: i16, expected: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !rendered_pixel(connection, window, 24, y, 0x2463e8) {
+    while !rendered_pixel(connection, window, x, y, 0x2463e8) {
         if Instant::now() >= deadline {
             dump_window(connection, window);
         }
         assert!(
             Instant::now() < deadline,
-            "launcher never rendered focused field at y={y}"
+            "launcher never rendered {expected} at ({x}, {y})"
         );
         std::thread::sleep(Duration::from_millis(30));
     }
@@ -556,30 +567,20 @@ fn launcher_authentication(password_mode: bool) {
         }
     });
     let window = desktop_window(&connection, root, &mut launcher, "Teleport", None);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !rendered_pixel(&connection, window, 485, 95, 0x2463e8) {
-        assert!(
-            Instant::now() < deadline,
-            "saved desktop was not selectable after restart"
-        );
-        std::thread::sleep(Duration::from_millis(30));
-    }
+    wait_blue(&connection, window, 485, 95, "saved desktop Connect button");
     click(&connection, root, window, 520, 97);
     wait_authentication_form(&connection, window);
+    let select_mode = |x| {
+        click(&connection, root, window, x, 98);
+        wait_blue(&connection, window, x, 86, "selected sign-in mode");
+    };
     let sign_in = || {
-        click(
-            &connection,
-            root,
-            window,
-            if password_mode { 245 } else { 390 },
-            98,
-        );
+        select_mode(if password_mode { 245 } else { 390 });
         if password_mode {
-            click(&connection, root, window, 300, 175);
             wait_field_focus(&connection, window, 175);
             type_ascii(&connection, root, window, "work");
+            click(&connection, root, window, 300, 250);
         }
-        click(&connection, root, window, 300, 250);
         wait_field_focus(&connection, window, 250);
         type_ascii(
             &connection,
@@ -696,14 +697,23 @@ fn launcher_authentication(password_mode: bool) {
         std::thread::sleep(Duration::from_millis(30));
     }
     if password_mode {
+        // The child window can disappear before the launcher reaps it
+        // and makes Add desktop available again.
+        wait_blue(
+            &connection,
+            window,
+            485,
+            95,
+            "Connect button after disconnect",
+        );
         // An alias is an ordinary saved desktop; explicitly importing an
         // already trusted private file still shows first-contact approval.
         let alias = format!("127.0.0.1:0{}", address.rsplit(':').next().unwrap());
         add_desktop(&connection, root, window, "Work alias", &alias);
+        wait_blue(&connection, window, 485, 177, "alias Connect button");
         click(&connection, root, window, 520, 179);
         wait_authentication_form(&connection, window);
-        click(&connection, root, window, 540, 98);
-        click(&connection, root, window, 300, 250);
+        select_mode(540);
         wait_field_focus(&connection, window, 250);
         type_ascii(&connection, root, window, saved);
         click(&connection, root, window, 220, 315);

@@ -15,6 +15,16 @@
       ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
       environment = pkgs: {
+        # winit and softbuffer load these at runtime, so the linker cannot
+        # infer the full search path from the binary's dependencies.
+        launcherLibPath = pkgs.lib.makeLibraryPath [
+          pkgs.libxkbcommon
+          pkgs.libx11
+          pkgs.libxcursor
+          pkgs.libxi
+          pkgs.libxcb
+          pkgs.wayland
+        ];
         vaDrivers = pkgs.buildEnv {
           name = "teleport-va-drivers";
           paths = [
@@ -153,6 +163,10 @@
               install -Dm644 packaging/pam/teleport.arch $out/share/teleport/teleport.pam.arch
             '';
             postFixup = ''
+              ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+                # The relocatable bundle also follows the executable's RPATH.
+                patchelf --add-rpath "${deps.launcherLibPath}" $out/bin/teleport
+              ''}
               wrapProgram $out/bin/teleport \
                 ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
                   --unset LD_LIBRARY_PATH --unset LD_PRELOAD \
@@ -258,6 +272,7 @@
             TELEPORT_FONT = "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf";
             TELEPORT_LIBFIDO2 = "${pkgs.lib.getLib pkgs.libfido2}/lib/libfido2${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}";
             shellHook = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+              export LD_LIBRARY_PATH="${deps.launcherLibPath}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
               export LIBVA_DRIVERS_PATH="''${LIBVA_DRIVERS_PATH:-${deps.vaDrivers}/lib/dri}"
               ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isx86_64 ''export ONEVPL_PRIORITY_PATH="''${ONEVPL_PRIORITY_PATH:-${pkgs.vpl-gpu-rt}/lib}"''}
               export GST_REGISTRY="''${GST_REGISTRY:-''${XDG_CACHE_HOME:-$HOME/.cache}/teleport/${builtins.baseNameOf (toString deps.vaDrivers)}-registry.bin}"
