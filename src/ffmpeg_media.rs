@@ -1194,21 +1194,21 @@ mod tests {
     }
 
     /// High refresh rates: a 2560x1440 (`TELEPORT_BENCH_SIZE`) DMA-BUF source
-    /// at 60/120/180/240 FPS (`TELEPORT_BENCH_FPS`) through NVENC zero-copy.
+    /// at 60/120/180/240 FPS (`TELEPORT_BENCH_FPS`) through NVENC or VA-API.
     /// Reports frames encoded against frames captured, so a rate limit or a
     /// slow stage shows up as a lower ratio. Static content: NVENC's own cost on busy
     /// content is higher than here.
     #[test]
-    #[ignore = "benchmark; requires NVENC and an EGL device exporting DMA-BUFs"]
+    #[ignore = "benchmark; requires NVENC or VA-API and an EGL device exporting DMA-BUFs"]
     fn high_rate_capture_benchmark() -> Result<()> {
         if std::env::var("TELEPORT_TEST_HARDWARE").as_deref() != Ok("1") {
-            eprintln!("SKIP: set TELEPORT_TEST_HARDWARE=1 on a machine with NVENC");
+            eprintln!("SKIP: set TELEPORT_TEST_HARDWARE=1 on a machine with NVENC or VA-API");
             return Ok(());
         }
         test_tracing();
         gst::init()?;
         ZERO_COPY_FAILED.store(false, Ordering::Relaxed);
-        let seconds = std::env::var("TELEPORT_BENCH_SECONDS")
+        let seconds: f64 = std::env::var("TELEPORT_BENCH_SECONDS")
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(4.0);
@@ -1223,13 +1223,31 @@ mod tests {
                 Some((width.parse().ok()?, height.parse().ok()?))
             })
             .unwrap_or((2560, 1440));
+        let node = std::env::var("TELEPORT_BENCH_RENDER_NODE")
+            .unwrap_or_else(|_| "/dev/dri/renderD128".into());
+        let (kind, node) = match std::env::var("TELEPORT_TEST_ENCODER").as_deref() {
+            Ok("vaapi") => (EncoderKind::Vaapi, Some(node.as_str())),
+            Ok("nvenc") | Err(_) => (EncoderKind::Nvidia, None),
+            Ok(other) => anyhow::bail!("unsupported DMA-BUF encoder: {other}"),
+        };
+        let minimum = std::env::var("TELEPORT_BENCH_MIN_FPS")
+            .ok()
+            .map(|value| value.parse::<f64>())
+            .transpose()?;
+        ensure!(
+            !rates.is_empty() && seconds.is_finite() && seconds > 0.0,
+            "invalid benchmark settings"
+        );
         for fps in rates {
-            let Some(capture) = TestCapture::new(true, None, size)? else {
-                eprintln!("SKIP: no EGL device exporting DMA-BUFs");
-                return Ok(());
-            };
+            ensure!((1..=240).contains(&fps), "invalid capture rate");
+            let capture = TestCapture::new(true, node, size)?
+                .context("no EGL device exporting DMA-BUFs for the requested GPU")?;
             let (label, frames, cpu, capture, encode, pushed, decoded) =
-                run_capture(EncoderKind::Nvidia, capture, size, fps, seconds)?;
+                run_capture(kind, capture, size, fps, seconds)?;
+            ensure!(
+                label.ends_with(" DMA-BUF zero-copy"),
+                "unexpected capture path: {label}"
+            );
             check_colors(&decoded, &label)?;
             eprintln!(
                 "BENCH {label} {}x{} at {fps}: {:.1} captured/s, {:.1} encoded/s ({:.1}%), CPU {cpu:.2} ms/frame, capture->packet {capture:.2} ms, submit->packet {encode:.2} ms",
@@ -1239,6 +1257,12 @@ mod tests {
                 frames as f64 / seconds,
                 frames as f64 * 100.0 / pushed.max(1) as f64,
             );
+            if let Some(minimum) = minimum {
+                ensure!(
+                    frames as f64 / seconds >= minimum,
+                    "{label} missed {minimum} FPS"
+                );
+            }
         }
         ensure!(
             !ZERO_COPY_FAILED.load(Ordering::Relaxed),

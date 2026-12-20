@@ -17,6 +17,7 @@
 #include <string.h>
 #ifdef __linux__
 #include "dmabuf_encode.h"
+#include <libavutil/hwcontext_vaapi.h>
 #endif
 
 typedef struct {
@@ -169,9 +170,10 @@ int tp_codec_available(int encoder, const char *name) {
  * preset (encoders): 0 lowest latency (the historical settings), 1 balanced,
  * 2 quality; see apply_preset.
  * refresh: intra-refresh period in frames (0: off; see intra_refresh_options). */
-TpCodec *tp_codec_open(int encoder, const char *name, int codec_id, int hdr, int chroma444, int ten_bit,
+static TpCodec *open_codec(int encoder, const char *name, int codec_id, int hdr, int chroma444, int ten_bit,
                        int width, int height, int fps, int kbps, int output, int gop,
-                       int gpu_input, int preset, int refresh, int *error) {
+                       int gpu_input, int preset, int refresh, int try_vdenc, int *error) {
+    int vdenc = 0;
     int result = AVERROR(ENOMEM);
     AVDictionary *opts = NULL;
     int hevc = codec_id == 1, av1 = codec_id == 2;
@@ -296,8 +298,23 @@ TpCodec *tp_codec_open(int encoder, const char *name, int codec_id, int hdr, int
             frames->width = width; frames->height = height; frames->initial_pool_size = 12;
             result = av_hwframe_ctx_init(ctx->hw_frames_ctx);
             if (result < 0) goto fail;
-            if (type == AV_HWDEVICE_TYPE_VAAPI)
+            if (type == AV_HWDEVICE_TYPE_VAAPI) {
                 av_dict_set(&opts, "rc_mode", "CBR", 0);
+#ifdef __linux__
+                /* Intel's fixed-function VDEnc avoids the legacy encoder's
+                 * render work. Keep the requested slice count and CBR limits. */
+                if (try_vdenc && !av1 && !chroma444 && !depth10) {
+                    AVHWDeviceContext *device = (void *)ctx->hw_device_ctx->data;
+                    AVVAAPIDeviceContext *va = device->hwctx;
+                    const char *vendor = vaQueryVendorString(va->display);
+                    if (vendor && strstr(vendor, "Intel iHD")) {
+                        vdenc = 1;
+                        av_dict_set(&opts, "low_power", "1", 0);
+                        if (!preset) ctx->compression_level = 7;
+                    }
+                }
+#endif
+            }
             av_dict_set(&opts, "async_depth", "1", 0);
             if (type == AV_HWDEVICE_TYPE_QSV) {
                 av_dict_set(&opts, "look_ahead", "0", 0);
@@ -339,6 +356,13 @@ TpCodec *tp_codec_open(int encoder, const char *name, int codec_id, int hdr, int
     if (encoder) intra_refresh_options(codec->ctx, name, refresh, &opts);
     result = avcodec_open2(codec->ctx, implementation, &opts);
     av_dict_free(&opts);
+    if (result < 0 && vdenc) {
+        /* Older GPUs and systems without HuC firmware can lack VDEnc CBR.
+         * Retry once with a fresh context and the regular VA-API entrypoint. */
+        tp_codec_free(codec);
+        return open_codec(encoder, name, codec_id, hdr, chroma444, ten_bit, width, height,
+                          fps, kbps, output, gop, gpu_input, preset, refresh, 0, error);
+    }
     if (result < 0) goto fail;
     *error = 0;
     return codec;
@@ -347,6 +371,13 @@ fail:
     tp_codec_free(codec);
     *error = result;
     return NULL;
+}
+
+TpCodec *tp_codec_open(int encoder, const char *name, int codec_id, int hdr, int chroma444, int ten_bit,
+                       int width, int height, int fps, int kbps, int output, int gop,
+                       int gpu_input, int preset, int refresh, int *error) {
+    return open_codec(encoder, name, codec_id, hdr, chroma444, ten_bit, width, height,
+                      fps, kbps, output, gop, gpu_input, preset, refresh, 1, error);
 }
 
 int tp_send_packet(TpCodec *codec, const uint8_t *data, int size, int64_t pts) {

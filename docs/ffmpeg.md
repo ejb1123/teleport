@@ -70,19 +70,53 @@ only to the legacy backend.
 client and launcher **Encoder:** choose per session through `SelectCodec`,
 gated on `Desktop.encoder_presets`) trades encode time for quality. All keep
 B-frames, look-ahead and NVENC's output delay off, so none adds frame delay;
-the cost is encode time per frame. `latency` is the historical setting and the
-default. F8 shows the preset and the host encoder name carries it.
+the cost is encode time per frame. `latency` is the default. F8 shows the
+preset and the host encoder name carries it.
 
 | Encoder | latency | balanced | quality |
 | --- | --- | --- | --- |
 | NVENC H.264 | p1, ull | p4, ull | p6, hq, two-pass (quarter res) |
 | NVENC H.265 | p1, ull | p4, ull | p6, hq |
-| VA-API | driver default | quality level 4 | quality level 1 |
+| Intel iHD VA-API with VDEnc | quality level 7 | quality level 4 | quality level 1 |
+| Other VA-API | driver default | quality level 4 | quality level 1 |
 | Quick Sync | veryfast | medium | slower |
 | x264 / x265 | ultrafast | superfast | veryfast |
 | SVT-AV1 | 10 | 9 | 8 |
 
-Measured (`ffmpeg::quality::encoder_presets_time_and_quality`, synthetic
+For 8-bit 4:2:0 H.264 and HEVC, the Linux FFmpeg backend tries Intel's
+fixed-function VDEnc engine on the iHD driver. If opening the encoder fails
+(for example, when the driver lacks constant-bitrate support on that engine),
+Teleport retries regular VA-API with the same bitrate and preset. Both paths
+keep four slices, a two-frame rate control buffer and an async depth of one.
+
+On Intel 8086:A780 with iHD 26.1.6, the 1440p60 scrolling-text test at
+20 Mbps produced the following results with VDEnc. The test scores luma on
+11 decoded frames from a two-second sequence.
+
+| Codec | Preset | Encode mean / p95 (ms) | PSNR (dB) | SSIM | Mbps |
+| --- | --- | --- | --- | --- | --- |
+| H.264 | latency | 6.77 / 9.01 | 38.72 | 0.9734 | 19.9 |
+| H.264 | balanced | 7.86 / 11.10 | 38.60 | 0.9740 | 19.9 |
+| H.264 | quality | 8.95 / 12.73 | 43.81 | 0.9817 | 19.9 |
+| HEVC | latency | 5.24 / 6.89 | 46.95 | 0.9824 | 19.8 |
+| HEVC | balanced | 8.24 / 12.09 | 47.87 | 0.9822 | 19.8 |
+| HEVC | quality | 10.60 / 14.75 | 49.61 | 0.9912 | 19.8 |
+
+To check sustained 4K60 DMA-BUF capture on Intel, run the following inside
+`nix develop`. Set `TELEPORT_BENCH_RENDER_NODE` if the Intel GPU uses a node
+other than `/dev/dri/renderD128`. Add `TELEPORT_BENCH_CODEC=h265` for HEVC.
+The test uses a static synthetic source, verifies decoded colors and fails
+on CPU fallback or throughput below the requested minimum.
+
+```sh
+TELEPORT_TEST_HARDWARE=1 TELEPORT_TEST_ENCODER=vaapi \
+  TELEPORT_BENCH_SIZE=3840x2160 TELEPORT_BENCH_FPS=60 \
+  TELEPORT_BENCH_SECONDS=10 TELEPORT_BENCH_MIN_FPS=58 \
+  cargo test --locked --bin teleport high_rate_capture_benchmark -- --ignored --nocapture
+```
+
+Historical measurements before the Intel VDEnc change
+(`ffmpeg::quality::encoder_presets_time_and_quality`, synthetic
 desktop text scrolling 3 rows per frame, 2560x1440 at 60 FPS and 20 Mbps CBR,
 RTX 3080 and Intel UHD 630, debug test build, load average 9-11):
 
