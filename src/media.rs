@@ -1827,7 +1827,8 @@ pub(crate) async fn next_media_event(
 }
 
 /// Conservative AIMD policy; call at most once per second using interval deltas.
-/// A clean five-second window permits recovery, never above the configured cap.
+/// After five clean samples, recover on each clean report. The independent
+/// network controller still bounds the encoder when the link is congested.
 #[cfg(target_os = "linux")]
 pub struct BitrateController {
     current: u32,
@@ -1855,13 +1856,12 @@ impl BitrateController {
             self.current = (self.current.saturating_mul(3) / 4).max(self.ceiling.min(500));
             self.clean_samples = 0;
         } else if queue_ms < 30 && dropped_groups == 0 {
-            self.clean_samples += 1;
-            if self.clean_samples >= 5 {
+            self.clean_samples = (self.clean_samples + 1).min(5);
+            if self.clean_samples == 5 {
                 self.current = self
                     .current
                     .saturating_add((self.ceiling / 20).max(100))
                     .min(self.ceiling);
-                self.clean_samples = 0;
             }
         } else {
             self.clean_samples = 0;
@@ -3502,14 +3502,42 @@ mod tests {
     }
 
     #[test]
-    fn bitrate_reduces_quickly_and_recovers_slowly() {
+    fn decoder_backlog_burst_recovers_without_halving_desktop_width() {
+        // Replay a 100 Hz HEVC session with no additional network limit.
+        // Seven resets, four quiet reports, then one more reset.
+        let mut rate = BitrateController::new(25_819);
+        let mut ladder = crate::congestion::Ladder::new(2428, 1366, 100, true);
+        let start = Instant::now();
+        let mut steps = Vec::new();
+        for second in 0..=45 {
+            if second < 7 || second == 11 {
+                rate.observe(150, 1);
+            } else {
+                rate.observe(0, 0);
+            }
+            if second == 11 {
+                assert_eq!(rate.current(), 2583);
+            }
+            if let Some(step) = ladder.observe(start + Duration::from_secs(second), rate.current())
+            {
+                steps.push((step.width, step.fps));
+            }
+        }
+        assert_eq!(steps, [(2428, 60), (1816, 60), (2428, 60), (2428, 100)]);
+        assert_eq!(rate.current(), 25_819);
+    }
+
+    #[test]
+    fn bitrate_recovery_requires_sustained_clean_feedback() {
         let mut rate = BitrateController::new(8_000);
         assert_eq!(rate.observe(100, 0), Some(6_000));
         for _ in 0..4 {
             assert_eq!(rate.observe(0, 0), None);
         }
         assert_eq!(rate.observe(0, 0), Some(6_400));
-        assert_eq!(rate.observe(0, 2), Some(4_800));
+        assert_eq!(rate.observe(0, 0), Some(6_800));
+        assert_eq!(rate.observe(0, 2), Some(5_100));
+        assert_eq!(rate.observe(0, 0), None);
         for _ in 0..100 {
             rate.observe(1000, 10);
         }

@@ -170,6 +170,25 @@ timestamps; the decoder probe verifies that metadata survives conversion. Old cl
 their existing SDR path; old hosts do not support the new quality controls or
 host telemetry. Re-pairing is not required when retaining host identity.
 
+## When a fast connection still looks blurry
+
+Check the stream width, FPS and bitrate in F8 while moving a window. A
+decoder that falls behind can lower the bitrate even when the link has spare
+capacity. In the host log, `adapted video bitrate` with `queue_ms` reports
+client backlog or recovery. The separate `adapted video bitrate to network`
+message reports transport feedback. A 150 ms queue report can represent a
+decoder reset even if the queue is already empty.
+
+On a high-refresh stream, the first sustained step down now keeps the
+negotiated width and reduces the frame rate to 60 FPS. Continued pressure
+can still reduce width to 75% and then 50%. After five clean decoder reports,
+the decoder bitrate limit rises with each clean report. The network limit
+and user cap still apply. Resolution returns before high refresh.
+
+For a comparison, set **Stream settings → Frame rate** to **60 fps** and
+leave the resolution and bitrate unchanged. If the stream stays sharp and
+decoder recoveries stop, compare decode and presentation times at both rates.
+
 ## Warnings and the graph
 
 The client puts a short warning over the top-left of the video when

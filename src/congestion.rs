@@ -358,8 +358,8 @@ pub struct Step {
     pub fps: u32,
 }
 
-/// Resolution first (100%, 75%, 50% width), then half the frame rate. The
-/// negotiated stream is the top rung; nothing above it is ever chosen.
+/// Give up refresh above 60 Hz before shrinking desktop text. Then try
+/// 75% and 50% width, and finally halve the remaining frame rate.
 pub struct Ladder {
     steps: Vec<Step>,
     /// Source aspect: height = width * aspect.
@@ -375,6 +375,10 @@ impl Ladder {
     /// `width`x`height` at `fps` is the negotiated stream.
     pub fn new(width: u32, height: u32, fps: u32, hevc: bool) -> Self {
         let mut steps = vec![Step { width, fps }];
+        if fps > 60 {
+            steps.push(Step { width, fps: 60 });
+        }
+        let fps = fps.min(60);
         for scale in [3, 2] {
             let scaled = (width * scale / 4) / 8 * 8;
             if scaled >= 320 && scaled < steps.last().unwrap().width {
@@ -554,6 +558,40 @@ mod tests {
         let cut = rate.current();
         feed(&mut rate, start, 1000, 6000, 0, 200, 200);
         assert_eq!(rate.current(), cut);
+    }
+
+    #[test]
+    fn high_refresh_preserves_desktop_detail_before_reducing_width() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut ladder = Ladder::new(2428, 1366, 100, true);
+        assert_eq!(ladder.observe(at(0), 6126), None);
+        assert_eq!(
+            ladder.observe(at(4), 6126),
+            Some(Step {
+                width: 2428,
+                fps: 60
+            })
+        );
+        assert_eq!(ladder.observe(at(5), 6126), None);
+        assert_eq!(
+            ladder.observe(at(12), 6126),
+            Some(Step {
+                width: 1816,
+                fps: 60
+            })
+        );
+        assert_eq!(ladder.observe(at(13), 25819), None);
+        assert_eq!(
+            ladder.observe(at(23), 25819),
+            Some(Step {
+                width: 2428,
+                fps: 60
+            })
+        );
+        assert_eq!(ladder.observe(at(24), 25819), None);
+        assert_eq!(ladder.observe(at(34), 25819), Some(ladder.top()));
+        assert_eq!(ladder.level(), 0);
     }
 
     #[test]
