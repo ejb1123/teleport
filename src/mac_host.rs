@@ -7,6 +7,9 @@ use gstreamer as gst;
 use gstreamer_app::AppSink;
 use std::time::{Duration, Instant};
 
+mod input;
+pub use input::{Controls, clipboard_read, clipboard_write};
+
 #[cfg(target_os = "macos")]
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {

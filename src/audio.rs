@@ -61,7 +61,7 @@ fn capture_description(source: &str) -> Result<String> {
 /// Publish every encoded packet from `sink` as its own MoQ group (one 10 ms
 /// packet per group, so a late one never holds up the next). Codec headers
 /// are skipped: the receiver knows the format. Nothing is sent while `muted`.
-fn publish_packets(
+pub(crate) fn publish_packets(
     sink: &AppSink,
     mut track: moq_net::track::Producer,
     muted: Option<Arc<AtomicBool>>,

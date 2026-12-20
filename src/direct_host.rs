@@ -1,13 +1,14 @@
-//! Direct, view-only hosting on platforms without the Linux session manager.
-//! No input injection, clipboard, file transfer, relay or persistent grants.
+//! Direct hosting for a single authenticated guest. Every channel beyond
+//! screen viewing requires its own host opt-in.
+#[path = "direct_audio.rs"]
+mod audio;
 #[cfg(not(windows))]
 use crate::mac_host as capture;
-use crate::protocol::{self, Desktop, Event, Input, Pairing, VideoCodec};
+use crate::protocol::{self, Desktop, Event, Input, Update, VideoCodec};
 #[cfg(windows)]
 use crate::windows_host as capture;
 use anyhow::{Context, Result, ensure};
 use std::{net::SocketAddr, time::Duration};
-use subtle::ConstantTimeEq;
 use tokio::sync::oneshot;
 
 #[derive(clap::Args)]
@@ -15,9 +16,20 @@ pub struct Options {
     /// UDP listen address. To allow LAN clients, specify this Mac or PC's LAN address and port.
     #[arg(long, default_value = "127.0.0.1:4443")]
     listen: String,
-    /// Show one pairing code for a view-only guest. Trust expires when the host exits.
-    #[arg(long, required = true)]
+    /// Show one pairing code for a guest. Trust expires when the host exits.
+    #[arg(long)]
     pair: bool,
+    #[command(flatten)]
+    identity: crate::portable_identity::Options,
+    /// Allow the authenticated guest to control the keyboard and mouse.
+    #[arg(long)]
+    input: bool,
+    /// Allow explicit, two-way text clipboard transfers.
+    #[arg(long)]
+    clipboard: bool,
+    /// Share system audio with the guest. Never captures the microphone.
+    #[arg(long)]
+    audio: bool,
     /// Target frames per second.
     #[arg(long, default_value_t=60, value_parser=clap::value_parser!(u32).range(1..=60))]
     fps: u32,
@@ -71,48 +83,53 @@ impl Output {
     }
 }
 
-fn authorized(path: &str, token: &str) -> bool {
-    path.strip_prefix("/teleport/").is_some_and(|value| {
-        !token.is_empty() && bool::from(value.as_bytes().ct_eq(token.as_bytes()))
-    })
-}
-
 #[cfg(any(windows, target_os = "macos"))]
 pub async fn run(options: Options) -> Result<()> {
-    launch(options, crate::pairing::print_code).await
+    // Let the session destructors release held keys and stop capture on
+    // a normal console shutdown, just as they do on a remote disconnect.
+    tokio::select! {
+        result = launch(options, crate::pairing::print_code) => result,
+        result = shutdown() => result,
+    }
+}
+
+#[cfg(windows)]
+async fn shutdown() -> Result<()> {
+    tokio::signal::ctrl_c().await?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+async fn shutdown() -> Result<()> {
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result?,
+        _ = terminate.recv() => (),
+    }
+    Ok(())
 }
 
 async fn launch(options: Options, display: impl FnOnce(SocketAddr, &str)) -> Result<()> {
-    ensure!(options.pair, "start the view-only host with --pair");
     let mut config = moq_native::ServerConfig::default();
     config.bind = Some(options.listen.clone());
     config.version = vec![protocol::WIRE_VERSION.parse().map_err(anyhow::Error::msg)?];
     config.quic.idle_timeout = Some(protocol::QUIC_IDLE_TIMEOUT);
     config.quic.keep_alive = Some(protocol::QUIC_KEEP_ALIVE);
     config.quic.mtu_discovery = Some(protocol::QUIC_MTU_DISCOVERY);
-    config.tls.generate = vec!["teleport.local".into()];
-    let mut server = config.init()?;
-    let pairing = Pairing {
-        token: crate::identity::token(),
-        fingerprint: server
-            .certificates()
-            .fingerprints()
-            .first()
-            .context("no certificate")?
-            .clone(),
-        device_key: None,
-    };
-    let address = server.local_addr()?;
-    let _enrollment =
-        crate::pairing::enroll(address, pairing.clone(), |code| display(address, code)).await?;
-    tracing::info!(address=%server.local_addr()?, "direct view-only host ready");
+    let (mut server, access) =
+        crate::portable_identity::start(config, &options.identity, options.pair, display).await?;
+    tracing::info!(
+        address=%server.local_addr()?,
+        input=options.input, clipboard=options.clipboard, audio=options.audio,
+        "direct host ready"
+    );
     while let Some(request) = server.accept().await {
-        if !authorized(request.path(), &pairing.token) {
+        if !access.authorized(request.path()) {
             let _ = request.close(403).await;
             continue;
         }
         if let Err(error) = serve(request, &options).await {
-            tracing::warn!(%error,"view-only desktop disconnected");
+            tracing::warn!(%error,"direct desktop disconnected");
         }
     }
     Ok(())
@@ -158,7 +175,14 @@ async fn serve(request: moq_native::Request, options: &Options) -> Result<()> {
     let (width, height) = first
         .try_recv()
         .context("capture returned without an H.264 keyframe")?;
-    let info = Desktop {
+    let mut audio = if options.audio {
+        let track = desktop.create_track("opus", None)?;
+        Some(tokio::task::spawn_blocking(move || audio::start(track)).await??)
+    } else {
+        None
+    };
+    let controls = options.input.then(capture::Controls::new).transpose()?;
+    let mut info = Desktop {
         version: protocol::VERSION,
         width,
         height,
@@ -167,7 +191,8 @@ async fn serve(request: moq_native::Request, options: &Options) -> Result<()> {
         fps: options.fps,
         max_fps: options.fps,
         bitrate: options.bitrate,
-        source: "Main display (view only)".into(),
+        source: "Main display".into(),
+        audio: audio.is_some(),
         monitors: vec![protocol::Monitor {
             id: 0,
             name: "Main display".into(),
@@ -183,14 +208,9 @@ async fn serve(request: moq_native::Request, options: &Options) -> Result<()> {
         } else {
             vec![]
         },
-        access: Some(protocol::SessionAccess {
-            role: protocol::Role::Guest,
-            permissions: Default::default(),
-            control: protocol::ControlHolder::Host,
-            others: 0,
-        }),
         ..Default::default()
     };
+    advertise_access(&mut info, controls.is_some(), options.clipboard);
     let mut group = metadata.append_group()?;
     group.write_frame(moq_net::Timestamp::now(), serde_json::to_vec(&info)?)?;
     group.finish()?;
@@ -201,22 +221,131 @@ async fn serve(request: moq_native::Request, options: &Options) -> Result<()> {
         hardware = capture.hardware(),
         "sharing main display with one viewer"
     );
-    let input = heartbeat(incoming, updates);
+    let input = receive_input(incoming, updates, controls, &info);
     tokio::pin!(input);
     let mut check = tokio::time::interval(Duration::from_millis(200));
     loop {
         tokio::select! {
             _ = session.closed() => return Ok(()),
             result = &mut input => return result,
-            _ = check.tick() => capture.error()?,
+            _ = check.tick() => {
+                capture.error()?;
+                if let Some(Err(error)) = audio.as_mut().map(|audio| audio.error()) {
+                    tracing::warn!(%error, "desktop audio stopped");
+                    audio = None;
+                }
+            },
         }
     }
 }
 
-// Consume only heartbeats and latency probes. No remote command is dispatched.
-async fn heartbeat(
+fn advertise_access(info: &mut Desktop, input: bool, clipboard: bool) {
+    info.clipboard = clipboard;
+    info.relative_pointer = input && cfg!(windows);
+    info.extra_mouse_buttons = input;
+    info.smooth_scroll = input;
+    info.access = Some(protocol::SessionAccess {
+        role: protocol::Role::Guest,
+        permissions: protocol::Permissions {
+            keyboard_mouse: input,
+            clipboard,
+            ..Default::default()
+        },
+        control: if input {
+            protocol::ControlHolder::You
+        } else {
+            protocol::ControlHolder::Host
+        },
+        others: 0,
+    });
+}
+
+fn notice(text: &str) -> Update {
+    Update::Notice { text: text.into() }
+}
+
+async fn clipboard_transfer(text: Option<String>) -> Update {
+    // Native clipboard access can block. Do not leak the local clipboard
+    // contents or platform diagnostics in an error message.
+    // A timed-out blocking call may still be running after a disconnect.
+    // Keep its permit until it actually finishes to prevent overlapping
+    // writes or accumulating threads when another app hangs.
+    static CLIPBOARD: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let Ok(permit) = CLIPBOARD.try_acquire() else {
+        return notice("Host clipboard is busy");
+    };
+    let transfer = tokio::task::spawn_blocking(move || -> Result<Update> {
+        let _permit = permit;
+        if let Some(text) = text {
+            capture::clipboard_write(&text)?;
+            Ok(notice("Clipboard sent to host"))
+        } else {
+            let text = capture::clipboard_read()?;
+            ensure!(
+                text.len() <= protocol::MAX_TEXT && !text.contains('\0'),
+                "invalid clipboard text"
+            );
+            Ok(Update::Clipboard { text })
+        }
+    });
+    match tokio::time::timeout(Duration::from_secs(2), transfer).await {
+        Ok(Ok(Ok(update))) => update,
+        _ => notice("Host clipboard unavailable"),
+    }
+}
+
+// Only the negotiated keyboard and pointer events can reach an OS adapter.
+// Channel permissions are enforced here even if the guest ignores metadata.
+async fn dispatch(
+    controls: Option<&mut capture::Controls>,
+    info: &Desktop,
+    event: Event,
+) -> Result<Option<Update>> {
+    event.validate()?;
+    let reply = match event {
+        Event::Probe { id } => Update::Pong { id, host_us: None },
+        Event::Clipboard { .. } | Event::ClipboardRequest if !info.clipboard => {
+            notice("Host clipboard is disabled")
+        }
+        Event::Clipboard { text } => clipboard_transfer(Some(text)).await,
+        Event::ClipboardRequest => clipboard_transfer(None).await,
+        // Clients wait for a desktop acknowledgement even if the saved
+        // primary monitor is the only source and already active.
+        Event::SelectMonitor { index: 0 } => Update::Desktop {
+            desktop: info.clone(),
+        },
+        Event::SelectMonitor { .. } => notice("Only the main display is available"),
+        Event::ReleaseAll => {
+            if let Some(controls) = controls {
+                controls.release_all();
+            }
+            return Ok(None);
+        }
+        Event::Motion { .. }
+        | Event::Button { .. }
+        | Event::Key { .. }
+        | Event::Scroll { .. }
+        | Event::ScrollSmooth { .. }
+        | Event::RelativeMotion { .. } => {
+            if let Some(controls) = controls
+                && (cfg!(windows) || !matches!(event, Event::RelativeMotion { .. }))
+            {
+                controls.input(&event)?;
+            }
+            return Ok(None);
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(reply))
+}
+
+// The adapter owns pressed keys and buttons. Its Drop releases them on
+// session closure, cancellation, a sequence gap or a heartbeat timeout.
+async fn receive_input(
     incoming: moq_net::origin::Producer,
     mut updates: moq_net::track::Producer,
+    mut controls: Option<capture::Controls>,
+    info: &Desktop,
 ) -> Result<()> {
     let mut input = tokio::time::timeout(Duration::from_secs(10), async {
         let remote = incoming
@@ -238,21 +367,34 @@ async fn heartbeat(
         )
     })
     .await??;
-    while let Some(mut group) =
-        tokio::time::timeout(protocol::INPUT_TIMEOUT, input.recv_group()).await??
-    {
-        while let Some(frame) = tokio::time::timeout(
-            protocol::INPUT_TIMEOUT,
+    let mut pending = std::collections::BTreeMap::new();
+    let mut sequence = 0;
+    let mut deadline = tokio::time::Instant::now() + protocol::INPUT_TIMEOUT;
+    for index in 0.. {
+        let mut group = tokio::time::timeout_at(
+            deadline,
+            protocol::ordered_group(&mut input, &mut pending, index),
+        )
+        .await
+        .context("input group missing or heartbeat expired")??;
+        while let Some(frame) = tokio::time::timeout_at(
+            deadline,
             protocol::read_frame(&mut group, protocol::MAX_CONTROL),
         )
-        .await??
+        .await
+        .context("input heartbeat expired")??
         {
-            if let Event::Probe { id } = serde_json::from_slice::<Input>(&frame)?.event {
+            let message: Input = serde_json::from_slice(&frame)?;
+            ensure!(message.sequence == sequence, "input sequence gap");
+            sequence += 1;
+            ensure!(
+                message.motion.is_none() || matches!(message.event, Event::Motion { .. }),
+                "motion ID on non-motion event"
+            );
+            deadline = tokio::time::Instant::now() + protocol::INPUT_TIMEOUT;
+            if let Some(update) = dispatch(controls.as_mut(), info, message.event).await? {
                 let mut reply = updates.append_group()?;
-                reply.write_frame(
-                    moq_net::Timestamp::now(),
-                    serde_json::to_vec(&protocol::Update::Pong { id, host_us: None })?,
-                )?;
+                reply.write_frame(moq_net::Timestamp::now(), serde_json::to_vec(&update)?)?;
                 reply.finish()?;
             }
         }
@@ -263,18 +405,77 @@ async fn heartbeat(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn credentials_are_exact_and_scoped() {
-        assert!(authorized("/teleport/secret", "secret"));
-        for path in [
-            "/teleport/",
-            "/other/secret",
-            "/teleport/secret/",
-            "/teleport/SECRET",
-            "/teleport/secre",
-        ] {
-            assert!(!authorized(path, "secret"));
+    fn access_channels_are_independent() {
+        for input in [false, true] {
+            for clipboard in [false, true] {
+                let mut info = Desktop::default();
+                advertise_access(&mut info, input, clipboard);
+                let access = info.access.unwrap();
+                assert_eq!(access.role, protocol::Role::Guest);
+                assert_eq!(access.permissions.keyboard_mouse, input);
+                assert_eq!(access.permissions.clipboard, clipboard);
+                assert_eq!(access.control == protocol::ControlHolder::You, input);
+                assert_eq!(info.clipboard, clipboard);
+                assert_eq!(info.smooth_scroll, input);
+                assert_eq!(info.extra_mouse_buttons, input);
+                assert_eq!(info.relative_pointer, input && cfg!(windows));
+                assert!(!access.permissions.gamepad && !access.permissions.microphone);
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn view_only_rejects_clipboard_and_invalid_input() -> Result<()> {
+        let info = Desktop::default();
+        for event in [
+            Event::ClipboardRequest,
+            Event::Clipboard {
+                text: "unused".into(),
+            },
+        ] {
+            assert!(matches!(
+                dispatch(None, &info, event).await?,
+                Some(Update::Notice { .. })
+            ));
+        }
+        assert!(
+            dispatch(
+                None,
+                &Desktop {
+                    clipboard: true,
+                    ..Default::default()
+                },
+                Event::Clipboard {
+                    text: "a\0b".into()
+                }
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            dispatch(None, &info, Event::Motion { x: -1., y: 0. })
+                .await
+                .is_err()
+        );
+        assert!(
+            dispatch(
+                None,
+                &info,
+                Event::Key {
+                    code: 30,
+                    down: true
+                }
+            )
+            .await?
+            .is_none()
+        );
+        assert!(matches!(
+            dispatch(None, &info, Event::Probe { id: 4 }).await?,
+            Some(Update::Pong { id: 4, .. })
+        ));
+        Ok(())
     }
 }
 
@@ -292,6 +493,10 @@ fn direct_viewer_decodes_a_live_stream() -> Result<()> {
         Options {
             listen: "127.0.0.1:0".into(),
             pair: true,
+            identity: Default::default(),
+            input: false,
+            clipboard: true,
+            audio: true,
             fps: 30,
             bitrate: 2000,
         },
@@ -317,7 +522,18 @@ fn direct_viewer_decodes_a_live_stream() -> Result<()> {
         pairing.to_str().unwrap(),
         "--software-decoder",
         "--headless-frames",
-        "10",
+        "30",
+        "--clipboard",
+        "--smoke-clipboard",
+        "--smoke-audio",
+        "--monitor",
+        "0",
+        "--width",
+        "match",
+        "--fps",
+        "match",
+        "--bitrate",
+        "auto",
     ])?;
     let Some(crate::Command::Client(options)) = cli.command else {
         unreachable!()

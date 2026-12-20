@@ -5,6 +5,8 @@ use std::{
     ptr::NonNull,
 };
 
+#[cfg(windows)]
+pub(crate) mod d3d11;
 #[cfg(target_os = "linux")]
 pub(crate) mod vaapi;
 
@@ -1079,7 +1081,7 @@ mod tests {
     /// Four flat quadrants (limited-range NV12, YUV444P for `chroma444`,
     /// P010 for `ten_bit`): grey, red-ish, green-ish, blue-ish, encoded with
     /// libx264, libx265 or SVT-AV1. Returns the config and packets.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn quadrant_stream(
         width: usize,
         height: usize,
@@ -1145,7 +1147,7 @@ mod tests {
         Ok((config, packets))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn decode_last(config: &Config, packets: &[Vec<u8>], name: &str, output: i32) -> Result<Frame> {
         let mut decoder = Codec::new(Config {
             encoder: false,
@@ -1165,7 +1167,7 @@ mod tests {
 
     /// Compare quadrant centres of a bottom-up RGBA readback with the CPU
     /// RGB24 decode, within ±4 per channel.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn compare_quadrants(cpu: &Frame, rgba: &[u8], width: usize, height: usize) -> Result<()> {
         for (cx, cy) in [
             (width / 4, height / 4),
@@ -1181,6 +1183,46 @@ mod tests {
                     "pixel ({cx},{cy}): GPU {actual:?} vs CPU {expected:?}"
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires native Windows D3D11VA and SDL D3D11 on the same adapter"]
+    fn d3d11va_presentation_matches_cpu_decode() -> Result<()> {
+        use sdl2::pixels::PixelFormatEnum;
+        let (_sdl, video) = crate::windowing::init()?;
+        let window = video.window("D3D11VA test", 640, 360).hidden().build()?;
+        let mut canvas = window.into_canvas().accelerated().build()?;
+        let mut presenter = d3d11::Presenter::new(&canvas).context("no SDL D3D11 renderer")?;
+        let creator = canvas.texture_creator();
+        let mut texture = None;
+        let (w, h) = (640, 360);
+        let (config, packets) =
+            quadrant_stream(w, h, crate::protocol::VideoCodec::H264, false, false)?;
+        let cpu = decode_last(&config, &packets, "software", 0)?;
+        let gpu = decode_last(&config, &packets, "d3d11va", 3)?;
+        let frame = gpu.gpu.context("no D3D11 surface")?;
+        crate::client::set_nv12_conversion();
+        // Reuse the same keyed texture to test the handoff in both directions.
+        for _ in 0..2 {
+            presenter.transfer(&creator, &mut texture, (w as u32, h as u32), &frame)?;
+            canvas
+                .copy(texture.as_ref().unwrap(), None, None)
+                .map_err(anyhow::Error::msg)?;
+            let rgba = canvas
+                .read_pixels(None, PixelFormatEnum::RGBA32)
+                .map_err(anyhow::Error::msg)?;
+            ensure!(rgba.len() == w * h * 4, "unexpected readback dimensions");
+            let bottom_up = rgba
+                .chunks_exact(w * 4)
+                .rev()
+                .flatten()
+                .copied()
+                .collect::<Vec<_>>();
+            compare_quadrants(&cpu, &bottom_up, w, h)?;
+            canvas.present();
         }
         Ok(())
     }
@@ -1600,6 +1642,89 @@ mod tests {
             }
         }
         ensure!(passed > 0, "no 4:4:4 hardware encoder tested");
+        Ok(())
+    }
+
+    /// Compare scrolling desktop detail against the previous automatic rate.
+    /// Score the decoded luma against the exact source identified by its PTS.
+    #[test]
+    #[ignore = "quality benchmark; requires NVENC"]
+    fn scrolling_detail_benchmark() -> Result<()> {
+        for (width, height, fps, previous) in [
+            (1920usize, 1080usize, 240, 40_000),
+            (2560, 1440, 120, 28_284),
+            (3840, 2160, 60, 29_859),
+        ] {
+            // A tall page of high-contrast, one-pixel strokes with whitespace
+            // between words. Scroll by a non-block-aligned amount each frame.
+            let frames = 90;
+            let mut page = vec![32u8; width * (height + frames * 7)];
+            for (y, line) in page.chunks_exact_mut(width).enumerate() {
+                if y % 18 >= 12 {
+                    continue;
+                }
+                for (x, pixel) in line.iter_mut().enumerate() {
+                    let glyph = (y / 18 * width + x / 9) as u32;
+                    let bits = glyph.wrapping_mul(0x9e37_79b9).rotate_left((y % 18) as u32);
+                    if x % 9 < 7 && x % 81 < 63 && bits >> (x % 9) & 1 == 1 {
+                        *pixel = 220;
+                    }
+                }
+            }
+            let area = width * height;
+            let source = |n: usize| &page[n * 7 * width..][..area];
+            let mut raw = vec![128; area * 3 / 2];
+            let auto = crate::protocol::auto_bitrate(width as u32, height as u32, fps);
+            for kbps in [previous, auto] {
+                let config = Config {
+                    name: "h264_nvenc".into(),
+                    width: width as u32,
+                    height: height as u32,
+                    fps,
+                    kbps,
+                    gop: frames as u32,
+                    ..software_config(false)
+                };
+                let mut encoder = Codec::new(config.clone())?;
+                let mut decoder = Codec::new(Config {
+                    encoder: false,
+                    name: "software".into(),
+                    ..config
+                })?;
+                let mut squared_error = 0u64;
+                let mut count = 0;
+                let mut bytes = 0;
+                for n in 0..frames {
+                    raw[..area].copy_from_slice(source(n));
+                    encoder.submit(&raw, n as u64 + 1)?;
+                    while let Some(packet) = encoder.receive()? {
+                        bytes += packet.bytes.len();
+                        decoder
+                            .submit(&packet.bytes, packet.pts.context("missing encoder PTS")?)?;
+                        while let Some(frame) = decoder.receive()? {
+                            let index = frame.pts.context("missing decoder PTS")? as usize - 1;
+                            ensure!(index == count, "unexpected decoded frame {index}");
+                            count += 1;
+                            // Sample every 17th pixel, rotating the offset across frames.
+                            for i in (index % 17..area).step_by(17) {
+                                squared_error += (i32::from(source(index)[i])
+                                    - i32::from(frame.bytes[i]))
+                                .pow(2) as u64;
+                            }
+                        }
+                    }
+                }
+                ensure!(count == frames, "decoded {count}/{frames}");
+                let samples = (0..frames)
+                    .map(|n| (n % 17..area).step_by(17).len())
+                    .sum::<usize>();
+                let psnr = 10.0 * (255.0 * 255.0 * samples as f64 / squared_error as f64).log10();
+                eprintln!(
+                    "DETAIL {width}x{height}@{fps} target {kbps} kbps, actual {:.2} Mbps, luma {psnr:.2} dB",
+                    bytes as f64 * 8.0 * f64::from(fps) / frames as f64 / 1e6
+                );
+            }
+        }
         Ok(())
     }
 

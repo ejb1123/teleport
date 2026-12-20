@@ -78,6 +78,14 @@ impl<'a> Displays<'a> {
             events,
         }
     }
+    pub fn set_pixel_perfect(&mut self, enabled: bool) {
+        self.options.pixel_perfect = enabled;
+        for screen in &mut self.screens {
+            screen.chrome.pixel_perfect = enabled;
+            screen.dirty = true;
+        }
+    }
+
     pub fn active(&self) -> bool {
         !self.screens.is_empty()
     }
@@ -318,6 +326,7 @@ impl<'a> Displays<'a> {
             crate::fullscreen::enter(canvas.window_mut(), video, local)?;
             let mut chrome = crate::fullscreen::Chrome::new();
             chrome.set_fullscreen(true);
+            chrome.pixel_perfect = self.options.pixel_perfect;
             let mut screen = Screen {
                 texture: None,
                 presenter: None,
@@ -864,12 +873,12 @@ impl Screen {
         }
         self.dirty = false;
         let window = self.canvas.window().size();
-        self.canvas
-            .set_logical_size(window.0.max(1), window.1.max(1))?;
+        let output = self.canvas.output_size().map_err(anyhow::Error::msg)?;
+        self.canvas.set_logical_size(0, 0)?;
         self.canvas
             .set_draw_color(sdl2::pixels::Color::RGB(12, 15, 20));
         self.canvas.clear();
-        let dest = self.chrome.rect(window, self.size);
+        let dest = self.chrome.video_rect(output, self.size);
         #[cfg(target_os = "linux")]
         if let Some(gpu) = self.frame.as_ref().and_then(|frame| frame.gpu.as_ref()) {
             self.ready = ZeroCopy::draw_or_download(
@@ -880,6 +889,8 @@ impl Screen {
                 self.pipeline.as_ref().context("missing monitor decoder")?,
             )?;
             if !self.ready {
+                self.canvas
+                    .set_logical_size(window.0.max(1), window.1.max(1))?;
                 self.frame = None;
                 return self.startup.check(false, Instant::now());
             }
@@ -968,6 +979,8 @@ impl Screen {
                 );
             }
         }
+        self.canvas
+            .set_logical_size(window.0.max(1), window.1.max(1))?;
         let reveal = reveal_rect(window.0);
         let bar = crate::fullscreen::toolbar(window.0);
         if self.chrome.visible() {
@@ -1024,7 +1037,7 @@ impl Screen {
                 .collect();
             self.canvas.present();
             let outcome = if let Some(surface) = &frame.surface {
-                match presenter.present_surface(surface, dest, &overlays, window) {
+                match presenter.present_surface(surface, dest, &overlays, output) {
                     Ok(outcome) => outcome,
                     Err(error) => {
                         fallback_from_metal(
@@ -1050,7 +1063,7 @@ impl Screen {
                     },
                     dest,
                     &overlays,
-                    window,
+                    output,
                 )?
             };
             self.ready = matches!(

@@ -214,6 +214,10 @@ pub struct Options {
     /// Select this monitor on connection (zero-based).
     #[arg(long)]
     pub monitor: Option<usize>,
+    /// Center decoded video at one physical pixel per source pixel. Larger
+    /// frames shrink to fit so every edge of the desktop stays accessible.
+    #[arg(long)]
+    pub pixel_perfect: bool,
     /// Requested stream width; 0 uses the monitor's native resolution,
     /// `match` the size of this window (renegotiated as it changes).
     #[arg(long, value_parser = stream_settings::parse_width)]
@@ -1487,7 +1491,7 @@ fn supports_nv12(canvas: &sdl2::render::Canvas<sdl2::video::Window>) -> bool {
     }
 }
 
-fn set_nv12_conversion() {
+pub(crate) fn set_nv12_conversion() {
     // SDL2-compat can attach colorspace at texture creation, so set this before
     // creating the texture as well as before uploading it.
     unsafe {
@@ -1569,14 +1573,57 @@ fn remember_wake(options: &Options, desktop: &Desktop) {
     }
 }
 
+fn metal_candidate(setting: Option<&str>, direct: bool, format: media::VideoFormat) -> bool {
+    // The legacy backend cannot switch a running decoder to CPU frames.
+    // Keep it and unverified codecs opt-in. Unknown overrides fail closed.
+    let requested = match setting {
+        None => {
+            direct
+                && matches!(
+                    format.codec,
+                    protocol::VideoCodec::H264 | protocol::VideoCodec::H265
+                )
+        }
+        Some("1") => true,
+        Some(_) => false,
+    };
+    requested
+        && format.dynamic_range == protocol::DynamicRange::Sdr
+        && !format.ten_bit
+        && !format.chroma444
+}
+
+#[test]
+fn metal_default_requires_a_recoverable_sdr_path() {
+    let mut format = media::VideoFormat::default();
+    assert!(metal_candidate(None, true, format));
+    assert!(!metal_candidate(Some("0"), true, format));
+    assert!(!metal_candidate(None, false, format));
+    assert!(metal_candidate(Some("1"), false, format));
+    format.codec = protocol::VideoCodec::H265;
+    assert!(metal_candidate(None, true, format));
+    format.ten_bit = true;
+    assert!(!metal_candidate(Some("1"), true, format));
+    format.ten_bit = false;
+    format.chroma444 = true;
+    assert!(!metal_candidate(None, true, format));
+    format.chroma444 = false;
+    format.dynamic_range = protocol::DynamicRange::Hdr10;
+    assert!(!metal_candidate(Some("1"), true, format));
+    format.dynamic_range = protocol::DynamicRange::Sdr;
+    format.codec = protocol::VideoCodec::Av1;
+    assert!(!metal_candidate(None, true, format));
+}
+
 fn native_surface_enabled(options: &Options, format: media::VideoFormat) -> Result<bool> {
     if !cfg!(target_os = "macos")
-        || std::env::var("TELEPORT_MAC_GPU_VIDEO").as_deref() != Ok("1")
         || options.software_decoder
         || options.software_renderer
-        || format.dynamic_range != protocol::DynamicRange::Sdr
-        || format.ten_bit
-        || format.chroma444
+        || !metal_candidate(
+            std::env::var("TELEPORT_MAC_GPU_VIDEO").ok().as_deref(),
+            crate::ffmpeg::enabled()?,
+            format,
+        )
     {
         return Ok(false);
     }
@@ -1662,17 +1709,35 @@ fn run_session(
     let zero_copy = window_state
         .as_mut()
         .and_then(|(_, _, canvas)| ZeroCopy::new(canvas, options, prefer_nv12));
-    #[cfg(not(target_os = "linux"))]
-    let zero_copy: Option<()> = None;
+    #[cfg(target_os = "linux")]
+    let gpu_decoder = zero_copy.as_ref().map(ZeroCopy::decoder_name);
     #[cfg(target_os = "linux")]
     tracing::info!(
         presenter_available = zero_copy.is_some(),
         decoder = zero_copy.as_ref().map(ZeroCopy::decoder_name),
         "GPU presentation probe"
     );
+    #[cfg(windows)]
+    let d3d11 = window_state.as_ref().and_then(|(_, _, canvas)| {
+        if !prefer_nv12
+            || options.software_decoder
+            || options.software_renderer
+            || format.ten_bit
+            || format.chroma444
+            || format.dynamic_range != protocol::DynamicRange::Sdr
+            || std::env::var("TELEPORT_ZERO_COPY").as_deref() == Ok("0")
+        {
+            return None;
+        }
+        crate::ffmpeg::d3d11::Presenter::new(canvas)
+    });
+    #[cfg(windows)]
+    let gpu_decoder = d3d11.as_ref().map(|_| "d3d11va".to_owned());
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let gpu_decoder: Option<String> = None;
     let native_surface = window_state.is_some() && native_surface_enabled(options, format)?;
     let (pipeline, source, image) = if native_surface {
-        tracing::info!("experimental GPU-resident VideoToolbox / Metal video enabled");
+        tracing::info!("requesting GPU-resident VideoToolbox / Metal video");
         media::decoder_with_stats_presentation(
             false,
             stream_stats.clone(),
@@ -1680,18 +1745,8 @@ fn run_session(
             prefer_nv12,
             true,
         )?
-    } else if zero_copy.is_some() {
-        #[cfg(target_os = "linux")]
-        {
-            let decoder = zero_copy.as_ref().map(ZeroCopy::decoder_name);
-            media::decoder_with_gpu_frames(
-                stream_stats.clone(),
-                format,
-                decoder.as_deref().unwrap_or("cuda"),
-            )?
-        }
-        #[cfg(not(target_os = "linux"))]
-        unreachable!()
+    } else if let Some(decoder) = gpu_decoder {
+        media::decoder_with_gpu_frames(stream_stats.clone(), format, &decoder)?
     } else if prefer_nv12 {
         media::decoder_with_stats_output(
             options.software_decoder,
@@ -2560,6 +2615,8 @@ fn run_session(
     // while its SDL window and renderer-owned GL context are still alive.
     #[cfg(target_os = "linux")]
     let mut zero_copy = zero_copy;
+    #[cfg(windows)]
+    let mut d3d11 = d3d11;
     let presentation = configure_presentation(&video, &canvas, options.vsync);
     tracing::info!(presentation, "session presentation sync");
     // Dropped with the session: the host removes its pads when it ends.
@@ -2587,12 +2644,15 @@ fn run_session(
         None
     };
     if let Some(presenter) = &hdr_presenter {
+        #[cfg(target_os = "macos")]
+        presenter.set_vsync(options.vsync);
         graphics_name = presenter.device_name();
         tracing::info!(graphics = %graphics_name, "native Metal presentation device");
     }
     let mut hdr_frame: Option<media::Image> = None;
     let mut hdr_frame_pending = false;
     let mut hdr_headroom: Option<f64> = None;
+    let mut metal_chrome = None;
     let mut text_cache = std::collections::HashMap::new();
     let mut texture = None;
     // Newest GPU-resident frame (zero-copy path), redrawn until replaced.
@@ -2674,6 +2734,7 @@ fn run_session(
     let session_name = window_title(options);
     let session_name = session_name.trim_end_matches(" - Teleport - Remote Desktop");
     let mut chrome = crate::fullscreen::Chrome::new();
+    chrome.pixel_perfect = options.pixel_perfect;
     let mut placement: Option<crate::fullscreen::Placement> = None;
     if displays.wanted() && desktop.multimonitor {
         placement = Some(crate::fullscreen::Placement::capture(canvas.window()));
@@ -3360,6 +3421,18 @@ fn run_session(
                             }
                         }
                     }
+                    Some(Control::ActualSize) => {
+                        chrome.pixel_perfect = !chrome.pixel_perfect;
+                        displays.set_pixel_perfect(chrome.pixel_perfect);
+                        let output = canvas.output_size().map_err(anyhow::Error::msg)?;
+                        notice = if !chrome.pixel_perfect {
+                            "Fitting video to the window"
+                        } else if size.0 > output.0 || size.1 > output.1 {
+                            "1:1 selected. Video is larger than the window, so it is scaled down to fit."
+                        } else {
+                            "Showing video at 1:1 physical pixels"
+                        }.into();
+                    }
                     Some(Control::Reconnect) => {
                         reconnect = true;
                         break 'running;
@@ -3587,11 +3660,46 @@ fn run_session(
             }
             'frame: {
                 if let Some(gpu) = frame.gpu.take() {
-                    // Zero-copy: keep the decoded surface; it is drawn on the GPU below.
+                    #[cfg(windows)]
+                    {
+                        // A queued surface can still arrive after the fallback.
+                        let Some(presenter) = &mut d3d11 else {
+                            continue 'running;
+                        };
+                        set_nv12_conversion();
+                        let next_size = (frame.width, frame.height);
+                        if let Err(error) =
+                            presenter.transfer(&creator, &mut texture, next_size, &gpu)
+                        {
+                            tracing::warn!(%error, "D3D11 presentation unavailable; switching to SDL upload");
+                            pipeline.download_gpu_frames()?;
+                            d3d11 = None;
+                            texture = None;
+                            gpu_frame = None;
+                            frame_decoded_at = None;
+                            frame_latency = None;
+                            pacer.clear();
+                            continue 'running;
+                        }
+                        if gpu_frame.is_none() {
+                            tracing::info!("D3D11VA GPU-resident NV12 presentation active");
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        texture = None;
+                    }
                     size = (frame.width, frame.height);
-                    texture = None;
                     gpu_frame = Some(gpu);
                     break 'frame;
+                }
+                #[cfg(windows)]
+                {
+                    d3d11 = None;
+                    // A streaming texture is required even on same-size CPU recovery.
+                    if gpu_frame.is_some() {
+                        texture = None;
+                    }
                 }
                 let native_frame = frame.hdr.is_some() || frame.surface.is_some();
                 if !native_frame && hdr_presenter.is_some() {
@@ -3736,25 +3844,30 @@ fn run_session(
         deferred_redraw = false;
         let mut layers: Vec<&str> = Vec::new();
         let window_size = canvas.window().size();
-        canvas.set_logical_size(window_size.0.max(1), window_size.1.max(TOOLBAR_HEIGHT + 1))?;
+        // Video is placed in drawable pixels. Logical UI coordinates alone
+        // cannot represent a single physical pixel margin on a Retina panel.
+        let output_size = canvas.output_size().map_err(anyhow::Error::msg)?;
+        let destination = chrome.video_rect(output_size, size);
+        canvas.set_logical_size(0, 0)?;
         canvas.set_draw_color(sdl2::pixels::Color::RGB(12, 15, 20));
         canvas.clear();
         if let Some(texture) = &texture {
             canvas
-                .copy(texture, None, chrome.rect(window_size, size))
+                .copy(texture, None, destination)
                 .map_err(anyhow::Error::msg)?;
             layers.push("video (SDL texture)");
         }
-        #[cfg(target_os = "linux")]
-        if let Some(frame) = gpu_frame.as_ref() {
-            let destination = chrome.rect(window_size, size);
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(_frame) = gpu_frame.as_ref() {
+            #[cfg(target_os = "linux")]
             if !ZeroCopy::draw_or_download(
                 &mut zero_copy,
                 &mut canvas,
-                frame,
+                _frame,
                 destination,
                 &pipeline,
             )? {
+                canvas.set_logical_size(window_size.0.max(1), window_size.1.max(1))?;
                 gpu_frame = None;
                 frame_decoded_at = None;
                 frame_latency = None;
@@ -3778,8 +3891,10 @@ fn run_session(
                 frames += 1;
                 total_frames += 1;
             }
+            #[cfg(target_os = "linux")]
             layers.push("video (zero-copy GL)");
         }
+        canvas.set_logical_size(window_size.0.max(1), window_size.1.max(1))?;
         if hdr_presenter.is_some() && hdr_frame.is_some() {
             layers.push("video (Metal layer; UI composited on it)");
         }
@@ -4029,6 +4144,18 @@ fn run_session(
                     )
                 },
                 format!(
+                    "Video viewport        {}x{} px | {}",
+                    destination.width(),
+                    destination.height(),
+                    if size == (destination.width(), destination.height()) {
+                        "1:1"
+                    } else if chrome.pixel_perfect {
+                        "reduced to fit"
+                    } else {
+                        "fit window"
+                    }
+                ),
+                format!(
                     "Layers (last frame)   {}",
                     if last_layers.is_empty() {
                         "none"
@@ -4100,7 +4227,11 @@ fn run_session(
                         {
                             zero_copy.as_ref().map_or("", ZeroCopy::pixel_path)
                         }
-                        #[cfg(not(target_os = "linux"))]
+                        #[cfg(windows)]
+                        {
+                            "D3D11VA / D3D11 NV12 (no video CPU copy)"
+                        }
+                        #[cfg(not(any(windows, target_os = "linux")))]
                         ""
                     } else if desktop.dynamic_range == protocol::DynamicRange::Hdr10 {
                         "P010 CPU copy / Metal upload"
@@ -4206,6 +4337,7 @@ fn run_session(
         }
         let notice_fresh = !notice.is_empty() && notice_at.elapsed() < Duration::from_secs(5);
         let mut hint = None;
+        let mut toolbar_content = None;
         if chrome.visible() {
             layers.push("toolbar");
             let mouse = event_pump.mouse_state();
@@ -4216,6 +4348,7 @@ fn run_session(
                     None
                 },
                 monitor: desktop.active_monitor + 1,
+                pixel_perfect: chrome.pixel_perfect,
                 can_switch: desktop.monitors.len() > 1 && !switching,
                 audio: audio.is_some(),
                 muted,
@@ -4226,6 +4359,7 @@ fn run_session(
                 fullscreen: chrome.fullscreen(),
             };
             hint = state.hint();
+            toolbar_content = Some((state, rtt.map(|value| value.as_millis())));
             let latency = rtt.map_or_else(|| "— ms".into(), |v| format!("{} ms", v.as_millis()));
             state.draw(
                 &mut canvas,
@@ -4444,69 +4578,70 @@ fn run_session(
         }
         last_layers = layers.join(", ");
         if let (Some(presenter), Some(frame)) = (&mut hdr_presenter, &hdr_frame) {
-            let mut ui = vec![read_hdr_overlay(
-                &mut canvas,
-                if chrome.visible() {
-                    crate::fullscreen::toolbar(window_size.0)
-                } else {
-                    reveal_rect(window_size.0)
-                },
+            // The session name and fonts are fixed for this window. Only
+            // read back the toolbar when its pixels or Retina scale change.
+            let key = (
+                toolbar_content,
                 window_size,
-            )?];
-            for panel in [stats_panel, warning_panel, guest_rect, toast_rect]
-                .into_iter()
-                .flatten()
-            {
-                ui.push(read_hdr_overlay(&mut canvas, panel, window_size)?);
-            }
-            let overlays: Vec<_> = ui
-                .iter()
-                .map(|ui| crate::hdr_present::Overlay {
-                    rect: ui.rect,
-                    width: ui.width,
-                    height: ui.height,
-                    stride: ui.width as usize * 4,
-                    rgba: &ui.pixels,
-                })
-                .collect();
-            canvas.present();
-            let outcome = if let Some(surface) = &frame.surface {
-                match presenter.present_surface(
-                    surface,
-                    chrome.rect(window_size, size),
-                    &overlays,
-                    window_size,
-                ) {
-                    Ok(outcome) => outcome,
-                    Err(error) => {
-                        fallback_from_metal(&pipeline, error)?;
-                        hdr_presenter = None;
-                        hdr_frame = None;
-                        hdr_frame_pending = false;
-                        frame_decoded_at = None;
-                        frame_latency = None;
-                        pacer.clear();
-                        continue;
-                    }
+                output_size,
+                theme.background,
+                theme.accent,
+            );
+            let composed = (|| -> Result<_> {
+                if metal_chrome != Some(key) {
+                    let rect = if chrome.visible() {
+                        crate::fullscreen::toolbar(window_size.0)
+                    } else {
+                        reveal_rect(window_size.0)
+                    };
+                    let pixels = read_hdr_overlay(&mut canvas, rect, window_size)?;
+                    presenter.set_chrome(&pixels.overlay())?;
+                    metal_chrome = Some(key);
                 }
-            } else {
-                let hdr = frame
-                    .hdr
-                    .as_ref()
-                    .context("missing high-precision planes")?;
-                presenter.present(
-                    &crate::hdr_present::P010Frame {
-                        width: frame.width,
-                        height: frame.height,
-                        y: &hdr.y,
-                        uv: &hdr.uv,
-                        y_stride: hdr.y_stride,
-                        uv_stride: hdr.uv_stride,
-                    },
-                    chrome.rect(window_size, size),
-                    &overlays,
-                    window_size,
-                )?
+                let mut ui = Vec::new();
+                for panel in [stats_panel, warning_panel, guest_rect, toast_rect]
+                    .into_iter()
+                    .flatten()
+                {
+                    ui.push(read_hdr_overlay(&mut canvas, panel, window_size)?);
+                }
+                let overlays: Vec<_> = ui.iter().map(HdrOverlayPixels::overlay).collect();
+                canvas.present();
+                if let Some(surface) = &frame.surface {
+                    presenter.present_surface(surface, destination, &overlays, output_size)
+                } else {
+                    let hdr = frame
+                        .hdr
+                        .as_ref()
+                        .context("missing high-precision planes")?;
+                    presenter.present(
+                        &crate::hdr_present::P010Frame {
+                            width: frame.width,
+                            height: frame.height,
+                            y: &hdr.y,
+                            uv: &hdr.uv,
+                            y_stride: hdr.y_stride,
+                            uv_stride: hdr.uv_stride,
+                        },
+                        destination,
+                        &overlays,
+                        output_size,
+                    )
+                }
+            })();
+            let outcome = match composed {
+                Ok(outcome) => outcome,
+                Err(error) if frame.surface.is_some() => {
+                    fallback_from_metal(&pipeline, error)?;
+                    hdr_presenter = None;
+                    hdr_frame = None;
+                    hdr_frame_pending = false;
+                    frame_decoded_at = None;
+                    frame_latency = None;
+                    pacer.clear();
+                    continue;
+                }
+                Err(error) => return Err(error),
             };
             match outcome {
                 crate::hdr_present::PresentOutcome::Presented { headroom } => {
@@ -5043,6 +5178,18 @@ struct HdrOverlayPixels {
     pixels: Vec<u8>,
 }
 
+impl HdrOverlayPixels {
+    fn overlay(&self) -> crate::hdr_present::Overlay<'_> {
+        crate::hdr_present::Overlay {
+            rect: self.rect,
+            width: self.width,
+            height: self.height,
+            stride: self.width as usize * 4,
+            rgba: &self.pixels,
+        }
+    }
+}
+
 fn read_hdr_overlay(
     canvas: &mut sdl2::render::Canvas<sdl2::video::Window>,
     rect: Rect,
@@ -5072,7 +5219,7 @@ fn read_hdr_overlay(
     canvas.set_logical_size(logical.0, logical.1)?;
     let pixels = pixels.map_err(anyhow::Error::msg)?;
     Ok(HdrOverlayPixels {
-        rect,
+        rect: pixels_rect,
         width: pixels_rect.width(),
         height: pixels_rect.height(),
         pixels,
@@ -5300,7 +5447,7 @@ impl ZeroCopy {
         Ok(true)
     }
 
-    /// Draw `frame` at `rect` (logical pixels), after SDL has flushed what it
+    /// Draw `frame` at `rect` (drawable pixels), after SDL has flushed what it
     /// queued so far; SDL then draws the toolbar and overlays on top.
     fn draw(
         &mut self,
@@ -5308,10 +5455,7 @@ impl ZeroCopy {
         frame: &crate::ffmpeg::GpuFrame,
         rect: Rect,
     ) -> Result<()> {
-        let logical = canvas.window().size();
         let output = canvas.output_size().map_err(anyhow::Error::msg)?;
-        let scale_x = output.0 as f64 / logical.0.max(1) as f64;
-        let scale_y = output.1 as f64 / logical.1.max(1) as f64;
         unsafe {
             sdl2::sys::SDL_RenderFlush(canvas.raw());
             ensure!(
@@ -5321,12 +5465,7 @@ impl ZeroCopy {
         }
         self.presenter.draw(
             frame,
-            (
-                (rect.x() as f64 * scale_x).round() as i32,
-                (rect.y() as f64 * scale_y).round() as i32,
-                (rect.width() as f64 * scale_x).round() as u32,
-                (rect.height() as f64 * scale_y).round() as u32,
-            ),
+            (rect.x(), rect.y(), rect.width(), rect.height()),
             output.1,
         )
     }

@@ -554,7 +554,8 @@ int tp_receive_frame(TpCodec *codec, TpOutput *output, int output_format) {
     int64_t pts = frame->pts;
     if (output_format == 3) {
         if (frame->format != AV_PIX_FMT_CUDA && frame->format != AV_PIX_FMT_VAAPI &&
-            frame->format != AV_PIX_FMT_VIDEOTOOLBOX) return AVERROR(EINVAL);
+            frame->format != AV_PIX_FMT_VIDEOTOOLBOX && frame->format != AV_PIX_FMT_D3D11)
+            return AVERROR(EINVAL);
         AVFrame *reference = av_frame_clone(frame);
         if (!reference) return AVERROR(ENOMEM);
         *output = (TpOutput){.width = frame->width, .height = frame->height, .pts = pts, .gpu = reference};

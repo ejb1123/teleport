@@ -383,8 +383,8 @@ pub struct Outgoing {
 }
 
 impl Negotiation {
-    /// `None` when the user chose nothing: the host keeps its own settings.
-    /// Unset choices keep the host's current values, as they always have.
+    /// Leave video unchanged for unset preferences and for automatic
+    /// preferences on fixed-format hosts.
     pub fn new(
         width: Option<Setting>,
         fps: Option<Setting>,
@@ -392,6 +392,17 @@ impl Negotiation {
         desktop: &Desktop,
     ) -> Option<Self> {
         if width.is_none() && fps.is_none() && bitrate.is_none() {
+            return None;
+        }
+        // The launcher passes Match/Match/Auto even for a new profile.
+        // Keep explicit numeric requests so the client can report that
+        // this host cannot apply them.
+        if !desktop.configurable_video
+            && [width, fps, bitrate]
+                .iter()
+                .all(|v| matches!(v, None | Some(Setting::Match)))
+        {
+            tracing::info!("using the host's fixed video settings");
             return None;
         }
         let choose = |setting: Option<Setting>, current: u32| match setting {
@@ -556,6 +567,16 @@ mod tests {
     };
 
     #[test]
+    fn automatic_launcher_preferences_accept_fixed_video() {
+        let mut host = desktop(false);
+        host.configurable_video = false;
+        let auto = Some(Setting::Match);
+        assert!(Negotiation::new(auto, auto, auto, &host).is_none());
+        assert!(Negotiation::new(None, auto, None, &host).is_none());
+        assert!(Negotiation::new(auto, Some(Setting::Value(30)), auto, &host).is_some());
+    }
+
+    #[test]
     fn settings_parse() {
         assert_eq!(parse_fps("match"), Ok(Setting::Match));
         assert_eq!(parse_fps("180"), Ok(Setting::Value(180)));
@@ -591,7 +612,7 @@ mod tests {
             height: 2160,
             refresh_mhz: 120_000,
         };
-        for (setting, expected) in [(Setting::Match, 59_719), (Setting::Value(8000), 8000)] {
+        for (setting, expected) in [(Setting::Match, 89_579), (Setting::Value(8000), 8000)] {
             let negotiation = Negotiation::new(
                 Some(Setting::Match),
                 Some(Setting::Match),

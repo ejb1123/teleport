@@ -67,6 +67,7 @@ objc2-foundation = "0.3.2"
 objc2-metal = "0.3.2"
 objc2-quartz-core = "0.3.2"
 objc2-core-graphics = "0.3.2"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSPasteboard", "NSEvent"] }
 
 # moq-net 0.2.20 plus three patches for relays without namespace discovery
 # (Cloudflare's), branch teleport/moq-net-0.2.20 of the fork; see

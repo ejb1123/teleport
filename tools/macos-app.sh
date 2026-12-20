@@ -24,8 +24,8 @@
 #      plugins, libfido2 and every /nix/store dylib they load into the bundle
 #      (Contents/MacOS, PlugIns, Frameworks), rewriting install
 #      names to @rpath so nothing refers to /nix/store any more;
-#   2. writes Info.plist (bundle id dev.teleport.Teleport, version, microphone
-#      usage string), Teleport.icns and the UI font;
+#   2. writes Info.plist (bundle id dev.teleport.Teleport, version, playback
+#      and microphone usage strings), Teleport.icns and the UI font;
 #   3. signs every Mach-O inside-out with the hardened runtime
 #      (`codesign --options runtime --timestamp`) and the entitlements in
 #      packaging/macos/Teleport.entitlements, then the bundle;
@@ -78,6 +78,13 @@ fi
 wrapper=$result/bin/teleport
 binary=$result/bin/.teleport-wrapped
 [ -x "$binary" ] || die "$binary not found; is $result a macOS build of this flake?"
+# ScreenCaptureKit must remain optional on systems predating macOS 13.
+# Check the actual linker output before distributing the executable.
+otool -l "$binary" | awk '
+    $1 == "cmd" { weak = ($2 == "LC_LOAD_WEAK_DYLIB") }
+    $1 == "name" && /ScreenCaptureKit\.framework\// && weak { found = 1 }
+    END { exit !found }
+' || die "ScreenCaptureKit is missing or was not weak-linked"
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -n 1)
 arch=$(lipo -archs "$binary" 2>/dev/null || uname -m)
@@ -166,6 +173,12 @@ for dir in $plugin_dirs; do
         copy "$plugin" "$contents/PlugIns/$name"
         bundle_deps "$plugin"
     done
+done
+# System playback feeds the Opus encoder through appsrc. These are dynamic
+# plugins, so the Mach-O dependency walk cannot detect a missing one.
+for plugin in app audioconvert opus; do
+    [ -e "$contents/PlugIns/libgst$plugin.dylib" ] || [ -e "$contents/PlugIns/libgst$plugin.so" ] ||
+        die "missing GStreamer plugin for desktop audio: $plugin"
 done
 # libfido2 is opened by path (TELEPORT_LIBFIDO2), so it keeps a fixed name.
 fido_name=$(basename "$(otool -D "$libfido2" | tail -n 1)")

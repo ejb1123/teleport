@@ -971,6 +971,31 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
         None,
     );
     assert!(rendered_pixel(&connection, first, 380, 20, 0x1f2024));
+    // The 640x360 stream should cover the 1280x720 window by default.
+    // In 1:1 mode its first physical column must land at x=320, with no
+    // rescaling. Probe across the exact left edge, below any notices.
+    let wait_actual_pixels = |actual: bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let outside = rendered_rgb(&connection, first, 319, 360);
+            let inside = rendered_rgb(&connection, first, 320, 360);
+            if outside.is_some_and(|rgb| (rgb == 0x0c0f14) == actual)
+                && inside.is_some_and(|rgb| rgb != 0x0c0f14)
+            {
+                break;
+            }
+            if Instant::now() >= deadline {
+                dump_window(&connection, first);
+                panic!("expected 1:1 = {actual}, edge pixels {outside:?} and {inside:?}");
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+    wait_actual_pixels(false);
+    click(&connection, root, first, 494, 40);
+    wait_actual_pixels(true);
+    click(&connection, root, first, 494, 40);
+    wait_actual_pixels(false);
     // A windowed session can hide the bar independently of fullscreen.
     click(&connection, root, first, 932, 40);
     let deadline = Instant::now() + Duration::from_secs(10);

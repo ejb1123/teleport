@@ -1,10 +1,11 @@
-/* Primary display capture for the Windows view-only host. GDI handles and
+/* Primary display capture for the Windows host. GDI handles and
  * the software colour converter live exclusively on the capture thread. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <libswscale/swscale.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 struct win_capture {
     HDC screen, dc;
@@ -89,4 +90,103 @@ int tp_win_capture_read(struct win_capture *c, uint8_t *data, size_t len) {
     uint8_t *dst[4] = {data, data + (size_t)w * h};
     int pitch[4] = {w, w};
     return sws_scale(c->convert, src, stride, 0, h, dst, pitch) == h;
+}
+
+/* Only called by a locally enabled, authenticated Windows input session.
+ * SendInput observes normal Windows integrity and secure-desktop boundaries. */
+int tp_win_key(uint16_t scan, uint16_t vk, int extended, int down) {
+    INPUT item = {0};
+    item.type = INPUT_KEYBOARD;
+    item.ki.wScan = scan;
+    item.ki.wVk = vk;
+    item.ki.dwFlags = (vk ? 0 : KEYEVENTF_SCANCODE)
+                    | (extended ? KEYEVENTF_EXTENDEDKEY : 0)
+                    | (down ? 0 : KEYEVENTF_KEYUP);
+    return SendInput(1, &item, sizeof(item)) == 1;
+}
+
+static int mouse_event_one(DWORD flags, LONG dx, LONG dy, DWORD data) {
+    INPUT item = {0};
+    item.type = INPUT_MOUSE;
+    item.mi.dwFlags = flags;
+    item.mi.dx = dx;
+    item.mi.dy = dy;
+    item.mi.mouseData = data;
+    return SendInput(1, &item, sizeof(item)) == 1;
+}
+
+int tp_win_move(int x, int y, int absolute) {
+    /* Omit VIRTUALDESK: this host shares only the primary display. */
+    return mouse_event_one(MOUSEEVENTF_MOVE | (absolute ? MOUSEEVENTF_ABSOLUTE : 0), x, y, 0);
+}
+
+int tp_win_scroll(int amount, int horizontal) {
+    return mouse_event_one(horizontal ? MOUSEEVENTF_HWHEEL : MOUSEEVENTF_WHEEL,
+                           0, 0, (DWORD)amount);
+}
+
+int tp_win_button(int button, int down) {
+    DWORD flags, data = 0;
+    switch (button) {
+    case 1: flags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP; break;
+    case 2: flags = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP; break;
+    case 3: flags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP; break;
+    case 8: case 9:
+        flags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+        data = button == 8 ? XBUTTON1 : XBUTTON2;
+        break;
+    default: return 0;
+    }
+    return mouse_event_one(flags, 0, 0, data);
+}
+
+/* Text-only, explicit clipboard requests. Never scan a clipboard allocation
+ * beyond its actual size, even when another program omitted the terminator. */
+int tp_win_clipboard_read(uint16_t *dst, size_t capacity) {
+    if (!OpenClipboard(NULL)) return -1;
+    int result = -1;
+    HANDLE handle = GetClipboardData(CF_UNICODETEXT);
+    if (handle) {
+        size_t units = GlobalSize(handle) / sizeof(uint16_t);
+        const uint16_t *src = GlobalLock(handle);
+        if (src) {
+            size_t n = 0;
+            while (n < units && n < capacity && src[n]) n++;
+            if (n < units && n < capacity) {
+                memcpy(dst, src, n * sizeof(uint16_t));
+                result = (int)n;
+            } else {
+                result = -2;
+            }
+            GlobalUnlock(handle);
+        }
+    }
+    CloseClipboard();
+    return result;
+}
+
+int tp_win_clipboard_write(const uint16_t *src, size_t units) {
+    /* EmptyClipboard assigns ownership to the window passed to OpenClipboard.
+     * A null owner can cause SetClipboardData to fail. */
+    HWND owner = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE,
+                                 NULL, GetModuleHandleW(NULL), NULL);
+    if (!owner) return 0;
+    size_t bytes = units * sizeof(uint16_t);
+    HGLOBAL block = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    int ok = 0;
+    if (block) {
+        void *dst = GlobalLock(block);
+        if (dst) {
+            memcpy(dst, src, bytes);
+            GlobalUnlock(block);
+            if (OpenClipboard(owner)) {
+                if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, block))
+                    ok = 1; /* Windows now owns the allocation. */
+                CloseClipboard();
+            }
+        }
+        if (!ok) GlobalFree(block);
+    }
+    DestroyWindow(owner);
+    return ok;
 }

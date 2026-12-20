@@ -13,6 +13,7 @@ use sdl2::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Control {
     Monitor,
+    ActualSize,
     Audio,
     Stats,
     Keyboard,
@@ -26,8 +27,9 @@ pub(super) enum Control {
 }
 use Control::*;
 
-const BUTTONS: [(Control, i32, u32); 11] = [
+const BUTTONS: [(Control, i32, u32); 12] = [
     (Monitor, 202, 92),
+    (ActualSize, 155, 38),
     (Audio, 296, 32),
     (Stats, 328, 32),
     (Keyboard, 366, 32),
@@ -67,9 +69,11 @@ pub(super) fn hit(x: i32, y: i32, width: u32) -> Option<Control> {
         .map(|(action, _)| action)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct State {
     pub hover: Option<Control>,
     pub monitor: usize,
+    pub pixel_perfect: bool,
     pub can_switch: bool,
     pub audio: bool,
     pub muted: bool,
@@ -83,6 +87,8 @@ pub(super) struct State {
 impl State {
     pub fn hint(&self) -> Option<&'static str> {
         Some(match self.hover? {
+            ActualSize if self.pixel_perfect => "Fit video to the window",
+            ActualSize => "Show original pixels, fitting only when the stream is larger",
             Monitor => "Switch to the next remote monitor",
             Audio if self.muted => "Unmute audio",
             Audio => "Mute audio",
@@ -153,8 +159,8 @@ impl State {
                 },
                 4,
             )?;
-            label(canvas, title, Rect::new(x + 30, y + 17, 101, 20), theme.ink)?;
-            label(canvas, latency, Rect::new(x + 136, y + 17, 56, 20), muted)?;
+            label(canvas, title, Rect::new(x + 30, y + 17, 74, 20), theme.ink)?;
+            label(canvas, latency, Rect::new(x + 107, y + 17, 48, 20), muted)?;
             canvas.set_draw_color(theme.border);
             for dx in [195, 363, 529] {
                 canvas
@@ -170,6 +176,7 @@ impl State {
                 _ => true,
             };
             let selected = match control {
+                ActualSize => self.pixel_perfect,
                 Keyboard => self.keyboard,
                 Displays => self.displays,
                 Stats => self.stats,
@@ -190,6 +197,15 @@ impl State {
                 _ if !enabled && control != Monitor => muted,
                 _ => theme.ink,
             };
+            if control == ActualSize {
+                label(
+                    canvas,
+                    "1:1",
+                    Rect::new(rect.center().x() - 9, y + 17, 22, 20),
+                    color,
+                )?;
+                continue;
+            }
             if control == Monitor {
                 let display = if compact {
                     self.monitor.to_string()
@@ -241,6 +257,7 @@ fn icon(
             .map_err(anyhow::Error::msg)
     };
     match control {
+        ActualSize => unreachable!("rendered as a text button"),
         Monitor => {
             line(&[(1, 2), (15, 2), (15, 12), (1, 12), (1, 2)])?;
             line(&[(8, 12), (8, 15)])?;

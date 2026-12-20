@@ -1,6 +1,10 @@
-//! Primary display capture for a single view-only Windows session.
+//! Primary display capture for a single Windows session.
 //! No capture resources survive the session. All GDI calls, including cleanup,
 //! are on the same dedicated thread and there is no queue of raw frames.
+#[path = "windows_controls.rs"]
+mod controls;
+pub use controls::{Controls, clipboard_read, clipboard_write};
+
 use crate::{
     direct_host::Output,
     ffmpeg::{self, Codec, Config},

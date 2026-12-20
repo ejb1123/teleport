@@ -12,5 +12,6 @@
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSAudioCaptureUsageDescription</key><string>Teleport shares system playback with the connected viewer when desktop audio sharing is enabled.</string>
   <key>NSMicrophoneUsageDescription</key><string>Teleport sends your microphone to the remote computer while microphone passthrough is turned on.</string>
 </dict></plist>

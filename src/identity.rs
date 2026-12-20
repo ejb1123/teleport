@@ -1,9 +1,6 @@
 //! Persistent host identity is opt-in. Never silently replace existing credentials.
-#[cfg(unix)]
 use crate::protocol::Pairing;
-#[cfg(unix)]
-use anyhow::ensure;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use base64::Engine;
 use std::{
     fs,
@@ -88,23 +85,62 @@ pub fn write_new(path: &Path, contents: &[u8]) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(windows)]
+fn check_windows_path(path: &Path, directory: bool) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(
+        (if directory {
+            metadata.is_dir()
+        } else {
+            metadata.is_file()
+        }) && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+        "host identity must be a regular file or directory without reparse points"
+    );
+    crate::windows::check_private(path)
+}
+
+#[cfg(windows)]
+pub fn private_file(path: &Path) -> Result<()> {
+    check_windows_path(path, false)
+}
+
+pub fn private_directory(directory: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let metadata = fs::symlink_metadata(directory)?;
+        ensure!(
+            metadata.uid() == unsafe { libc::geteuid() },
+            "identity directory must be owned by the current user"
+        );
+        ensure!(
+            metadata.is_dir() && metadata.mode() & 0o077 == 0,
+            "identity directory must be private (chmod 700), not a symlink"
+        );
+    }
+    #[cfg(windows)]
+    check_windows_path(directory, true)?;
+    Ok(())
+}
+
 pub fn open(directory: &Path) -> Result<Identity> {
-    if !directory.exists() {
+    if !directory.try_exists()? {
+        #[cfg(unix)]
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(directory)?;
+        #[cfg(windows)]
+        {
+            if let Some(parent) = directory.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::create_dir(directory)?;
+            crate::windows::restrict_to_user(directory)?;
+        }
     }
-    let metadata = fs::symlink_metadata(directory)?;
-    ensure!(
-        metadata.uid() == unsafe { libc::geteuid() },
-        "identity directory must be owned by the current user"
-    );
-    ensure!(
-        metadata.is_dir() && metadata.mode() & 0o077 == 0,
-        "identity directory must be private (chmod 700), not a symlink"
-    );
+    private_directory(directory)?;
     let certificate = directory.join("certificate.pem");
     let key = directory.join("key.pem");
     let pairing = directory.join("pairing.json");
@@ -122,6 +158,10 @@ pub fn open(directory: &Path) -> Result<Identity> {
         ensure!(
             !pairing.exists(),
             "pairing file exists without its identity"
+        );
+        ensure!(
+            !directory.join("access.json").try_exists()?,
+            "access database exists without its host identity"
         );
         let certified = rcgen::generate_simple_self_signed(vec!["teleport.local".into()])?;
         write_new(

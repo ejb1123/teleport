@@ -17,8 +17,11 @@ run the following, then open the launcher and connect to the saved desktop.
 
 The code works once and expires after five minutes. The paired viewer
 can see your entire primary display until you stop the host with Ctrl+C.
-The host sends H.264 video only. It provides no remote input, audio or
-clipboard. A new host process needs fresh pairing.
+This command starts a view-only session. Add --input on the host to allow
+keyboard and mouse control, --clipboard for explicit text transfers or
+--audio for system playback. Enable the clipboard on the client too.
+The command above needs fresh pairing after restart. See docs/windows.md
+for persistent identity, Teleport account login and permission details.
 
 The client saves desktops and credentials under %APPDATA%\Teleport.
 It decodes H.264, HEVC and AV1 with FFmpeg, trying D3D11VA, NVDEC and

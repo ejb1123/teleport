@@ -1,7 +1,7 @@
 # Teleport
 
 A native, low-latency remote desktop and game-streaming app for **Linux hosts**
-and **macOS / Linux clients**, with a [Windows x64 client preview](docs/windows.md), written in Rust. A [view-only host preview](#view-only-host-preview) also runs on macOS and Windows. On supported Linux hosts, video goes straight from the
+and **macOS / Linux clients**, with a [Windows x64 client preview](docs/windows.md), written in Rust. A [direct host preview](#direct-host-preview) also runs on macOS and Windows. On supported Linux hosts, video goes straight from the
 GPU (DMA-BUF capture into NVENC or VA-API) over [Media over QUIC](https://moq.dev/),
 end-to-end encrypted, with no cloud account, browser or hosted service in the
 middle. A self-hosted or public MoQ relay (including Cloudflare's) is optional,
@@ -41,7 +41,7 @@ for hosts you can't reach directly.
 |---|---|---|---|
 | Linux host (KDE Wayland, NVIDIA RTX 3080, Intel UHD 630) | ✅ daily use | | AMD, GNOME, wlroots |
 | Linux client | ✅ | | |
-| macOS and Windows view-only hosting | | Synthetic video over QUIC, Windows capture under Wine | Physical capture, permissions and hardware encoding |
+| macOS and Windows direct hosting | | Synthetic video over QUIC, Windows capture under Wine | Physical capture, permissions and hardware encoding |
 | Windows x64 client preview | | Wine tests | Physical Windows, GPU drivers and display latency |
 | macOS client | ✅ connects and streams | scrolling feel, Metal paths | Apple AV1, 4:4:4 |
 | Zero-copy capture / NVENC / Intel VA-API | ✅ | | AMD |
@@ -234,6 +234,14 @@ keyboard, map local displays, send or receive clipboard text, enter fullscreen,
 reconnect, or disconnect. Hover over a button for its action. Toolbar clicks
 stay local. A failed connection offers **Retry** and **Cancel**.
 
+Select **1:1** in the toolbar or start the native client with `--pixel-perfect`
+to center the decoded image at its original pixel size on each display. This
+avoids enlarging text on high-DPI screens. If the stream is larger than the
+window, the viewer shrinks it to keep the entire desktop accessible. Select
+**1:1** again to return to the default fit mode. The F8 session page shows
+the actual video size in display pixels. This setting changes only local
+presentation and cannot restore detail already lost during encoding.
+
 Stop the host with Ctrl+C. With `--identity-dir`, the certificate and pairing
 token survive host restarts, so your saved client pairing keeps working. Keep
 this directory private (0700); its credentials are 0600. Do not copy `key.pem`
@@ -266,7 +274,7 @@ for a second, and only if the stream would change (a resize by 10% or more).
 Explicit choices remain: native, 1080p-, 1440p-, 720p- or 4K-width; 60, 120,
 144, 165, 180 or 240 FPS (a cap); 8/20/40/80 Mbps; H.264/H.265/AV1. Auto bitrate is
 based on a 20 Mbps minimum and scales with pixel count and refresh rate.
-Examples include 20 Mbps at 1080p60, 29.9 Mbps at 4K60 and 39.8 Mbps at
+Examples include 20 Mbps at 1080p60, 44.8 Mbps at 4K60 and 59.7 Mbps at
 1440p180, with a 100 Mbps maximum. Explicit bitrate caps still take priority.
 Hosts from
 before 240 FPS support stream at most 120 FPS; the client says so and clamps.
@@ -408,14 +416,16 @@ pixel path. On Linux, compatible CUDA/OpenGL and VA-API/EGL renderers can
 keep SDR video on the GPU. Other paths may download frames and upload
 NV12 or RGB textures to SDL. `--software-decoder` forces CPU decoding.
 
-An experimental macOS SDR path is available with
-`TELEPORT_MAC_GPU_VIDEO=1 ./result/bin/teleport` after `nix build`.
-It imports VideoToolbox's IOSurface-backed NV12 planes directly into Metal for
-H.264/H.265, avoiding application CPU video mapping, conversion and upload.
-F8 reports the Metal device and pixel path. This is opt-in pending Mac hardware
-acceptance; unset the variable to use normal rendering. HDR retains its existing
-P010 upload path, and UI panels still use CPU readback/upload. See
-[GPU video testing and limitations](docs/hdr-presentation.md#experimental-gpu-resident-sdr-video).
+On macOS, direct FFmpeg tries Metal automatically when VideoToolbox can
+decode 8-bit 4:2:0 H.264 or H.265 SDR. Compatible IOSurface-backed frames
+stay on the GPU. Set `TELEPORT_MAC_GPU_VIDEO=0` to compare SDL upload.
+HDR still uses P010 upload. See [Metal testing and limitations](docs/hdr-presentation.md#experimental-gpu-resident-sdr-video).
+
+On Windows, the main viewer tries [D3D11VA to D3D11](docs/windows.md#client-media)
+for compatible 8-bit NV12 video. GPU copies replace the CPU download and
+upload when the devices can share textures. Set `TELEPORT_ZERO_COPY=0` to
+disable this path. Both platforms fall back to SDL upload on unsupported
+frames. Check F8 for the active path. Physical device tests are pending.
 
 Check the rendering device in F8. SDL can report acceleration with a CPU
 renderer such as llvmpipe. On NixOS the package and development shell use
@@ -470,7 +480,7 @@ nix run .
 
 Nixpkgs 26.05 is pinned to retain Intel Mac support.
 
-## View-only host preview
+## Direct host preview
 
 On a Mac or Windows PC, start Teleport in a terminal with the LAN or VPN
 address of the computer whose main display you want to share. For example,
@@ -484,22 +494,84 @@ stream on that port. Give the viewer the displayed six-digit code privately.
 On the viewing computer, run `teleport pair 192.168.1.10:4443`, enter the code
 at the prompt, then open Teleport and connect to the saved desktop. The code
 expires after five minutes, five attempts or one successful use. The paired
-viewer can reconnect until you stop the host with Ctrl+C. Restarting creates
+viewer can reconnect until you stop the host with Ctrl+C. Without `--identity-dir`, restarting creates
 a new host certificate. After confirming the restart with the host owner,
 remove the expired desktop from the launcher before entering the new code.
 Teleport refuses to overwrite an existing certificate pin.
 
-The preview shares the entire main screen, including the cursor, with one
-viewer at a time. It supports direct H.264 SDR video only. Input control,
-audio, clipboard, extra monitors, relay and persistent accounts require the
-Linux host. Set `--fps` (1–60) and `--bitrate` (1000–100000 kbit/s) on the
-host. Defaults are 60 fps and 30000 kbit/s.
+The default session shares the entire main screen and cursor with one
+viewer. Add only the permissions you want to grant when starting the host.
+For example, to allow remote control and sound while keeping the clipboard
+private, run
+
+```sh
+teleport host --pair --listen 192.168.1.10:4443 --input --audio
+```
+
+- `--input` enables keyboard, pointer, buttons and scrolling. This gives
+  the viewer control of the logged-in desktop. Windows also accepts
+  relative pointer movements. On macOS, grant Accessibility permission.
+- `--clipboard` allows the viewer to request or replace clipboard text.
+- `--audio` shares system playback in stereo, including notifications.
+  Microphone audio is excluded. On macOS this requires macOS 13 or later
+  and Screen & System Audio Recording permission.
+
+These hosts use direct H.264 SDR. Set `--fps` (1–60) and `--bitrate`
+(1000–100000 kbit/s) on the host. Defaults are 60 fps and 30000 kbit/s.
+Additional monitors, adaptive stream settings and relay hosting require
+the Linux host.
 
 On macOS, approve Screen Recording in **Privacy & Security** when prompted.
 If macOS requires a restart, relaunch Teleport and pair again. Capture uses
 AVFoundation and attempts hardware VideoToolbox encoding before falling back
 to x264. See [Windows capture and encoding](docs/windows.md#share-your-main-display)
 for details of the Windows path.
+
+### Keep a Mac or Windows host identity
+
+Choose one access method each time you start sharing. Use a dedicated private
+directory on a local disk. On macOS, set the path in your terminal.
+
+```sh
+HOST_DIR="$HOME/Library/Application Support/Teleport/direct-host"
+```
+
+On Windows, set it in PowerShell.
+
+```powershell
+$HOST_DIR = Join-Path $env:LOCALAPPDATA "Teleport\direct-host"
+```
+
+To create a Teleport account on this host, replace the example address with
+your LAN or VPN address and run the following command. It starts sharing
+after you confirm a new passphrase of at least 12 characters at hidden prompts.
+
+```sh
+teleport host --listen 192.168.1.10:4443 --identity-dir "$HOST_DIR" --set-password studio
+```
+
+On the client, add the desktop and choose **Connect → Teleport account**.
+Enter `studio` and the Teleport passphrase. Verify the fingerprint against
+the host terminal. The client saves a device credential. This host-local
+account is independent of your macOS or Windows login.
+
+On later starts, use the same directory and enable the existing account.
+
+```sh
+teleport host --listen 192.168.1.10:4443 --identity-dir "$HOST_DIR" --password-login
+```
+
+This enables TCP password enrollment and accepts saved password devices over
+UDP. It grants no extra input, clipboard or audio permissions. Stop sharing
+with Ctrl+C. To replace the account or revoke all password devices, stop the
+host and repeat `--set-password`. This preview has no individual device
+management UI. Keep the identity directory private and use one host process
+per directory.
+
+For a temporary viewer, use `--pair` in place of `--password-login`. With
+`--identity-dir`, the certificate stays the same and the pairing credential
+expires when the host exits. Password devices cannot connect in this mode.
+Without `--identity-dir`, pairing also generates a fresh certificate.
 
 ## Synthetic test
 
@@ -573,7 +645,7 @@ desktop capture and portal permissions.
 - Without a relay: direct LAN/VPN connections only. A bitrate above available bandwidth
   causes skipped video groups. Severe control loss/reordering disconnects the
   session instead of silently dropping keyboard/button events.
-- The [Windows client preview](docs/windows.md) is unsigned and needs physical Windows testing. Windows and macOS hosting is limited to the [view-only preview](#view-only-host-preview).
+- The [Windows client preview](docs/windows.md) is unsigned and needs physical Windows testing. Windows and macOS hosting is limited to the [direct host preview](#direct-host-preview).
 - Installers without Nix (AppImage, .deb/.rpm, client Flatpak, signed and
   notarised Mac `.app`) are built from the flake but not published yet, and
   the Mac app has not been built on a Mac; see

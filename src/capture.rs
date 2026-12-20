@@ -2059,7 +2059,7 @@ mod tests {
             monitor.refresh_mhz,
             crate::protocol::MAX_FPS,
         );
-        assert_eq!((choice.width, choice.bitrate), (0, 29_859));
+        assert_eq!((choice.width, choice.bitrate), (0, 44_789));
         assert_eq!((capture.width, capture.height), (1920, 1080));
         capture.select_monitor(1).await?;
         assert_eq!(capture.input_size(0)?, (1920, 1080));

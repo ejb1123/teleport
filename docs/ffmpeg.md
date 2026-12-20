@@ -64,6 +64,32 @@ Set that variable independently on the host/client being compared. Building does
 not update an installed host service. The old GStreamer VideoToolbox patch applies
 only to the legacy backend.
 
+## Automatic bitrate and scrolling detail
+
+When matching a viewer, Teleport takes the higher of the 20 Mbps baseline
+(scaled by the square root of refresh above 60 Hz) and 0.09 bits per pixel
+per frame, up to 100 Mbps. Before client negotiation a Linux host starts
+with an 8 Mbps baseline and the same pixel budget. Explicit caps, the
+host's shared bandwidth policy and congestion control still apply.
+
+On an RTX 3080, the low-latency H.264 NVENC path encoded 90 frames of
+high-contrast one-pixel strokes scrolling seven rows per frame. The software
+decoder returned all 90 frames in each run. Luma PSNR compares every 17th
+pixel against the original frame by timestamp, rotating the sample offset.
+Higher values mean less distortion. The pattern is deliberately dense and
+does not measure colour fidelity, display scaling or real-world legibility.
+
+| Stream | Previous → new viewer target (Mbps) | Actual encoded rate (Mbps) | Luma PSNR (dB) |
+| --- | --- | --- | --- |
+| 1080p240 | 40.00 → 44.79 | 40.06 → 44.80 | 21.22 → 21.48 |
+| 1440p120 | 28.28 → 39.81 | 28.30 → 39.94 | 20.60 → 21.66 |
+| 4K60 | 29.86 → 44.79 | 29.88 → 45.31 | 20.64 → 21.75 |
+
+Run `cargo test --locked --bin teleport scrolling_detail_benchmark -- --ignored --nocapture`
+with NVENC available. For coloured text on compatible hardware, also try
+[4:4:4 chroma](#444-chroma). A larger bitrate alone cannot restore discarded
+colour samples.
+
 ## Encoder presets
 
 `--encoder-preset latency|balanced|quality` (host default for its clients;
@@ -433,16 +459,17 @@ frame drops from 8–31 ms to 0.8–1.6 ms at 1080p and 4K on both GPUs, and the
 real KDE desktop (KWin on the RTX 3080, 2560x1440) went from 17.8 ms CPU and
 59 ms capture→packet per frame to 1.4 ms and 9 ms.
 
-Quick Sync, software decoding and macOS still download frames: everything
-else below applies to them. Encoding without DMA-BUF capture likewise
+Quick Sync and software decoding still use CPU-addressable frames. Encoding without DMA-BUF capture likewise
 receives CPU-addressable captured pixels and uploads when the hardware API
 requires it.
 Direct codecs provide explicit buffer ownership and timing; they do not prove
 that the reported Intel UHD 630 black flashes are fixed.
 
-The existing experimental macOS native-surface path
-(`TELEPORT_MAC_GPU_VIDEO=1`) currently requires `TELEPORT_VIDEO_BACKEND=gstreamer`.
-With direct FFmpeg the client prints a warning and uses normal rendering. FFmpeg-to-Metal presentation remains future work.
+The main viewer automatically attempts [VideoToolbox to Metal](hdr-presentation.md)
+for supported macOS H.264/H.265 SDR sessions and [D3D11VA to Direct3D 11](windows.md#client-media)
+for compatible Windows NV12 sessions. Both can fall back to CPU upload.
+For comparison, disable Metal with `TELEPORT_MAC_GPU_VIDEO=0` or disable
+the Windows GPU transfer with `TELEPORT_ZERO_COPY=0`.
 
 Verified here: software H.264/H.265, Main10 round-trip and SDR rejection,
 NVENC and Intel VA-API H.264/H.265 feeding CUDA and Intel VA-API decoders, bitrate reopen/reset,

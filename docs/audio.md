@@ -2,14 +2,28 @@
 
 ## Desktop audio
 
-Off by default. Start the host with `--audio-source YOUR_OUTPUT.monitor`
+Desktop audio is off by default. On Linux, start the host with `--audio-source YOUR_OUTPUT.monitor`
 (`pactl list short sources` lists them; only `.monitor` names are accepted,
 never a microphone). By default the host sends 10 ms stereo Opus packets,
 one per MoQ group. The client times them by sequence number with an adaptive
 playout delay and conceals missing ones (docs/review-2026-10.md, M8). **Audio** in the session
 toolbar or `--mute` mutes playback.
 
-### Quality (G21)
+### Windows and macOS direct hosts
+
+Add `--audio` to the [direct host command](../README.md#direct-host-preview)
+to share system playback, including notifications, with the authenticated
+viewer. Windows uses WASAPI loopback on the default multimedia output.
+macOS 13 or later uses ScreenCaptureKit and requires Screen & System Audio
+Recording permission. Allow access and reconnect if the first attempt
+times out. Neither host opens a microphone for desktop audio.
+
+Direct hosts send 48 kHz stereo Opus at 128 kbit/s in 10 ms packets.
+To check playback, play a test tone in another application on the host
+and listen on the viewer. Disconnect, restart the host without `--audio`
+and verify the viewer no longer hears the tone.
+
+### Linux host quality (G21)
 
 | Option | Host (default for clients) | Client (this session) |
 | --- | --- | --- |

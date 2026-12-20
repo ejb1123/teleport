@@ -52,6 +52,10 @@ pub fn route_pointer(
 
 pub struct Chrome {
     fullscreen: bool,
+    /// Last drawable for this window, in physical pixels. Each monitor may
+    /// have a different backing scale, including fractional desktop scales.
+    output: Option<(u32, u32)>,
+    pub pixel_perfect: bool,
     visible: bool,
     revealing: bool,
     last_interaction: Instant,
@@ -61,6 +65,8 @@ impl Chrome {
     pub fn new() -> Self {
         Self {
             fullscreen: false,
+            output: None,
+            pixel_perfect: false,
             visible: true,
             revealing: false,
             last_interaction: Instant::now(),
@@ -122,12 +128,20 @@ impl Chrome {
             || ((!self.visible || self.revealing) && reveal_rect(width).contains_point((x, y)))
     }
 
-    /// Controls always overlay the stream, so toggling them cannot shift a
-    /// remote pointer or force an extra video rescale.
-    pub fn rect(&self, window: (u32, u32), image: (u32, u32)) -> Rect {
-        let available = (window.0.max(1), window.1.max(1));
-        let scale = (available.0 as f64 / image.0.max(1) as f64)
+    /// Calculate the destination once in drawable pixels, before any
+    /// rounding to logical window coordinates. Never crop an oversized frame.
+    pub fn video_rect(&mut self, output: (u32, u32), image: (u32, u32)) -> Rect {
+        self.output = Some(output);
+        self.destination(output, image)
+    }
+
+    fn destination(&self, output: (u32, u32), image: (u32, u32)) -> Rect {
+        let available = (output.0.max(1), output.1.max(1));
+        let mut scale = (available.0 as f64 / image.0.max(1) as f64)
             .min(available.1 as f64 / image.1.max(1) as f64);
+        if self.pixel_perfect {
+            scale = scale.min(1.0);
+        }
         let width = (image.0.max(1) as f64 * scale).round().max(1.0) as u32;
         let height = (image.1.max(1) as f64 * scale).round().max(1.0) as u32;
         Rect::new(
@@ -135,6 +149,20 @@ impl Chrome {
             (available.1.saturating_sub(height) / 2) as i32,
             width,
             height,
+        )
+    }
+
+    /// The logical rectangle is only for UI layout and cursor warping.
+    pub fn rect(&self, window: (u32, u32), image: (u32, u32)) -> Rect {
+        let output = self.output.unwrap_or(window);
+        let dest = self.destination(output, image);
+        let x = f64::from(window.0) / f64::from(output.0.max(1));
+        let y = f64::from(window.1) / f64::from(output.1.max(1));
+        Rect::new(
+            (f64::from(dest.x()) * x).round() as i32,
+            (f64::from(dest.y()) * y).round() as i32,
+            (f64::from(dest.width()) * x).round() as u32,
+            (f64::from(dest.height()) * y).round() as u32,
         )
     }
 
@@ -148,14 +176,13 @@ impl Chrome {
         if self.blocks_pointer(x, y, window.0) || image.0 == 0 || image.1 == 0 {
             return None;
         }
-        let rect = self.rect(window, image);
-        if !rect.contains_point((x, y)) {
-            return None;
-        }
-        Some((
-            (x - rect.x()) as f64 / rect.width() as f64,
-            (y - rect.y()) as f64 / rect.height() as f64,
-        ))
+        let output = self.output.unwrap_or(window);
+        let rect = self.destination(output, image);
+        let pixel_x = f64::from(x) * f64::from(output.0) / f64::from(window.0.max(1));
+        let pixel_y = f64::from(y) * f64::from(output.1) / f64::from(window.1.max(1));
+        let u = (pixel_x - f64::from(rect.x())) / f64::from(rect.width());
+        let v = (pixel_y - f64::from(rect.y())) / f64::from(rect.height());
+        ((0.0..1.0).contains(&u) && (0.0..1.0).contains(&v)).then_some((u, v))
     }
 }
 
@@ -298,6 +325,62 @@ mod tests {
         assert!(chrome.pointer(-1, 500, window, window).is_none());
         assert!(chrome.pointer(1920, 500, window, window).is_none());
         assert!(chrome.pointer(960, 1080, window, window).is_none());
+    }
+
+    #[test]
+    fn actual_pixels_center_on_hidpi_and_keep_the_pointer_in_the_image() {
+        let mut chrome = Chrome::new();
+        chrome.hide();
+        chrome.pixel_perfect = true;
+        let window = (960, 540);
+        let frame = (1918, 1078);
+        assert_eq!(
+            chrome.video_rect((1920, 1080), frame),
+            Rect::new(1, 1, 1918, 1078)
+        );
+        assert_eq!(chrome.pointer(480, 270, window, frame), Some((0.5, 0.5)));
+        assert_eq!(chrome.pointer(0, 270, window, frame), None);
+        assert_eq!(
+            chrome.pointer(1, 270, window, frame),
+            Some((1.0 / 1918.0, 0.5))
+        );
+        let frame = (800, 600);
+        assert_eq!(
+            chrome.video_rect((1920, 1080), frame),
+            Rect::new(560, 240, 800, 600)
+        );
+        assert_eq!(chrome.pointer(280, 120, window, frame), Some((0., 0.)));
+        assert_eq!(chrome.pointer(680, 420, window, frame), None);
+        assert_eq!(chrome.rect(window, frame), Rect::new(280, 120, 400, 300));
+    }
+
+    #[test]
+    fn actual_pixels_fit_oversized_frames_and_do_not_crop_at_fractional_scales() {
+        let mut chrome = Chrome::new();
+        chrome.hide();
+        chrome.pixel_perfect = true;
+        let output = (1500, 1000);
+        let frame = (3840, 2160);
+        assert_eq!(
+            chrome.video_rect(output, frame),
+            Rect::new(0, 78, 1500, 844)
+        );
+        assert_eq!(
+            chrome.pointer(600, 400, (1200, 800), frame),
+            Some((0.5, 0.5))
+        );
+        assert!(chrome.pointer(600, 63, (1200, 800), frame).is_some());
+        assert!(chrome.pointer(600, 62, (1200, 800), frame).is_none());
+        let frame = (960, 640);
+        assert_eq!(
+            chrome.video_rect(output, frame),
+            Rect::new(270, 180, 960, 640)
+        );
+        chrome.pixel_perfect = false;
+        assert_eq!(
+            chrome.video_rect(output, frame),
+            Rect::new(0, 0, 1500, 1000)
+        );
     }
 
     #[test]

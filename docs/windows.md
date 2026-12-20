@@ -42,12 +42,25 @@ On the viewing computer, run the following and enter the code when prompted.
 .\teleport.exe
 ```
 
-Connect to the saved desktop in the launcher. The viewer has access to
-the entire primary display until the host stops. Press Ctrl+C on the host
-to revoke access. A new host process creates a fresh certificate and
-credential. Pair again after removing the expired saved desktop.
-The host serves one viewer at a time, with no input injection, clipboard,
-audio, relay or guest management.
+Connect to the saved desktop in the launcher. One viewer can see the entire
+primary display until you press Ctrl+C on the host. Without `--identity-dir`,
+restarting creates a new host certificate. Confirm the restart with the owner,
+remove the expired desktop and pair again. See the [direct host guide](../README.md#direct-host-preview)
+for persistent identity and Teleport account login.
+
+The default share is view-only. Grant additional access by adding the flags
+you need when starting the host.
+
+| Host option | Access granted |
+| --- | --- |
+| `--input` | Control the logged-in desktop with the keyboard, mouse and wheel. The Windows host accepts smooth scrolling, side buttons and relative mouse motion. |
+| `--clipboard` | Send or request text explicitly from the client session toolbar. Enable clipboard access on the client too. Each transfer is limited to 64 KiB of UTF-8 text. |
+| `--audio` | Hear the default output device's stereo playback through WASAPI loopback, including notifications. The host never selects a microphone as a fallback. |
+
+Keyboard and pointer events use Windows SendInput. Elevated windows can
+reject them, and the secure desktop and Ctrl+Alt+Del remain local. The
+host releases session-held keys and buttons when the viewer disconnects.
+Relay hosting and guest management require Linux.
 
 Capture uses GDI and includes the cursor. The host converts pixels to
 limited-range BT.709 NV12 on the CPU, then tries to encode the first H.264
@@ -64,10 +77,20 @@ with current GPU drivers installed to see which decoders produced frames.
 The bundle includes software H.264 encoding for hosting. HEVC and AV1 are decode-only.
 Use `--software-decoder` on the client command to compare playback.
 
-Decoded hardware frames are downloaded for SDL texture upload. This path
-uses NV12 when available and RGB for full-chroma streams. Windows HDR
-presentation and zero-copy display are unavailable. The Windows decoder
-uses a worker thread and the shared frame recovery logic without GStreamer.
+On the primary window, D3D11VA can keep 8-bit SDR NV12 frames on the
+GPU. The packaged SDL compatibility library must select the Direct3D 11
+renderer and expose a native NV12 texture. Two GPU copies transfer the
+decoder slice through a shared texture to the renderer on the same adapter.
+Hardware decode alone does not guarantee GPU presentation. Check F8 for
+`D3D11VA / D3D11 NV12`. Set `TELEPORT_ZERO_COPY=0` to compare CPU upload.
+
+Incompatible adapters, unsupported formats and failed texture transfers
+use SDL upload. Full chroma uses RGB. Windows HDR presentation remains
+unavailable. On a native Windows GPU, run the test executable with
+`--ignored d3d11va_presentation_matches_cpu_decode --test-threads=1` to
+compare the rendered pixels with a CPU reference. Test resize, minimize,
+reconnect and adapter changes separately.
+
 Audio uses SDL and libopus with stereo, 5.1 or 7.1 output. Microphone
 forwarding does not provide echo cancellation, so use headphones.
 
@@ -78,17 +101,27 @@ nix develop .#windows --command cargo clippy --locked --bin teleport -- -D warni
 nix develop .#windows --command cargo test --locked --bin teleport --no-run
 ```
 
-Copy the resulting test executable next to the extracted DLLs. Run the
-`windows_worker_delivers_video_after_reset`, `embedded_probe_streams` and
-`audio::tests` filters on the executable. For an optional Wine smoke test
-on Linux, extract the ZIP, change to its directory and run
-`wine ./teleport.exe --version` and `wine ./teleport.exe doctor`.
-For the full suite, use Wine Staging 11.19 or a native Windows machine.
-On this Linux test system Wine 11.0 reported an Everyone ACL on files
-restricted to the current user. Teleport rejected those files as intended.
-On an isolated test display, run the test executable with
+For a Linux smoke test, install Python 3, Wine Staging 11.19, Xvfb and
+PulseAudio with `pactl` and `pacat`. Pass the test executable path printed
+by Cargo and the ZIP built above.
+
+```sh
+python3 tools/windows-host-smoke.py result-windows/*.zip /path/to/teleport-tests.exe
+```
+
+The script runs the default suite and six integration tests in a temporary
+Wine prefix with a separate X display and a synthetic stereo output. It
+sets `umask 077` so Wine models private files correctly. With broader
+permissions Wine can report an Everyone ACL and Teleport will reject the
+files. The script leaves the normal desktop, clipboard and sound devices alone.
+
+On Windows, copy the test executable next to the extracted DLLs and run it.
+On a dedicated test desktop, run the test executable with
 `--ignored capture_encode_decode_and_stop` to exercise GDI, encoding and
-decoding. Wine Staging 11.19 lacks the Windows UDP ECN receive options
+decoding. The `--ignored windows_control_and_clipboard_session` test
+moves the pointer, presses and releases keys and buttons, and replaces
+clipboard text. For `--ignored wasapi_captures_playback`, play a test tone
+on a dedicated output device. Wine Staging 11.19 lacks the Windows UDP ECN receive options
 required by Quinn, so network sessions need native Windows verification.
 
 Validate real GPU offload, networking, audio devices, keyboard capture and

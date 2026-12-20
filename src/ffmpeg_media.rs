@@ -1877,6 +1877,21 @@ async fn gpu_replacement_changes_output_without_rebuilding_the_pipeline() -> Res
 
 #[cfg(all(test, windows))]
 #[test]
+fn d3d11va_interop_failure_keeps_decoder_and_changes_output_once() {
+    let mut cfg = config("d3d11va", VideoCodec::H264.into(), 3);
+    use_cpu_output(&mut cfg);
+    use_cpu_output(&mut cfg);
+    assert_eq!(cfg.name, "d3d11va");
+    assert_eq!(cfg.output, 1);
+    for output in [0, 1, 2] {
+        cfg.output = output;
+        use_cpu_output(&mut cfg);
+        assert_eq!(cfg.output, output);
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
 fn windows_worker_delivers_video_after_reset() -> Result<()> {
     for codec in [VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1] {
         let format = VideoFormat::from(codec);

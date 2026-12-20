@@ -56,6 +56,8 @@ mod pacing;
 mod pairing;
 #[cfg(target_os = "linux")]
 mod pen;
+#[cfg(any(windows, target_os = "macos", all(test, target_os = "linux")))]
+mod portable_identity;
 mod presence;
 #[cfg(target_os = "linux")]
 mod privacy;
@@ -212,7 +214,7 @@ enum Command {
     /// Share a Linux desktop (or a synthetic test screen).
     #[cfg(target_os = "linux")]
     Host(Box<host::Options>),
-    /// Share the main screen with one direct, view-only client (preview).
+    /// Share the main screen with one direct guest. View-only by default.
     #[cfg(any(windows, target_os = "macos"))]
     Host(direct_host::Options),
     /// Open a native remote desktop window.

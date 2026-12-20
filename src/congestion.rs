@@ -600,17 +600,21 @@ mod tests {
     #[test]
     fn transient_startup_queue_recovers_before_refresh_downgrade() {
         let start = Instant::now();
-        let mut rate = DelayRateController::new(29_859, start);
-        let mut ladder = Ladder::new(1920, 1080, 240, false, 29_859);
-        rate.observe(start + 400 * MS, Some(133), 13_415, 29_859, 0, false);
-        assert_eq!(rate.current(), 11_402);
-        for t in (500..5000).step_by(100) {
-            let now = start + t * MS;
-            let kbps = rate.current();
-            rate.observe(now, Some(1), kbps, kbps, 0, false);
-            assert_eq!(ladder.observe(now, rate.current()), None);
+        // Replay the original trace with both the old and current host budgets.
+        let target = crate::protocol::high_rate_bitrate(8000, 1920, 1080, 240);
+        for cap in [29_859, target] {
+            let mut rate = DelayRateController::new(cap, start);
+            let mut ladder = Ladder::new(1920, 1080, 240, false, cap);
+            rate.observe(start + 400 * MS, Some(133), 13_415, cap, 0, false);
+            assert_eq!(rate.current(), 11_402);
+            for t in (500..5000).step_by(100) {
+                let now = start + t * MS;
+                let kbps = rate.current();
+                rate.observe(now, Some(1), kbps, kbps, 0, false);
+                assert_eq!(ladder.observe(now, rate.current()), None);
+            }
+            assert_eq!(rate.current(), cap);
         }
-        assert_eq!(rate.current(), 29_859);
     }
 
     #[test]

@@ -1447,7 +1447,10 @@ impl Event {
                 matches!(*button, 1..=3 | BUTTON_BACK | BUTTON_FORWARD),
                 "unsupported button"
             ),
-            Self::Key { code, .. } => ensure!((1..=127).contains(code), "unsupported key"),
+            // F13–F24 are a separate evdev range above the main keyboard.
+            Self::Key { code, .. } => {
+                ensure!(matches!(code, 1..=127 | 183..=194), "unsupported key")
+            }
             Self::RelativeMotion { dx, dy } => ensure!(
                 dx.unsigned_abs() <= MAX_RELATIVE_MOTION
                     && dy.unsigned_abs() <= MAX_RELATIVE_MOTION,
@@ -1567,9 +1570,9 @@ pub const LEGACY_MAX_FPS: u32 = 120;
 pub const DEFAULT_FPS: u32 = 60;
 /// Baseline for automatic client bitrate in kbit/s, before size and FPS scaling.
 pub const AUTO_BITRATE: u32 = 20_000;
-/// Keep automatic bitrate above the H.264 adaptation floor (0.05 bits per
-/// pixel per frame), including at 4K60 and high refresh rates.
-const AUTO_BITS_PER_PIXEL: f64 = 0.06;
+/// Budget for scrolling detail above the 0.05 bits/pixel adaptation floor.
+/// See scrolling_detail_benchmark for the measured bandwidth tradeoff.
+const AUTO_BITS_PER_PIXEL: f64 = 0.09;
 
 /// Whole hertz from millihertz (179 960 → 180, 59 940 → 60); zero stays
 /// unknown.
@@ -2876,6 +2879,18 @@ mod tests {
     }
 
     #[test]
+    fn extended_function_keys_validate_without_admitting_unrelated_codes() {
+        for code in 183..=194 {
+            for down in [false, true] {
+                assert!(Event::Key { code, down }.validate().is_ok());
+            }
+        }
+        for code in [0, 128, 182, 195, u16::MAX] {
+            assert!(Event::Key { code, down: true }.validate().is_err());
+        }
+    }
+
+    #[test]
     fn high_frame_rates_are_capability_gated_both_ways() {
         // A new client reading an old host: no max_fps, no negotiation.
         let old: Desktop = serde_json::from_value(serde_json::json!({ "version": 2,
@@ -3018,18 +3033,21 @@ mod tests {
     #[test]
     fn automatic_bitrate_covers_pixel_rate_and_respects_the_protocol_limit() {
         for fps in [1, 30, 60] {
-            assert_eq!(high_rate_bitrate(8000, 1920, 1080, fps), 8000);
+            assert_eq!(
+                high_rate_bitrate(8000, 1920, 1080, fps),
+                if fps == 60 { 11_197 } else { 8000 }
+            );
             assert_eq!(auto_bitrate(2560, 1440, fps), AUTO_BITRATE);
         }
-        assert_eq!(auto_bitrate(3840, 2160, 30), AUTO_BITRATE);
-        assert_eq!(auto_bitrate(3840, 2160, 60), 29_859);
-        assert_eq!(auto_bitrate(3840, 2160, 120), 59_719);
-        assert_eq!(auto_bitrate(2560, 1440, 120), 28_284);
-        assert_eq!(auto_bitrate(2560, 1440, 180), 39_813);
-        assert_eq!(auto_bitrate(2560, 1440, 240), 53_084);
+        assert_eq!(auto_bitrate(3840, 2160, 30), 22_394);
+        assert_eq!(auto_bitrate(3840, 2160, 60), 44_789);
+        assert_eq!(auto_bitrate(3840, 2160, 120), 89_579);
+        assert_eq!(auto_bitrate(2560, 1440, 120), 39_813);
+        assert_eq!(auto_bitrate(2560, 1440, 180), 59_719);
+        assert_eq!(auto_bitrate(2560, 1440, 240), 79_626);
         // Host-side automatic settings use a smaller baseline.
-        assert_eq!(high_rate_bitrate(8000, 3840, 2160, 60), 29_859);
-        assert_eq!(high_rate_bitrate(8000, 1280, 720, 180), 13_856);
+        assert_eq!(high_rate_bitrate(8000, 3840, 2160, 60), 44_789);
+        assert_eq!(high_rate_bitrate(8000, 1280, 720, 180), 14_929);
         // Never above the protocol maximum, never below the base.
         assert_eq!(auto_bitrate(7680, 4320, 240), 100_000);
         assert_eq!(high_rate_bitrate(100_000, 320, 180, 240), 100_000);

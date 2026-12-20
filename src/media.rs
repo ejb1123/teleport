@@ -1110,7 +1110,6 @@ pub fn decoder_with_stats_output(
 /// (`Image::gpu`), decoded by `gpu_decoder` (the presenter's own GPU: "cuda"
 /// or "vaapi@<render node>"). Falls back to NV12 frames when that decoder is
 /// unavailable (or the stream is HDR), so callers must handle both.
-#[cfg(target_os = "linux")]
 pub fn decoder_with_gpu_frames(
     stats: Arc<crate::stats::StreamStats>,
     format: VideoFormat,
