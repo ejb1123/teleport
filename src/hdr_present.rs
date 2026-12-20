@@ -5,6 +5,16 @@
 use anyhow::{Result, ensure};
 use sdl2::rect::Rect;
 
+#[derive(Clone, Copy)]
+pub enum UiLayer {
+    Chrome,
+    Stats,
+    Warnings,
+    Guests,
+    Toast,
+    Cursor,
+}
+
 pub const SDR_WHITE_NITS: f64 = 203.0;
 
 /// BT.2020 non-constant-luminance, limited-range ST 2084 P010, little-endian,
@@ -108,7 +118,8 @@ impl HdrPresenter {
     pub fn device_name(&self) -> String {
         "unavailable".to_owned()
     }
-    pub fn set_chrome(&mut self, _overlay: &Overlay<'_>) -> Result<()> {
+    pub fn move_cursor(&mut self, _rect: Rect) {}
+    pub fn set_layer(&mut self, _layer: UiLayer, _overlay: Option<&Overlay<'_>>) -> Result<()> {
         anyhow::bail!("Metal presentation is only available on macOS")
     }
 
@@ -238,6 +249,8 @@ mod macos {
         fn CVPixelBufferGetHeightOfPlane(buffer: *mut c_void, plane: usize) -> usize;
     }
 
+    type UiTexture = (Rect, Retained<ProtocolObject<dyn MTLTexture>>);
+
     pub struct HdrPresenter {
         // The main-thread marker prevents moving Cocoa state to another thread.
         _main_thread: MainThreadMarker,
@@ -247,7 +260,7 @@ mod macos {
         queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
         video_pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
         ui_pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-        chrome: Option<(Rect, Retained<ProtocolObject<dyn MTLTexture>>)>,
+        layers: [Option<UiTexture>; UiLayer::Cursor as usize + 1],
         in_flight: VecDeque<InFlight>,
         surface_flights: VecDeque<SurfaceFlight>,
         surface_cache: Option<CfOwned>,
@@ -351,7 +364,7 @@ mod macos {
                     queue,
                     video_pipeline,
                     ui_pipeline,
-                    chrome: None,
+                    layers: Default::default(),
                     in_flight: VecDeque::new(),
                     surface_flights: VecDeque::new(),
                     surface_cache: None,
@@ -684,11 +697,21 @@ mod macos {
 
         /// Replace immutable UI content only on invalidation. Normal command
         /// buffers retain the old texture until all its GPU reads finish.
-        pub fn set_chrome(&mut self, overlay: &Overlay<'_>) -> Result<()> {
-            overlay.validate()?;
-            let texture = autoreleasepool(|_| self.upload_overlay(overlay))?;
-            self.chrome = Some((overlay.rect, texture));
+        pub fn set_layer(&mut self, layer: UiLayer, overlay: Option<&Overlay<'_>>) -> Result<()> {
+            self.layers[layer as usize] = if let Some(overlay) = overlay {
+                overlay.validate()?;
+                let texture = autoreleasepool(|_| self.upload_overlay(overlay))?;
+                Some((overlay.rect, texture))
+            } else {
+                None
+            };
             Ok(())
+        }
+
+        pub fn move_cursor(&mut self, rect: Rect) {
+            if let Some(cursor) = &mut self.layers[UiLayer::Cursor as usize] {
+                cursor.0 = rect;
+            }
         }
 
         fn upload_overlay(
@@ -714,7 +737,7 @@ mod macos {
             output: (u32, u32),
         ) -> Result<()> {
             encoder.setRenderPipelineState(&self.ui_pipeline);
-            if let Some((rect, texture)) = &self.chrome {
+            for (rect, texture) in self.layers.iter().flatten() {
                 unsafe {
                     encoder.setFragmentTexture_atIndex(Some(texture), 0);
                 }

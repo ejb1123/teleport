@@ -2673,6 +2673,12 @@ fn run_session(
     let mut hdr_frame_pending = false;
     let mut hdr_headroom: Option<f64> = None;
     let mut metal_chrome = None;
+    let mut metal_notices = None;
+    let mut metal_stats = None;
+    let mut metal_cursor_visible = false;
+    let mut cursor_dirty = false;
+    let mut page_key = None;
+    let mut page_lines = Vec::new();
     let mut text_cache = std::collections::HashMap::new();
     let mut texture = None;
     // Newest GPU-resident frame (zero-copy path), redrawn until replaced.
@@ -3055,6 +3061,7 @@ fn run_session(
                 Update::Cursor { cursor } => {
                     auto_lock.host_cursor(cursor.is_none());
                     remote_cursor.set_shape(cursor.as_ref());
+                    cursor_dirty = true;
                     cursor_image = cursor.filter(|image| image.validate().is_ok());
                     cursor_texture = None;
                 }
@@ -3911,54 +3918,57 @@ fn run_session(
         // cannot represent a single physical pixel margin on a Retina panel.
         let output_size = canvas.output_size().map_err(anyhow::Error::msg)?;
         let destination = chrome.video_rect(output_size, size);
-        canvas.set_logical_size(0, 0)?;
-        canvas.set_draw_color(sdl2::pixels::Color::RGB(12, 15, 20));
-        canvas.clear();
-        if let Some(texture) = &texture {
-            canvas
-                .copy(texture, None, destination)
-                .map_err(anyhow::Error::msg)?;
-            layers.push("video (SDL texture)");
-        }
-        #[cfg(any(target_os = "linux", windows))]
-        if let Some(_frame) = gpu_frame.as_ref() {
-            #[cfg(target_os = "linux")]
-            if !ZeroCopy::draw_or_download(
-                &mut zero_copy,
-                &mut canvas,
-                _frame,
-                destination,
-                &pipeline,
-            )? {
-                canvas.set_logical_size(window_size.0.max(1), window_size.1.max(1))?;
-                gpu_frame = None;
-                frame_decoded_at = None;
-                frame_latency = None;
-                pacer.clear();
-                continue;
+        let metal = hdr_presenter.is_some() && hdr_frame.is_some();
+        if !metal {
+            canvas.set_logical_size(0, 0)?;
+            canvas.set_draw_color(sdl2::pixels::Color::RGB(12, 15, 20));
+            canvas.clear();
+            if let Some(texture) = &texture {
+                canvas
+                    .copy(texture, None, destination)
+                    .map_err(anyhow::Error::msg)?;
+                layers.push("video (SDL texture)");
             }
-            if new_frame {
-                if total_frames == 0 {
-                    tracing::info!(
-                        width = destination.width(),
-                        height = destination.height(),
-                        "GPU video viewport"
-                    );
+            #[cfg(any(target_os = "linux", windows))]
+            if let Some(_frame) = gpu_frame.as_ref() {
+                #[cfg(target_os = "linux")]
+                if !ZeroCopy::draw_or_download(
+                    &mut zero_copy,
+                    &mut canvas,
+                    _frame,
+                    destination,
+                    &pipeline,
+                )? {
+                    canvas.set_logical_size(window_size.0.max(1), window_size.1.max(1))?;
+                    gpu_frame = None;
+                    frame_decoded_at = None;
+                    frame_latency = None;
+                    pacer.clear();
+                    continue;
                 }
-                last_frame = Instant::now();
-                if switch_ack && size == (desktop.width, desktop.height) {
-                    switching = false;
-                    awaiting_initial = false;
-                    switch_ack = false;
+                if new_frame {
+                    if total_frames == 0 {
+                        tracing::info!(
+                            width = destination.width(),
+                            height = destination.height(),
+                            "GPU video viewport"
+                        );
+                    }
+                    last_frame = Instant::now();
+                    if switch_ack && size == (desktop.width, desktop.height) {
+                        switching = false;
+                        awaiting_initial = false;
+                        switch_ack = false;
+                    }
+                    frames += 1;
+                    total_frames += 1;
                 }
-                frames += 1;
-                total_frames += 1;
+                #[cfg(target_os = "linux")]
+                layers.push("video (zero-copy GL)");
             }
-            #[cfg(target_os = "linux")]
-            layers.push("video (zero-copy GL)");
+            canvas.set_logical_size(window_size.0.max(1), window_size.1.max(1))?;
         }
-        canvas.set_logical_size(window_size.0.max(1), window_size.1.max(1))?;
-        if hdr_presenter.is_some() && hdr_frame.is_some() {
+        if metal {
             layers.push("video (Metal layer; UI composited on it)");
         }
         if stats.elapsed() >= Duration::from_secs(1) || stats_lines.is_empty() {
@@ -4440,28 +4450,46 @@ fn run_session(
                 state.hint().map(str::to_owned)
             };
             toolbar_content = Some((state, rtt.map(|value| value.as_millis())));
-            let latency = rtt.map_or_else(|| "— ms".into(), |v| format!("{} ms", v.as_millis()));
-            state.draw(
-                &mut canvas,
-                window_size.0,
-                theme,
-                |canvas, label, rect, color| {
-                    session_text(
-                        canvas,
-                        &creator,
-                        &mut session_fonts,
-                        &mut text_cache,
-                        label,
-                        rect,
-                        color,
-                    )
-                },
-                session_name,
-                &latency,
-            )?;
         } else {
             layers.push("reveal strip");
-            crate::appearance::rounded(&mut canvas, reveal_rect(window_size.0), theme.accent, 2)?;
+        }
+        let chrome_key = (toolbar_content, window_size, output_size, theme);
+        let chrome_changed = metal && metal_chrome != Some(chrome_key);
+        if !metal || chrome_changed || snapshot_request.window {
+            if metal {
+                canvas.set_logical_size(window_size.0.max(1), window_size.1.max(1))?;
+                canvas.set_draw_color(Color::RGB(12, 15, 20));
+                canvas.clear();
+            }
+            if let Some((state, _)) = toolbar_content {
+                let latency =
+                    rtt.map_or_else(|| "— ms".into(), |v| format!("{} ms", v.as_millis()));
+                state.draw(
+                    &mut canvas,
+                    window_size.0,
+                    theme,
+                    |canvas, label, rect, color| {
+                        session_text(
+                            canvas,
+                            &creator,
+                            &mut session_fonts,
+                            &mut text_cache,
+                            label,
+                            rect,
+                            color,
+                        )
+                    },
+                    session_name,
+                    &latency,
+                )?;
+            } else {
+                crate::appearance::rounded(
+                    &mut canvas,
+                    reveal_rect(window_size.0),
+                    theme.accent,
+                    2,
+                )?;
+            }
         }
         let mut toast_text = if notice_fresh {
             notice.clone()
@@ -4477,11 +4505,16 @@ fn run_session(
         // Overlays, laid out so none covers another (src/overlay.rs).
         let shown = warnings.visible(Instant::now());
         let guest_lines = guest_panel.lines(Instant::now());
-        let page_lines = if stats_page == 0 {
-            Vec::new()
-        } else {
-            crate::overlay::stats_page(&stats_lines, stats_page, keyboard_capture.active())
-        };
+        let page = (stats_page != 0).then_some((stats, stats_page, keyboard_capture.active()));
+        if page_key != page {
+            page_lines = match page {
+                Some((_, index, captured)) => {
+                    crate::overlay::stats_page(&stats_lines, index, captured)
+                }
+                None => Vec::new(),
+            };
+            page_key = page;
+        }
         let toast = !toast_text.is_empty();
         let placed = crate::overlay::layout(
             window_size,
@@ -4495,152 +4528,129 @@ fn run_session(
                 warning_lines: shown.len(),
             },
         );
-        let line_height = crate::overlay::PANEL_LINE as i32;
-        let mut text_panel = |canvas: &mut sdl2::render::Canvas<sdl2::video::Window>,
-                              panel: Rect,
-                              fill: Color,
-                              border: Color,
-                              ink: Color,
-                              lines: &[&str]|
-         -> Result<()> {
-            canvas.set_draw_color(fill);
-            canvas.fill_rect(panel).map_err(anyhow::Error::msg)?;
-            canvas.set_draw_color(border);
-            canvas.draw_rect(panel).map_err(anyhow::Error::msg)?;
-            for (index, text) in lines.iter().enumerate() {
-                session_text(
-                    canvas,
-                    &creator,
-                    &mut session_fonts,
-                    &mut text_cache,
-                    text,
-                    Rect::new(
-                        panel.x() + 10,
-                        panel.y() + 6 + index as i32 * line_height,
-                        panel.width().saturating_sub(20),
-                        20,
-                    ),
-                    ink,
-                )?;
-            }
-            Ok(())
-        };
-        // Notices and control hints share one slot.
-        if let Some(panel) = placed.toast {
+        use crate::hdr_present::UiLayer;
+        let panels = [placed.warnings, placed.guests, placed.toast];
+        let notices = (metal && panels.iter().any(Option::is_some)).then(|| {
+            (
+                panels,
+                window_size,
+                output_size,
+                theme,
+                shown
+                    .iter()
+                    .map(|line| line.to_string())
+                    .collect::<Vec<_>>(),
+                guest_lines.clone(),
+                toast_text.clone(),
+            )
+        });
+        let notices_changed = metal && metal_notices != notices;
+        let draw_notices =
+            !metal || snapshot_request.window || (notices_changed && notices.is_some());
+        if placed.toast.is_some() {
             layers.push("notice toast");
-            text_panel(
-                &mut canvas,
-                panel,
-                theme.background,
-                theme.border,
-                theme.ink,
-                &[toast_text.as_str()],
-            )?;
         }
-        // G22: concise warnings over the top left of the video.
-        if let Some(panel) = placed.warnings {
+        if placed.warnings.is_some() {
             layers.push("warnings");
-            text_panel(
-                &mut canvas,
-                panel,
-                Color::RGB(48, 26, 18),
-                Color::RGB(214, 128, 60),
-                Color::RGB(255, 196, 120),
-                &shown,
-            )?;
         }
-        // Shared sessions: approval prompts and access changes, top right.
-        if let Some(panel) = placed.guests {
+        if placed.guests.is_some() {
             layers.push("guest/notice panel");
-            let lines: Vec<&str> = guest_lines.iter().map(String::as_str).collect();
-            text_panel(
-                &mut canvas,
-                panel,
-                Color::RGB(16, 30, 50),
-                Color::RGB(88, 160, 232),
-                Color::RGB(196, 224, 255),
-                &lines,
-            )?;
         }
-        if let Some(panel) = placed.stats {
-            layers.push("F8 stats");
-            let panel_width = panel.width();
-            canvas.set_draw_color(Color::RGB(16, 23, 33));
-            canvas.fill_rect(panel).map_err(anyhow::Error::msg)?;
-            canvas.set_draw_color(Color::RGB(67, 103, 114));
-            canvas.draw_rect(panel).map_err(anyhow::Error::msg)?;
-            let graph_height = if stats_page == 1 && placed.stats_graph {
-                // Rolling graph under the title: frame time, latency, bitrate.
-                let series = [
-                    (&graph.frame_ms, 20.0, Color::RGB(99, 218, 193)),
-                    (&graph.latency_ms, 20.0, Color::RGB(240, 190, 90)),
-                    (&graph.mbps, 5.0, Color::RGB(130, 170, 250)),
-                ];
-                for (row, ((values, floor, color), label)) in
-                    series.into_iter().zip(&graph_labels).enumerate()
-                {
-                    let top = panel.y() + 40 + row as i32 * GRAPH_ROW;
+        if draw_notices {
+            let line_height = crate::overlay::PANEL_LINE as i32;
+            let mut text_panel = |canvas: &mut sdl2::render::Canvas<sdl2::video::Window>,
+                                  panel: Rect,
+                                  fill: Color,
+                                  border: Color,
+                                  ink: Color,
+                                  lines: &[&str]|
+             -> Result<()> {
+                canvas.set_draw_color(fill);
+                canvas.fill_rect(panel).map_err(anyhow::Error::msg)?;
+                canvas.set_draw_color(border);
+                canvas.draw_rect(panel).map_err(anyhow::Error::msg)?;
+                for (index, text) in lines.iter().enumerate() {
                     session_text(
-                        &mut canvas,
+                        canvas,
                         &creator,
                         &mut session_fonts,
                         &mut text_cache,
-                        label,
-                        Rect::new(panel.x() + 14, top + 8, 200, 20),
-                        color,
+                        text,
+                        Rect::new(
+                            panel.x() + 10,
+                            panel.y() + 6 + index as i32 * line_height,
+                            panel.width().saturating_sub(20),
+                            20,
+                        ),
+                        ink,
                     )?;
-                    let area = Rect::new(
-                        panel.x() + 220,
-                        top,
-                        panel_width.saturating_sub(234).max(1),
-                        GRAPH_ROW as u32 - 6,
-                    );
-                    canvas.set_draw_color(Color::RGB(28, 38, 52));
-                    canvas.fill_rect(area).map_err(anyhow::Error::msg)?;
-                    let (points, _) = crate::overlay::Graph::points(values, area, floor);
-                    if points.len() > 1 {
-                        canvas.set_draw_color(color);
-                        canvas.draw_lines(&points[..]).map_err(anyhow::Error::msg)?;
-                    }
                 }
-                GRAPH_HEIGHT as i32
-            } else {
-                0
+                Ok(())
             };
-            // Lines cut by a short window say so on the last one shown.
-            let fit = placed.stats_lines;
-            let cut = page_lines.len() - fit;
-            for (index, line) in page_lines.iter().take(fit).enumerate() {
-                let more;
-                let line = if cut > 0 && index + 1 == fit && index > 0 {
-                    more = format!("… {} more lines: enlarge the window", cut + 1);
-                    &more
-                } else {
-                    line
-                };
-                let offset = if index == 0 { 0 } else { graph_height };
-                session_text(
+            // Notices and control hints share one slot.
+            if let Some(panel) = placed.toast {
+                text_panel(
+                    &mut canvas,
+                    panel,
+                    theme.background,
+                    theme.border,
+                    theme.ink,
+                    &[toast_text.as_str()],
+                )?;
+            }
+            // G22: concise warnings over the top left of the video.
+            if let Some(panel) = placed.warnings {
+                text_panel(
+                    &mut canvas,
+                    panel,
+                    Color::RGB(48, 26, 18),
+                    Color::RGB(214, 128, 60),
+                    Color::RGB(255, 196, 120),
+                    &shown,
+                )?;
+            }
+            // Shared sessions: approval prompts and access changes, top right.
+            if let Some(panel) = placed.guests {
+                let lines: Vec<&str> = guest_lines.iter().map(String::as_str).collect();
+                text_panel(
+                    &mut canvas,
+                    panel,
+                    Color::RGB(16, 30, 50),
+                    Color::RGB(88, 160, 232),
+                    Color::RGB(196, 224, 255),
+                    &lines,
+                )?;
+            }
+        }
+        let stats_key = placed.stats.map(|rect| {
+            (
+                page,
+                rect,
+                placed.stats_graph,
+                placed.stats_lines,
+                window_size,
+                output_size,
+            )
+        });
+        let stats_panel = StatsPanel {
+            lines: &page_lines,
+            fit: placed.stats_lines,
+            show_graph: stats_page == 1 && placed.stats_graph,
+            graph: &graph,
+            labels: &graph_labels,
+        };
+        if let Some(panel) = placed.stats {
+            layers.push("F8 stats");
+            if !metal || snapshot_request.window {
+                stats_panel.draw(
                     &mut canvas,
                     &creator,
                     &mut session_fonts,
                     &mut text_cache,
-                    line,
-                    Rect::new(
-                        panel.x() + 14,
-                        panel.y() + 14 + index as i32 * crate::overlay::STATS_LINE as i32 + offset,
-                        panel_width.saturating_sub(28),
-                        20,
-                    ),
-                    if index == 0 {
-                        Color::RGB(99, 218, 193)
-                    } else {
-                        Color::RGB(207, 220, 234)
-                    },
+                    panel,
                 )?;
             }
         }
-        let (stats_panel, warning_panel, guest_rect, toast_rect) =
-            (placed.stats, placed.warnings, placed.guests, placed.toast);
         let mut metal_cursor = None;
         if pointer_lock.active()
             && let Some(image) = cursor_image.as_ref()
@@ -4654,7 +4664,7 @@ fn run_session(
             let w = u32::from(image.width);
             let h = u32::from(image.height);
             let rect = Rect::new(x - i32::from(image.hot_x), y - i32::from(image.hot_y), w, h);
-            if hdr_presenter.is_some() && hdr_frame.is_some() {
+            if metal {
                 metal_cursor = Some(crate::hdr_present::Overlay {
                     rect: text_pixel_rect(rect, window_size, output_size),
                     width: w,
@@ -4694,41 +4704,58 @@ fn run_session(
         }
         last_layers = layers.join(", ");
         if let (Some(presenter), Some(frame)) = (&mut hdr_presenter, &hdr_frame) {
-            // The session name and fonts are fixed for this window. Only
-            // read back the toolbar when its pixels or Retina scale change.
-            let key = (
-                toolbar_content,
-                window_size,
-                output_size,
-                theme.background,
-                theme.accent,
-            );
             let composed = (|| -> Result<_> {
-                if metal_chrome != Some(key) {
+                if chrome_changed {
                     let rect = if chrome.visible() {
                         crate::fullscreen::toolbar(window_size.0)
                     } else {
                         reveal_rect(window_size.0)
                     };
                     let pixels = read_hdr_overlay(&mut canvas, rect, window_size)?;
-                    presenter.set_chrome(&pixels.overlay())?;
-                    metal_chrome = Some(key);
+                    presenter.set_layer(UiLayer::Chrome, Some(&pixels.overlay()))?;
+                    metal_chrome = Some(chrome_key);
                 }
-                let mut ui = Vec::new();
-                for panel in [stats_panel, warning_panel, guest_rect, toast_rect]
-                    .into_iter()
-                    .flatten()
-                {
-                    ui.push(read_hdr_overlay(&mut canvas, panel, window_size)?);
+                if notices_changed {
+                    for (layer, rect) in [UiLayer::Warnings, UiLayer::Guests, UiLayer::Toast]
+                        .into_iter()
+                        .zip(panels)
+                    {
+                        let pixels = rect
+                            .map(|r| read_hdr_overlay(&mut canvas, r, window_size))
+                            .transpose()?;
+                        presenter.set_layer(
+                            layer,
+                            pixels.as_ref().map(HdrOverlayPixels::overlay).as_ref(),
+                        )?;
+                    }
+                    metal_notices = notices;
                 }
-                let overlays: Vec<_> = ui
-                    .iter()
-                    .map(HdrOverlayPixels::overlay)
-                    .chain(metal_cursor)
-                    .collect();
-                canvas.present();
+                if chrome_changed || draw_notices {
+                    canvas.present();
+                }
+                // Sample the rolling graph together with the one-second HUD counters.
+                if metal_stats != stats_key {
+                    if let Some(rect) = placed.stats {
+                        stats_panel.upload(
+                            presenter,
+                            &mut session_fonts,
+                            rect,
+                            text_pixel_rect(rect, window_size, output_size),
+                        )?;
+                    } else {
+                        presenter.set_layer(UiLayer::Stats, None)?;
+                    }
+                    metal_stats = stats_key;
+                }
+                if cursor_dirty || metal_cursor_visible != metal_cursor.is_some() {
+                    presenter.set_layer(UiLayer::Cursor, metal_cursor.as_ref())?;
+                    metal_cursor_visible = metal_cursor.is_some();
+                    cursor_dirty = false;
+                } else if let Some(cursor) = metal_cursor {
+                    presenter.move_cursor(cursor.rect);
+                }
                 if let Some(surface) = &frame.surface {
-                    presenter.present_surface(surface, destination, &overlays, output_size)
+                    presenter.present_surface(surface, destination, &[], output_size)
                 } else {
                     let hdr = frame
                         .hdr
@@ -4744,7 +4771,7 @@ fn run_session(
                             uv_stride: hdr.uv_stride,
                         },
                         destination,
-                        &overlays,
+                        &[],
                         output_size,
                     )
                 }
@@ -5404,9 +5431,143 @@ impl SessionFonts<'_> {
     }
 }
 
-fn session_text<'a>(
-    canvas: &mut sdl2::render::Canvas<sdl2::video::Window>,
-    creator: &'a sdl2::render::TextureCreator<sdl2::video::WindowContext>,
+struct StatsPanel<'a> {
+    lines: &'a [String],
+    fit: usize,
+    show_graph: bool,
+    graph: &'a crate::overlay::Graph,
+    labels: &'a [String; 3],
+}
+
+impl StatsPanel<'_> {
+    // Rasterize directly into CPU memory. Reading a Retina-sized panel back
+    // from the window stalls both the Metal command queue and the event loop.
+    fn upload(
+        &self,
+        presenter: &mut crate::hdr_present::HdrPresenter,
+        fonts: &mut SessionFonts<'_>,
+        panel: Rect,
+        pixels: Rect,
+    ) -> Result<()> {
+        let surface =
+            sdl2::surface::Surface::new(pixels.width(), pixels.height(), PixelFormatEnum::RGBA32)
+                .map_err(anyhow::Error::msg)?;
+        let mut canvas = surface.into_canvas().map_err(anyhow::Error::msg)?;
+        canvas.set_logical_size(panel.width(), panel.height())?;
+        let creator = canvas.texture_creator();
+        self.draw(
+            &mut canvas,
+            &creator,
+            fonts,
+            &mut Default::default(),
+            Rect::new(0, 0, panel.width(), panel.height()),
+        )?;
+        canvas.present();
+        let surface = canvas.surface();
+        surface.with_lock(|rgba| {
+            presenter.set_layer(
+                crate::hdr_present::UiLayer::Stats,
+                Some(&crate::hdr_present::Overlay {
+                    rect: pixels,
+                    width: pixels.width(),
+                    height: pixels.height(),
+                    stride: surface.pitch() as usize,
+                    rgba,
+                }),
+            )
+        })
+    }
+
+    fn draw<'a, T: sdl2::render::RenderTarget>(
+        &self,
+        canvas: &mut sdl2::render::Canvas<T>,
+        creator: &'a sdl2::render::TextureCreator<T::Context>,
+        session_fonts: &mut SessionFonts<'_>,
+        text_cache: &mut std::collections::HashMap<String, sdl2::render::Texture<'a>>,
+        panel: Rect,
+    ) -> Result<()> {
+        use sdl2::pixels::Color;
+        let panel_width = panel.width();
+        canvas.set_draw_color(Color::RGB(16, 23, 33));
+        canvas.fill_rect(panel).map_err(anyhow::Error::msg)?;
+        canvas.set_draw_color(Color::RGB(67, 103, 114));
+        canvas.draw_rect(panel).map_err(anyhow::Error::msg)?;
+        let graph_height = if self.show_graph {
+            // Rolling graph under the title: frame time, latency, bitrate.
+            let series = [
+                (&self.graph.frame_ms, 20.0, Color::RGB(99, 218, 193)),
+                (&self.graph.latency_ms, 20.0, Color::RGB(240, 190, 90)),
+                (&self.graph.mbps, 5.0, Color::RGB(130, 170, 250)),
+            ];
+            for (row, ((values, floor, color), label)) in
+                series.into_iter().zip(self.labels).enumerate()
+            {
+                let top = panel.y() + 40 + row as i32 * GRAPH_ROW;
+                session_text(
+                    canvas,
+                    creator,
+                    session_fonts,
+                    text_cache,
+                    label,
+                    Rect::new(panel.x() + 14, top + 8, 200, 20),
+                    color,
+                )?;
+                let area = Rect::new(
+                    panel.x() + 220,
+                    top,
+                    panel_width.saturating_sub(234).max(1),
+                    GRAPH_ROW as u32 - 6,
+                );
+                canvas.set_draw_color(Color::RGB(28, 38, 52));
+                canvas.fill_rect(area).map_err(anyhow::Error::msg)?;
+                let (points, _) = crate::overlay::Graph::points(values, area, floor);
+                if points.len() > 1 {
+                    canvas.set_draw_color(color);
+                    canvas.draw_lines(&points[..]).map_err(anyhow::Error::msg)?;
+                }
+            }
+            GRAPH_HEIGHT as i32
+        } else {
+            0
+        };
+        // Lines cut by a short window say so on the last one shown.
+        let fit = self.fit;
+        let cut = self.lines.len() - fit;
+        for (index, line) in self.lines.iter().take(fit).enumerate() {
+            let more;
+            let line = if cut > 0 && index + 1 == fit && index > 0 {
+                more = format!("… {} more lines: enlarge the window", cut + 1);
+                &more
+            } else {
+                line
+            };
+            let offset = if index == 0 { 0 } else { graph_height };
+            session_text(
+                canvas,
+                creator,
+                session_fonts,
+                text_cache,
+                line,
+                Rect::new(
+                    panel.x() + 14,
+                    panel.y() + 14 + index as i32 * crate::overlay::STATS_LINE as i32 + offset,
+                    panel_width.saturating_sub(28),
+                    20,
+                ),
+                if index == 0 {
+                    Color::RGB(99, 218, 193)
+                } else {
+                    Color::RGB(207, 220, 234)
+                },
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn session_text<'a, T: sdl2::render::RenderTarget>(
+    canvas: &mut sdl2::render::Canvas<T>,
+    creator: &'a sdl2::render::TextureCreator<T::Context>,
     fonts: &mut SessionFonts<'_>,
     cache: &mut std::collections::HashMap<String, sdl2::render::Texture<'a>>,
     text: &str,
@@ -5418,7 +5579,7 @@ fn session_text<'a>(
     }
     let logical = canvas.logical_size();
     let logical = if logical.0 == 0 {
-        canvas.window().size()
+        canvas.output_size().map_err(anyhow::Error::msg)?
     } else {
         logical
     };
@@ -6083,6 +6244,48 @@ fn button(button: MouseButton, extra_buttons: bool) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stats_surface_renders_at_retina_scale_without_a_window() -> Result<()> {
+        let _guard = crate::test_env::lock_sdl();
+        let ttf = sdl2::ttf::init().map_err(anyhow::Error::msg)?;
+        let mut fonts = SessionFonts {
+            ttf: &ttf,
+            fonts: Default::default(),
+        };
+        let panel = StatsPanel {
+            lines: &[],
+            fit: 0,
+            show_graph: true,
+            graph: &Default::default(),
+            labels: &Default::default(),
+        };
+        let mut canvas = sdl2::surface::Surface::new(1000, 500, PixelFormatEnum::RGBA32)
+            .map_err(anyhow::Error::msg)?
+            .into_canvas()
+            .map_err(anyhow::Error::msg)?;
+        canvas.set_logical_size(500, 250)?;
+        let creator = canvas.texture_creator();
+        panel.draw(
+            &mut canvas,
+            &creator,
+            &mut fonts,
+            &mut Default::default(),
+            Rect::new(0, 0, 500, 250),
+        )?;
+        canvas.present();
+        let surface = canvas.surface();
+        surface.with_lock(|bytes| {
+            let pixel = |x: usize, y: usize| {
+                let start = y * surface.pitch() as usize + x * 4;
+                &bytes[start..start + 4]
+            };
+            assert_eq!(pixel(100, 100), &[16, 23, 33, 255]);
+            assert_eq!(pixel(800, 100), &[28, 38, 52, 255]);
+            assert_eq!(pixel(800, 400), &[16, 23, 33, 255]);
+        });
+        Ok(())
+    }
 
     #[test]
     fn scroll_finish_and_target_survive_a_full_input_queue() -> Result<()> {

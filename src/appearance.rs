@@ -4,7 +4,7 @@ use sdl2::pixels::Color;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Command;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
     pub background: Color,
     pub surface: Color,
