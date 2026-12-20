@@ -43,3 +43,43 @@ export function codecString(data: Uint8Array): string | undefined {
   const hex = (byte: number) => byte.toString(16).padStart(2, "0");
   return `avc1.${hex(sps[1])}${hex(sps[2])}${hex(sps[3])}`;
 }
+
+/** Feed access units serially. A WebCodecs error permanently closes its
+ * decoder, so only a new decoder and a fresh IDR can resume playback. */
+export class H264Decoder {
+  #decoder: VideoDecoder;
+  #closed = false;
+  readonly #init: VideoDecoderInit;
+
+  constructor(output: VideoFrameOutputCallback, requestKeyframe: () => void) {
+    this.#init = {
+      output,
+      error: () => {
+        if (!this.#closed) requestKeyframe();
+      },
+    };
+    this.#decoder = new VideoDecoder(this.#init);
+  }
+
+  async decode(data: Uint8Array, timestamp: number): Promise<void> {
+    if (this.#closed) return;
+    const key = isKeyframe(data);
+    if (this.#decoder.state !== "configured") {
+      if (!key) return;
+      const codec = codecString(data);
+      if (!codec) return;
+      const config = { codec, optimizeForLatency: true };
+      const support = await VideoDecoder.isConfigSupported(config).catch(() => ({ supported: false }));
+      if (this.#closed) return;
+      if (!support.supported) throw new Error(`this browser cannot decode the host's video (${codec})`);
+      if (this.#decoder.state === "closed") this.#decoder = new VideoDecoder(this.#init);
+      this.#decoder.configure(config);
+    }
+    this.#decoder.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp, data }));
+  }
+
+  close(): void {
+    this.#closed = true;
+    if (this.#decoder.state !== "closed") this.#decoder.close();
+  }
+}

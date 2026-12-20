@@ -16,7 +16,7 @@
 import * as Moq from "@moq/net";
 import init, { ClientKey, TicketSession, namespace, random_hex } from "../wasm/teleport_e2e_wasm.js";
 import { base64url, hexBytes } from "./b64.js";
-import { codecString, isKeyframe } from "./h264.js";
+import { H264Decoder } from "./h264.js";
 import { type GroupWriter, InputWriter } from "./input.js";
 
 export type State = "connecting" | "live" | "ended" | "error";
@@ -139,7 +139,6 @@ export async function openSession(canvas: HTMLCanvasElement, options: Options): 
   };
   report("connecting");
   let conn: Moq.Connection.Established | undefined;
-  let decoder: VideoDecoder | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   let closed = false;
   let frames = 0;
@@ -154,11 +153,6 @@ export async function openSession(canvas: HTMLCanvasElement, options: Options): 
       } catch {
         /* already closed */
       }
-    }
-    try {
-      decoder?.close();
-    } catch {
-      /* already closed */
     }
     try {
       conn?.close();
@@ -247,10 +241,8 @@ export async function openSession(canvas: HTMLCanvasElement, options: Options): 
 
     const context = canvas.getContext("2d");
     if (!context) throw new Error("no 2D canvas context");
-    let configured = false;
-    let waitingForKey = true;
-    decoder = new VideoDecoder({
-      output: (frame) => {
+    const decoder = new H264Decoder((frame) => {
+      try {
         if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
           canvas.width = frame.displayWidth;
           canvas.height = frame.displayHeight;
@@ -258,16 +250,12 @@ export async function openSession(canvas: HTMLCanvasElement, options: Options): 
         context.drawImage(frame, 0, 0);
         frames += 1;
         options.onFrame?.(frame.displayWidth, frame.displayHeight);
-        frame.close();
         if (frames === 1) report("live");
-      },
-      error: () => {
-        // Decoder state is lost: start again at the next keyframe.
-        configured = false;
-        waitingForKey = true;
-        requestKeyframe();
-      },
-    });
+      } finally {
+        frame.close();
+      }
+    }, requestKeyframe);
+    keep.push(decoder);
     const video = desktop.subscribe("h264", { priority: 1, latencyMax: 100 });
     requestKeyframe();
     void (async () => {
@@ -287,24 +275,7 @@ export async function openSession(canvas: HTMLCanvasElement, options: Options): 
             } catch {
               continue; // not ours: never decoded
             }
-            const key = isKeyframe(plain);
-            if (waitingForKey && !key) continue;
-            if (!configured || decoder.state !== "configured") {
-              const codec = codecString(plain);
-              if (!key || !codec) continue;
-              const config = { codec, optimizeForLatency: true };
-              const support = await VideoDecoder.isConfigSupported(config).catch(() => ({ supported: false }));
-              if (!support.supported) {
-                close("error", `this browser cannot decode the host's video (${codec})`);
-                return;
-              }
-              decoder.configure(config);
-              configured = true;
-            }
-            waitingForKey = false;
-            decoder.decode(
-              new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: frame.timestamp.value * 1000, data: plain }),
-            );
+            await decoder.decode(plain, frame.timestamp.value * 1000);
           }
         }
       } catch (error) {

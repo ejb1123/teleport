@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { base64url, hexBytes } from "../src/b64";
-import { codecString, isKeyframe, nalUnits } from "../src/h264";
+import { codecString, H264Decoder, isKeyframe, nalUnits } from "../src/h264";
 import { type GroupWriter, InputWriter } from "../src/input";
 
 describe("h264", () => {
@@ -19,6 +19,61 @@ describe("h264", () => {
   it("derives the WebCodecs codec string from the SPS, only when there is one", () => {
     expect(codecString(key)).toBe("avc1.42c01e");
     expect(codecString(delta)).toBeUndefined();
+  });
+
+  describe("decoder recovery", () => {
+    afterEach(() => vi.unstubAllGlobals());
+
+    function setup() {
+      const instances: FakeDecoder[] = [];
+      class FakeDecoder {
+        static async isConfigSupported() { return { supported: true }; }
+        state = "unconfigured";
+        decode = vi.fn();
+        constructor(readonly init: VideoDecoderInit) { instances.push(this); }
+        configure() {
+          if (this.state === "closed") throw new Error("cannot configure a closed decoder");
+          this.state = "configured";
+        }
+        close() { this.state = "closed"; }
+        fail() {
+          this.close();
+          this.init.error(new DOMException("decode failed", "EncodingError"));
+        }
+      }
+      vi.stubGlobal("VideoDecoder", FakeDecoder);
+      vi.stubGlobal("EncodedVideoChunk", class {
+        constructor(readonly init: EncodedVideoChunkInit) {}
+      });
+      const request = vi.fn();
+      return { decoder: new H264Decoder(vi.fn(), request), instances, request };
+    }
+
+    it("replaces a failed decoder only when a fresh IDR and SPS arrive", async () => {
+      const { decoder, instances, request } = setup();
+      await decoder.decode(key, 1);
+      instances[0].fail();
+      expect(request).toHaveBeenCalledOnce();
+      await decoder.decode(delta, 2);
+      await decoder.decode(new Uint8Array([0, 0, 1, 0x65, 0x88]), 3);
+      expect(instances).toHaveLength(1);
+      expect(instances[0].decode).toHaveBeenCalledOnce();
+      await decoder.decode(key, 4);
+      await decoder.decode(delta, 5);
+      expect(instances).toHaveLength(2);
+      expect(instances[1].decode.mock.calls.map(([chunk]) => chunk.init.timestamp)).toEqual([4, 5]);
+      decoder.close();
+      expect(instances[1].state).toBe("closed");
+    });
+
+    it("does not reopen a session closed during the asynchronous support check", async () => {
+      const { decoder, instances } = setup();
+      const pending = decoder.decode(key, 1);
+      decoder.close();
+      await pending;
+      expect(instances).toHaveLength(1);
+      expect(instances[0].decode).not.toHaveBeenCalled();
+    });
   });
 });
 
