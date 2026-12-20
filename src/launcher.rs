@@ -235,11 +235,12 @@ const ENCODER_PRESETS: [(&str, &str); 4] = [
     ("Encoder: best quality", "quality"),
 ];
 /// Which pad the host emulates for local controllers (`--gamepad-type`).
-const GAMEPAD_TYPES: [(&str, &str); 4] = [
+const GAMEPAD_TYPES: [(&str, &str); 5] = [
     ("Gamepad: auto", "auto"),
-    ("Gamepad: Xbox", "xbox"),
+    ("Gamepad: Xbox 360", "xbox"),
     ("Gamepad: DualShock 4", "ds4"),
     ("Gamepad: DualSense", "dualsense"),
+    ("Gamepad: off", "off"),
 ];
 /// Host monitors for this session: as they are, off (privacy mode, on hosts
 /// that allow it) or plus a virtual monitor.

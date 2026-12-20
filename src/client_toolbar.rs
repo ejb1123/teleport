@@ -18,6 +18,7 @@ pub(super) enum Control {
     Stats,
     Keyboard,
     Mouse,
+    Gamepad,
     Displays,
     Send,
     Get,
@@ -28,36 +29,42 @@ pub(super) enum Control {
 }
 use Control::*;
 
-const BUTTONS: [(Control, i32, u32); 13] = [
+const BUTTONS: [(Control, i32, u32); 14] = [
     (Monitor, 202, 92),
     (ActualSize, 155, 38),
     (Audio, 296, 32),
     (Stats, 328, 32),
-    (Keyboard, 366, 27),
-    (Mouse, 393, 27),
-    (Displays, 420, 27),
-    (Send, 447, 27),
-    (Get, 474, 27),
-    (Fullscreen, 501, 27),
+    (Keyboard, 362, 24),
+    (Mouse, 386, 24),
+    (Gamepad, 410, 24),
+    (Displays, 434, 24),
+    (Send, 458, 24),
+    (Get, 482, 24),
+    (Fullscreen, 506, 24),
     (Reconnect, 532, 32),
     (Disconnect, 564, 32),
     (Hide, 596, 32),
 ];
 
-fn buttons(width: u32) -> impl Iterator<Item = (Control, Rect)> {
+fn buttons(width: u32, can_forward: bool) -> impl Iterator<Item = (Control, Rect)> {
     let bar = toolbar(width);
+    let count = BUTTONS.len() - usize::from(!can_forward);
     BUTTONS
         .into_iter()
+        .filter(move |(action, ..)| can_forward || *action != Gamepad)
         .enumerate()
         .map(move |(index, (action, x, w))| {
             // Normal windows have a 700 px minimum. A small fullscreen output
             // can be narrower, so drop metadata before dropping any control.
             let (x, w) = if width < crate::fullscreen::WIDTH {
                 let available = bar.width().saturating_sub(36);
-                let edge = |i: usize| available * i as u32 / BUTTONS.len() as u32;
+                let edge = |i: usize| available * i as u32 / count as u32;
                 let left = edge(index) + if index == 0 { 0 } else { 20 };
                 let right = edge(index + 1) + 20;
                 (8 + left as i32, right - left)
+            } else if !can_forward && (4..10).contains(&index) {
+                // Reclaim the controller slot for the six middle controls.
+                (362 + (index as i32 - 4) * 28, 28)
             } else {
                 (x, w)
             };
@@ -65,8 +72,8 @@ fn buttons(width: u32) -> impl Iterator<Item = (Control, Rect)> {
         })
 }
 
-pub(super) fn hit(x: i32, y: i32, width: u32) -> Option<Control> {
-    buttons(width)
+pub(super) fn hit(x: i32, y: i32, width: u32, can_forward: bool) -> Option<Control> {
+    buttons(width, can_forward)
         .find(|(_, rect)| rect.contains_point((x, y)))
         .map(|(action, _)| action)
 }
@@ -83,6 +90,8 @@ pub(super) struct State {
     pub keyboard: bool,
     pub mouse_locked: bool,
     pub can_lock: bool,
+    pub gamepad: bool,
+    pub can_forward: bool,
     pub displays: bool,
     pub clipboard: bool,
     pub fullscreen: bool,
@@ -97,6 +106,7 @@ impl State {
             Audio if self.muted => "Unmute audio",
             Audio => "Mute audio",
             Stats => "Cycle streaming statistics (F8)",
+            Gamepad => return None, // Dynamic controller name and status.
             Mouse if !self.can_lock => "Host does not support mouse lock",
             Mouse if self.mouse_locked => super::shortcut!("Release mouse", "M"),
             Mouse => super::shortcut!("Lock mouse for games", "M"),
@@ -169,13 +179,13 @@ impl State {
             label(canvas, title, Rect::new(x + 30, y + 17, 74, 20), theme.ink)?;
             label(canvas, latency, Rect::new(x + 107, y + 17, 48, 20), muted)?;
             canvas.set_draw_color(theme.border);
-            for dx in [195, 363, 529] {
+            for dx in [195, 361, 531] {
                 canvas
                     .fill_rect(Rect::new(x + dx, y + 12, 1, 28))
                     .map_err(anyhow::Error::msg)?;
             }
         }
-        for (control, rect) in buttons(width) {
+        for (control, rect) in buttons(width, self.can_forward) {
             let enabled = match control {
                 Monitor => self.can_switch,
                 Audio => self.audio,
@@ -187,6 +197,7 @@ impl State {
                 ActualSize => self.pixel_perfect,
                 Keyboard => self.keyboard,
                 Mouse => self.mouse_locked,
+                Gamepad => self.gamepad,
                 Displays => self.displays,
                 Stats => self.stats,
                 Fullscreen => self.fullscreen,
@@ -283,6 +294,25 @@ fn icon(
             }
         }
         Stats => line(&[(0, 8), (4, 8), (6, 1), (10, 15), (12, 8), (16, 8)])?,
+        Gamepad => {
+            line(&[
+                (0, 12),
+                (2, 5),
+                (4, 3),
+                (12, 3),
+                (14, 5),
+                (16, 12),
+                (15, 14),
+                (11, 10),
+                (5, 10),
+                (1, 14),
+                (0, 12),
+            ])?;
+            line(&[(3, 7), (7, 7)])?;
+            line(&[(5, 5), (5, 9)])?;
+            line(&[(10, 8), (11, 8)])?;
+            line(&[(12, 6), (13, 6)])?;
+        }
         Mouse => {
             line(&[
                 (8, 0),
@@ -361,20 +391,27 @@ mod tests {
 
     #[test]
     fn controls_are_centered_and_hit_only_their_own_rectangles() {
-        for width in [320, 480, 639, 640, 700, 1024, 1280, 2560] {
-            let bar = toolbar(width);
-            assert_eq!(bar.center().x(), width as i32 / 2);
-            for (control, rect) in buttons(width) {
-                assert!(bar.contains_rect(rect));
+        for can_forward in [false, true] {
+            for width in [320, 480, 639, 640, 700, 1024, 1280, 2560] {
+                let bar = toolbar(width);
                 assert_eq!(
-                    hit(rect.center().x(), rect.center().y(), width),
-                    Some(control)
+                    buttons(width, can_forward).any(|(control, _)| control == Gamepad),
+                    can_forward
                 );
-                assert!(
-                    buttons(width).all(|(other, r)| other == control || !rect.has_intersection(r))
-                );
+                assert_eq!(bar.center().x(), width as i32 / 2);
+                for (control, rect) in buttons(width, can_forward) {
+                    assert!(bar.contains_rect(rect));
+                    assert_eq!(
+                        hit(rect.center().x(), rect.center().y(), width, can_forward),
+                        Some(control)
+                    );
+                    assert!(
+                        buttons(width, can_forward)
+                            .all(|(other, r)| other == control || !rect.has_intersection(r))
+                    );
+                }
+                assert_eq!(hit(bar.x() + 3, 40, width, can_forward), None);
             }
-            assert_eq!(hit(bar.x() + 3, 40, width), None);
         }
     }
 }

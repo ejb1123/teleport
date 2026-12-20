@@ -7,6 +7,28 @@ needs to be turned on in the client: once the host supports gamepads,
 connected controllers are forwarded automatically. The session notice shows
 "Gamepad N connected: …" when a controller is attached.
 
+## Session controls
+
+The **gamepad icon** beside the mouse appears when the client can read
+controllers, the host offers gamepads and the session permits them. Hover
+to see the forwarding setting, current mode and detected controller or
+count. The icon lights up when a pad is forwarded.
+
+- Click to stop or resume forwarding. Stopping removes the virtual pads
+  from the host. Input made while forwarding is off stays local.
+- Right-click to switch between **Xbox 360** and the configured layout
+  (normally **Auto**). This preserves the on/off setting. Only pads that
+  need a different virtual device reconnect.
+- Choose **Gamepad: off** in Connection settings or pass
+  `--gamepad-type off` to start with forwarding disabled.
+
+Pair the physical controller with the client computer first. On macOS,
+pair [supported Xbox controllers](https://support.apple.com/en-us/111101)
+in Bluetooth settings. Selecting Xbox mode changes what the host sees.
+It does not pair the physical controller with a USB receiver.
+
+## Supported controllers
+
 - The client reads controllers through SDL2's GameController API. Any
   controller SDL knows (Xbox, PlayStation, Switch Pro, 8BitDo, Steam
   Controller, …) is forwarded using the Xbox layout. SDL's mapping decides
@@ -25,7 +47,7 @@ connected controllers are forwarded automatically. The session notice shows
   evdev nodes, lightbar and player LEDs, force feedback and a hidraw node.
   Games see a PlayStation controller with PlayStation button prompts, and
   Steam Input or SDL can use the touchpad and gyro.
-- Which pad: `--gamepad-type auto|xbox|ds4|dualsense` on the client
+- Which pad: `--gamepad-type auto|xbox|ds4|dualsense|off` on the client
   (launcher: **Gamepad:** in Connection settings). `auto` (the default)
   picks the DualShock 4 for controllers SDL reports as PS4 and the DualSense
   for PS5 ones, the Xbox pad otherwise. A host without uhid access, or an
@@ -217,6 +239,9 @@ into that desktop.
 
 ## Verification
 
+- `cargo test --bin teleport virtual_xbox_input -- --ignored` exercises
+  SDL hotplug, a face button, stick, trigger, live Xbox selection, disabling
+  forwarding, resuming without replaying input and unplugging.
 - Unit tests: protocol bounds and serde (`protocol::tests::gamepad_*`), SDL →
   evdev mapping, hat/d-pad, neutralise, test-backend no-ops
   (`gamepad::tests`), client slotting, coalescing and retry after a full

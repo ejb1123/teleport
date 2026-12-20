@@ -284,7 +284,7 @@ pub struct Options {
     pub metrics_dir: Option<PathBuf>,
     /// Which pad the host emulates for each local controller: `auto` (a
     /// DualShock 4 or DualSense for PlayStation controllers, otherwise an
-    /// Xbox 360 pad), `xbox`, `ds4` or `dualsense`. Hosts without
+    /// Xbox 360 pad), `xbox`, `ds4`, `dualsense`, or `off`. Hosts without
     /// PlayStation pads create Xbox pads.
     #[arg(long, value_enum, default_value = "auto")]
     pub gamepad_type: controllers::GamepadChoice,
@@ -3090,6 +3090,13 @@ fn run_session(
                 _ => (),
             }
         }
+        let permitted = access.is_none_or(|a| a.permissions.gamepad);
+        let gamepads = if permitted {
+            desktop.gamepad_offer()
+        } else {
+            protocol::GamepadOffer::default()
+        };
+        let can_forward = controllers.available() && gamepads.any();
         let mut motion = None;
         let mut relative = (0_i32, 0_i32);
         for mut event in event_pump.poll_iter() {
@@ -3166,7 +3173,7 @@ fn run_session(
             }
             // SDL delivers controller input only while a session window has
             // focus (SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS is off by default).
-            if controllers.event(&event, &events, desktop.gamepad_offer())? {
+            if controllers.event(&event, &events, gamepads)? {
                 continue;
             }
             if let Some(action) = shortcuts.event(&event, keyboard_capture.active()) {
@@ -3329,14 +3336,15 @@ fn run_session(
                 if !local_buttons.contains(&mouse_btn) {
                     local_buttons.push(mouse_btn);
                 }
-                if mouse_btn != MouseButton::Left
+                let control = toolbar::hit(x, y, canvas.window().size().0, can_forward);
+                if !(mouse_btn == MouseButton::Left
+                    || (mouse_btn == MouseButton::Right && control == Some(Control::Gamepad)))
                     || !chrome.visible()
                     || !crate::fullscreen::toolbar(canvas.window().size().0).contains_point((x, y))
                 {
                     continue;
                 }
                 // Do not forward a toolbar click or disconnect on a delayed position.
-                let control = toolbar::hit(x, y, canvas.window().size().0);
                 if pointer_lock.active() && control != Some(Control::Mouse) {
                     notice = shortcut!("Release mouse to use controls", "M").into();
                     continue;
@@ -3475,6 +3483,10 @@ fn run_session(
                     Some(Control::Disconnect) => break 'running,
                     Some(Control::Stats) => {
                         stats_page = (stats_page + 1) % (crate::overlay::STATS_PAGES + 1)
+                    }
+                    Some(Control::Gamepad) => {
+                        controllers.toggle(&events, gamepads, mouse_btn == MouseButton::Right)?;
+                        notice = controllers.status();
                     }
                     Some(Control::Mouse) => {
                         relative = (0, 0);
@@ -3657,7 +3669,7 @@ fn run_session(
         if let Some(event) = motion {
             send(&events, event)?;
         }
-        controllers.flush(&events, desktop.gamepad_offer())?;
+        controllers.flush(&events, gamepads)?;
         if let Some(text) = controllers.take_notice() {
             notice = text;
             redraw = true;
@@ -4388,10 +4400,10 @@ fn run_session(
                         desktop.active_monitor,
                         chrome.rect(window_size, size),
                     )
-                    .and_then(|(x, y)| toolbar::hit(x, y, window_size.0))
+                    .and_then(|(x, y)| toolbar::hit(x, y, window_size.0, can_forward))
                     .filter(|control| *control == Control::Mouse)
                 } else if pointer_here {
-                    toolbar::hit(mouse.x(), mouse.y(), window_size.0)
+                    toolbar::hit(mouse.x(), mouse.y(), window_size.0, can_forward)
                 } else {
                     None
                 },
@@ -4404,11 +4416,17 @@ fn run_session(
                 keyboard: keyboard_capture.active(),
                 mouse_locked: pointer_lock.active(),
                 can_lock: desktop.relative_pointer,
+                can_forward,
+                gamepad: can_forward && controllers.forwarding(),
                 displays: displays.wanted(),
                 clipboard: clipboard_enabled(options, &desktop, access),
                 fullscreen: chrome.fullscreen(),
             };
-            hint = state.hint();
+            hint = if state.hover == Some(Control::Gamepad) {
+                Some(controllers.status())
+            } else {
+                state.hint().map(str::to_owned)
+            };
             toolbar_content = Some((state, rtt.map(|value| value.as_millis())));
             let latency = rtt.map_or_else(|| "— ms".into(), |v| format!("{} ms", v.as_millis()));
             state.draw(
@@ -4436,7 +4454,7 @@ fn run_session(
         let mut toast_text = if notice_fresh {
             notice.clone()
         } else {
-            hint.unwrap_or_default().to_owned()
+            hint.unwrap_or_default()
         };
         if options.forward_ssh_agent {
             toast_text = format!("SSH AGENT SHARED   {toast_text}");

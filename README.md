@@ -628,6 +628,8 @@ desktop capture and portal permissions.
   changes that. Toggle the lock with the mouse icon in the session toolbar
   or press **Control+Option+M** on macOS and **Ctrl+Alt+M** on Linux or Windows.
 - Gamepads (with rumble) need a Linux host with `/dev/uinput` access.
+  Click the session toolbar’s gamepad icon to toggle forwarding.
+  Right-click it to switch to Xbox 360 mode or back.
   PlayStation controllers become a DualShock 4 or DualSense (touchpad,
   gyro, lightbar, adaptive triggers) when the host can also use
   `/dev/uhid`; `--gamepad-type` (launcher **Gamepad:**) overrides the
