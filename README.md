@@ -42,7 +42,8 @@ for hosts you can't reach directly.
 | Linux host (KDE Wayland, NVIDIA RTX 3080, Intel UHD 630) | ✅ daily use | | AMD, GNOME, wlroots |
 | Linux client | ✅ | | |
 | macOS client | ✅ connects and streams | scrolling feel, Metal paths | Apple AV1, 4:4:4 |
-| Zero-copy capture / NVENC / VA-API | ✅ | | Quick Sync, AMD |
+| Zero-copy capture / NVENC / Intel VA-API | ✅ | | AMD |
+| Intel Quick Sync H.264 and HEVC encode/decode | ✅ | | GPU-resident capture |
 | Relay (self-hosted) and peer-to-peer | | ✅ namespaces, NAT emulation | real-world NATs at scale |
 | Cloudflare MoQ relay | ✅ live public relay | | provisioned relays |
 | Guests, approval, invites | | ✅ multi-client tests | real multi-user sessions |
@@ -266,9 +267,11 @@ Examples include 20 Mbps at 1080p60, 29.9 Mbps at 4K60 and 39.8 Mbps at
 Hosts from
 before 240 FPS support stream at most 120 FPS; the client says so and clamps.
 Scaling preserves the selected monitor's aspect ratio; it does not change the
-Linux monitor's mode (the desktop portal cannot). Native uses the size reported
-by capture, which may be logical pixels on scaled Wayland desktops. Settings are
-session-local and switching displays retains the selected quality policy.
+Linux monitor's mode (the desktop portal cannot). On scaled Wayland desktops,
+Native and Match use the physical monitor's PipeWire frame size once the
+stream reports it. Until then they use the portal's logical size, which also
+stays in use for pointer input. Settings are session-local and switching
+displays retains the selected quality policy.
 
 Frames are presented as they arrive: adaptive vsync where the GL driver offers
 it (GLX), otherwise no vsync wait, so a variable-refresh (FreeSync/G-Sync)
@@ -375,12 +378,12 @@ push-to-talk key) on the client, and `--swap-ctrl-cmd` swaps Ctrl and
 Command for the host. See [keyboard capture and platform limits](docs/keyboard-capture.md)
 and the [remote-desktop feature audit](docs/remote-desktop-audit.md).
 
-The host defaults to `--encoder auto`: it probes NVIDIA, Intel Quick Sync (QSV),
-then AMD/Intel VA-API encoding before falling back to CPU x264 (H.264)
-or x265 (H.265). Force `--encoder qsv` (alias `quick-sync`), `--encoder vaapi`,
-`--encoder nvidia`, or `--encoder software` for diagnosis. Both VA-API and QSV
-support H.264, HEVC SDR, and HEVC Main10 HDR when the GPU supports them. This is hardware
-**encoding**, not a zero-copy pipeline; capture/conversion still use CPU memory.
+The host defaults to `--encoder auto`. With compatible DMA-BUF capture it
+tries GPU import through NVIDIA NVENC and then VA-API. For CPU capture it
+tries NVENC, Intel Quick Sync (QSV), VA-API and finally software. Select
+`--encoder qsv` (alias `quick-sync`), `--encoder vaapi`, `--encoder nvidia`
+or `--encoder software` for diagnosis. Quick Sync uploads frames from CPU
+memory. Hardware support varies by codec, profile and resolution.
 The installed plugins and GPU drivers must support the selected backend.
 Linux Nix builds bundle matching Mesa/Intel VA drivers, and x86-64 builds include
 Intel's oneVPL GPU runtime for QSV. The host still needs a working kernel GPU
@@ -389,29 +392,19 @@ Older Intel GPUs may work through VA-API but not the modern QSV runtime.
 Explicit `LIBVA_DRIVERS_PATH`, `LIBVA_DRIVER_NAME`, and `ONEVPL_PRIORITY_PATH`
 overrides are respected. Driver-specific GStreamer caches avoid reusing stale
 "no hardware found" results from previous package versions. Run `teleport doctor`
-to see available encoder/decoder factories; availability is not a hardware test.
+to exercise the available FFmpeg encoders on Linux and decoders on Linux
+and macOS. It reports which backends actually produced output for each codec.
+The small test frames cannot establish sustained performance at your resolution.
 
-Clients probe actual hardware decoding before connecting: NVIDIA, VA-API, then QSV on Linux,
-and VideoToolbox on macOS. Failed probes fall back to the codec's software decoder.
-The stats overlay shows the selected decoder by name. `--software-decoder` forces
-CPU decoding. The probe checks a small synthetic stream; a device can still fail
-at larger resolutions or after a driver/device change. If that happens, reconnect
-with software decoding. The default Mac path still downloads RGB for SDL upload;
-hardware decoding alone is not a zero-copy render path. Physical Mac HEVC
-acceptance remains required. Intel VA-API has been hardware-tested for H.264,
-HEVC SDR, and HEVC HDR10 decoding; AMD and QSV still require physical-hardware
-acceptance on supported GPUs.
-
-Version 0.5.4 uses NV12 textures for Linux SDR when the actual accelerated SDL
-renderer advertises NV12 and passes a texture-upload check. This removes the CPU
-YUV-to-RGB conversion from the usual VA path; SDL performs it during rendering.
-A one-frame leaky queue **after decoding** prevents a slow downloader/converter
-from building an unlimited raw-frame backlog. Compressed dependent frames are
-never dropped individually. RGB remains the fallback for unsupported/software
-renderers; Mac and HDR pixel paths are unchanged.
+Clients probe NVIDIA, VA-API and Quick Sync on Linux, or VideoToolbox on
+macOS. Embedded sample streams allow hardware decoding even when the
+corresponding software encoder is absent. F8 shows the active decoder and
+pixel path. On Linux, compatible CUDA/OpenGL and VA-API/EGL renderers can
+keep SDR video on the GPU. Other paths may download frames and upload
+NV12 or RGB textures to SDL. `--software-decoder` forces CPU decoding.
 
 An experimental macOS SDR path is available with
-`TELEPORT_MAC_GPU_VIDEO=1 ./result/bin/teleport` after `nix build`.
+`TELEPORT_VIDEO_BACKEND=gstreamer TELEPORT_MAC_GPU_VIDEO=1 ./result/bin/teleport` after `nix build`.
 It imports VideoToolbox's IOSurface-backed NV12 planes directly into Metal for
 H.264/H.265, avoiding application CPU video mapping, conversion and upload.
 F8 reports the Metal device and pixel path. This is opt-in pending Mac hardware
@@ -419,14 +412,12 @@ acceptance; unset the variable to use normal rendering. HDR retains its existing
 P010 upload path, and UI panels still use CPU readback/upload. See
 [GPU video testing and limitations](docs/hdr-presentation.md#experimental-gpu-resident-sdr-video).
 
-This is **not zero-copy**: decoded NV12 planes still pass through CPU memory and
-are uploaded to SDL. Non-BT.709 sources may also require YUV color conversion.
-The log and F8 report the renderer, pixel path and OpenGL device where exposed;
-an SDL "accelerated" flag alone does not prove physical GPU rendering (llvmpipe
-is a CPU implementation). On non-NixOS Intel/AMD systems, the wrapper now supplies
-matching packaged Mesa GLX/EGL libraries as well as VA drivers. NixOS graphics
-stacks and systems with a loaded proprietary NVIDIA module are left unchanged.
-Explicit DRI/EGL overrides are respected. Physical Arch acceptance is still needed.
+Check the rendering device in F8. SDL can report acceleration with a CPU
+renderer such as llvmpipe. On NixOS the package and development shell use
+the flake's Mesa libraries and retain the system NVIDIA EGL vendor. Explicit
+DRI and EGL overrides take precedence. On Linux, run
+`tools/check-gpu.sh nvenc vaapi qsv` with the backends available on your
+machine to check hardware output, DMA-BUF capture and GPU presentation.
 
 Version 0.5.3 gives Linux VA/QSV decoders a bounded startup allowance (750 ms,
 with recovery thresholds of 60 compressed frames or 8 MiB). After repeated stalls, the session switches
@@ -435,8 +426,8 @@ re-authenticating. F8 reports the decoder actually in use. You can also choose
 **Decoder: software** in the launcher's **Stream settings**. Software decoding
 uses more CPU and is not a guarantee of sufficient throughput at every resolution.
 The underlying Arch VA stall has not been reproduced locally; this is a recovery
-and fallback fix, not a claim that the driver problem is solved. Mac decoder
-selection and recovery are unchanged.
+and fallback fix, not a claim that the driver problem is solved. Repeated decoding errors without progress can also trigger software recovery
+on CUDA and VideoToolbox.
 
 Version 0.5.2 bounds steady-state decoder input backlog by age (150 ms), count (12 frames),
 and compressed size (8 MiB). Overload clears the decoder pipeline and abandons
@@ -501,8 +492,7 @@ to separate networking/decoding problems from portal/capture problems.
   matches the client window and display. Tune with `--width`, `--fps`, and
   `--bitrate` (kilobits/second). Aspect ratio is retained.
 - Auto hardware encoding with CPU x264/x265 fallback, low-delay settings and short
-  keyframe groups. Frames still copy through CPU memory; zero-copy rendering
-  is not implemented. FPS in the stats overlay is decoded/displayed frame
+  keyframe groups. F8 reports when capture and rendering stay on the GPU. FPS in the stats overlay is decoded/displayed frame
   rate, **not** end-to-end latency (that is the Capture to present line).
 - macOS probes VideoToolbox; Linux probes NVIDIA/VA/QSV decoding, with software
   fallback for H.264 and H.265. Actual NVIDIA output has been tested locally.

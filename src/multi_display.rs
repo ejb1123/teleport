@@ -13,6 +13,8 @@ struct Screen {
     // Textures and Metal views must be destroyed before the SDL renderer/window.
     texture: Option<Texture>,
     presenter: Option<crate::hdr_present::HdrPresenter>,
+    #[cfg(target_os = "linux")]
+    zero_copy: Option<ZeroCopy>,
     canvas: sdl2::render::Canvas<sdl2::video::Window>,
     local: i32,
     remote: usize,
@@ -29,7 +31,7 @@ struct Screen {
     ready: bool,
     dirty: bool,
     error: Option<String>,
-    started: Instant,
+    startup: Startup,
     pointer: Option<(i32, i32)>,
     buttons: u32,
 }
@@ -119,11 +121,7 @@ impl Displays {
                     screen.error = Some(reason.clone());
                 }
                 screen.ready = false;
-                screen.worker = None;
-                screen.pipeline = None;
-                screen.image = None;
-                screen.frame = None;
-                screen.texture = None;
+                screen.clear_video();
                 screen.dirty = true;
             }
         }
@@ -237,6 +235,8 @@ impl Displays {
             let mut screen = Screen {
                 texture: None,
                 presenter: None,
+                #[cfg(target_os = "linux")]
+                zero_copy: None,
                 canvas,
                 local,
                 remote,
@@ -258,7 +258,7 @@ impl Displays {
                 ready: false,
                 dirty: true,
                 error: None,
-                started: Instant::now(),
+                startup: Startup::default(),
                 pointer: None,
                 buttons: 0,
             };
@@ -291,6 +291,9 @@ impl Displays {
                     )?;
                 }
                 screen.desktop = Some(desktop.clone());
+                screen
+                    .startup
+                    .restart(&screen.stats, desktop.fps, Instant::now());
                 screen.ready = false;
                 screen.dirty = true;
                 screen.frame = None;
@@ -413,11 +416,20 @@ impl Displays {
             return Ok(true);
         }
         let screen = &mut self.screens[position];
-        if !screen.ready {
+        // A stream restart can span a key or mouse release.
+        if !screen.ready
+            && !matches!(
+                event,
+                SdlEvent::KeyUp { .. } | SdlEvent::MouseButtonUp { .. }
+            )
+        {
             return Ok(true);
         }
         let window = screen.canvas.window().size();
         let motion = |x, y| {
+            if !screen.ready {
+                return None;
+            }
             screen
                 .chrome
                 .pointer(x, y, window, screen.size)
@@ -532,12 +544,8 @@ impl Displays {
                 tracing::warn!(monitor=screen.remote,%error,"additional monitor stopped");
                 screen.error = Some(error.to_string());
                 screen.ready = false;
-                screen.worker = None;
-                screen.pipeline = None;
-                screen.image = None;
+                screen.clear_video();
                 screen.dirty = true;
-                screen.frame = None;
-                screen.texture = None;
                 screen.chrome.set_fullscreen(true);
                 failed.push(screen.remote);
             }
@@ -586,7 +594,43 @@ impl Drop for Displays {
     }
 }
 
+// Each monitor stream generation has its own first-frame timeout. A
+// temporary Metal drawable miss after startup does not restart that timer.
+#[derive(Default)]
+struct Startup(Option<Instant>);
+
+impl Startup {
+    fn restart(&mut self, stats: &crate::stats::StreamStats, fps: u32, now: Instant) {
+        stats.stream_fps.store(fps.into(), Ordering::Relaxed);
+        self.0 = Some(now + Duration::from_secs(20));
+    }
+
+    fn check(&mut self, ready: bool, now: Instant) -> Result<()> {
+        if ready {
+            self.0 = None;
+        }
+        ensure!(
+            self.0.is_none_or(|deadline| now < deadline),
+            "additional monitor produced no confirmed video"
+        );
+        Ok(())
+    }
+}
+
 impl Screen {
+    fn clear_video(&mut self) {
+        self.worker = None;
+        #[cfg(target_os = "linux")]
+        {
+            self.zero_copy = None;
+        }
+        self.pipeline = None;
+        self.texture = None;
+        self.presenter = None;
+        self.frame = None;
+        self.image = None;
+    }
+
     fn start(
         &mut self,
         remote: &moq_net::broadcast::Consumer,
@@ -595,35 +639,40 @@ impl Screen {
         runtime: &Runtime,
         desktop: &Desktop,
     ) -> Result<()> {
-        self.worker = None;
-        self.pipeline = None;
-        self.texture = None;
-        self.presenter = None;
-        self.frame = None;
-        self.image = None;
+        self.clear_video();
         self.desktop = None;
         self.ready = false;
         self.error = None;
-        self.started = Instant::now();
         self.stats = Arc::default();
-        let native = cfg!(target_os = "macos")
-            && std::env::var("TELEPORT_MAC_GPU_VIDEO").as_deref() == Ok("1")
-            && !options.software_decoder
-            && !options.software_renderer
-            && desktop.dynamic_range == protocol::DynamicRange::Sdr;
-        let nv12 = supports_nv12(&self.canvas);
-        let (pipeline, source, image) = media::decoder_with_stats_presentation(
-            options.software_decoder,
-            self.stats.clone(),
-            media::VideoFormat {
-                codec: desktop.codec,
-                dynamic_range: desktop.dynamic_range,
-                chroma444: desktop.chroma_444,
-                ten_bit: desktop.ten_bit,
-            },
-            nv12,
-            native,
-        )?;
+        self.startup
+            .restart(&self.stats, desktop.fps, Instant::now());
+        let format = media::VideoFormat {
+            codec: desktop.codec,
+            dynamic_range: desktop.dynamic_range,
+            chroma444: desktop.chroma_444,
+            ten_bit: desktop.ten_bit,
+        };
+        let native = native_surface_enabled(options, format)?;
+        let nv12 =
+            desktop.dynamic_range == protocol::DynamicRange::Sdr && supports_nv12(&self.canvas);
+        let uploaded = || {
+            media::decoder_with_stats_presentation(
+                options.software_decoder,
+                self.stats.clone(),
+                format,
+                nv12,
+                native,
+            )
+        };
+        #[cfg(target_os = "linux")]
+        let (pipeline, source, image) = {
+            self.zero_copy = ZeroCopy::new(&self.canvas, options, nv12);
+            self.zero_copy.as_ref().map_or_else(uploaded, |presenter| {
+                media::decoder_with_gpu_frames(self.stats.clone(), format, &presenter.decoder)
+            })?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (pipeline, source, image) = uploaded()?;
         self.presenter = if native {
             Some(crate::hdr_present::HdrPresenter::new_sdr(
                 self.canvas.window(),
@@ -666,14 +715,9 @@ impl Screen {
         if let Some(pipeline) = &self.pipeline {
             pipeline.error()?;
         }
-        if self.error.is_none() && !self.ready {
-            ensure!(
-                self.started.elapsed() < Duration::from_secs(20),
-                "additional monitor produced no confirmed video"
-            );
-        }
         self.dirty |= self.chrome.update(self.pointer, self.buttons != 0);
         let frame = self.image.as_ref().and_then(|i| i.lock().unwrap().take());
+        let mut new_frame = false;
         if let Some(frame) = frame
             && self.desktop.as_ref().is_some_and(|d| {
                 video_generation_matches(d.video_start_group, frame.video_group)
@@ -687,13 +731,20 @@ impl Screen {
                     .load(std::sync::atomic::Ordering::Relaxed)
         {
             protocol::validate_video_size(frame.width, frame.height)?;
+            new_frame = true;
             self.size = (frame.width, frame.height);
-            self.ready = frame.surface.is_none() && frame.hdr.is_none();
+            self.ready = frame.surface.is_none() && frame.hdr.is_none() && frame.gpu.is_none();
+            #[cfg(target_os = "linux")]
+            if frame.gpu.is_none() {
+                self.zero_copy = None;
+            }
             self.frame = Some(frame);
             self.dirty = true;
         }
         if !self.dirty {
-            return Ok(());
+            return self
+                .startup
+                .check(self.ready || self.error.is_some(), Instant::now());
         }
         self.dirty = false;
         let window = self.canvas.window().size();
@@ -703,9 +754,24 @@ impl Screen {
             .set_draw_color(sdl2::pixels::Color::RGB(12, 15, 20));
         self.canvas.clear();
         let dest = self.chrome.rect(window, self.size);
+        #[cfg(target_os = "linux")]
+        if let Some(gpu) = self.frame.as_ref().and_then(|frame| frame.gpu.as_ref()) {
+            self.ready = ZeroCopy::draw_or_download(
+                &mut self.zero_copy,
+                &mut self.canvas,
+                gpu,
+                dest,
+                self.pipeline.as_ref().context("missing monitor decoder")?,
+            )?;
+            if !self.ready {
+                self.frame = None;
+                return self.startup.check(false, Instant::now());
+            }
+        }
         if let Some(frame) = &self.frame
             && frame.surface.is_none()
             && frame.hdr.is_none()
+            && frame.gpu.is_none()
         {
             validate_frame(frame)?;
             // Reuse a renderer-owned streaming texture. Explicit RAII destroys it
@@ -745,7 +811,14 @@ impl Screen {
                     ));
                 }
                 let texture = self.texture.as_ref().unwrap().0.as_ptr();
-                let result = if let Some(nv) = &frame.nv12 {
+                let result = if !new_frame
+                    && old_format == format as u32
+                    && width == frame.width as i32
+                    && height == frame.height as i32
+                {
+                    // The previous video is already uploaded on a UI-only redraw.
+                    0
+                } else if let Some(nv) = &frame.nv12 {
                     sdl2::sys::SDL_UpdateNVTexture(
                         texture,
                         std::ptr::null(),
@@ -888,7 +961,8 @@ impl Screen {
         } else {
             self.canvas.present();
         }
-        Ok(())
+        self.startup
+            .check(self.ready || self.error.is_some(), Instant::now())
     }
 }
 
@@ -949,6 +1023,24 @@ fn validate_frame(frame: &media::Image) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auxiliary_restart_gets_a_fresh_deadline_and_decoder_rate() -> Result<()> {
+        let mut startup = Startup::default();
+        let stats = crate::stats::StreamStats::default();
+        let now = Instant::now();
+        startup.restart(&stats, 60, now);
+        startup.check(true, now)?;
+        let later = now + Duration::from_secs(30);
+        startup.check(false, later)?;
+        startup.restart(&stats, 180, later);
+        assert_eq!(stats.stream_fps.load(Ordering::Relaxed), 180);
+        startup.check(false, later)?;
+        let deadline = later + Duration::from_secs(20);
+        assert!(startup.check(false, deadline).is_err());
+        startup.check(true, deadline)?;
+        Ok(())
+    }
 
     #[test]
     fn auxiliary_scroll_flushes_to_its_monitor_before_modifier_release() -> Result<()> {

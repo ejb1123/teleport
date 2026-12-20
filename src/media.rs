@@ -97,6 +97,13 @@ impl Drop for Pipeline {
 }
 impl Pipeline {
     #[cfg(target_os = "linux")]
+    pub fn download_gpu_frames(&self) -> Result<()> {
+        let state = ffmpeg_media::state(&self.0).context("missing direct video decoder")?;
+        state.download_gpu_frames();
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn encoder_metrics(&self) -> Result<Arc<EncoderMetrics>> {
         if let Some(state) = ffmpeg_media::state(&self.0) {
             return state.metrics.clone().context("not a direct encoder");
@@ -1015,14 +1022,11 @@ pub fn log_hardware_encoders(kind: EncoderKind) {
     tracing::info!(?kind, %encoders, ?chroma444, ?ten_bit, "hardware encoder probe");
 }
 
-/// This build encodes AV1 at all (in hardware or with SVT-AV1): the direct
-/// FFmpeg backend with an AV1 encoder.
+/// Software AV1 fallback. The host checks verified hardware separately.
+/// Compiled driver wrappers alone do not establish that a GPU can encode.
 #[cfg(target_os = "linux")]
 pub fn av1_available() -> bool {
-    crate::ffmpeg::enabled().unwrap_or(false)
-        && ["libsvtav1", "av1_nvenc", "av1_vaapi", "av1_qsv"]
-            .into_iter()
-            .any(|name| crate::ffmpeg::available(true, name))
+    crate::ffmpeg::enabled().unwrap_or(false) && crate::ffmpeg::available(true, "libsvtav1")
 }
 
 #[cfg(target_os = "linux")]
@@ -1452,8 +1456,8 @@ fn linux_software_fallback(decoder: &str) -> Option<&'static str> {
     match decoder {
         "vah264dec" | "qsvh264dec" => Some("avdec_h264"),
         "vah265dec" | "qsvh265dec" => Some("avdec_h265"),
-        "ffmpeg:h264:vaapi" | "ffmpeg:h264:qsv" => Some("ffmpeg:h264:software"),
-        "ffmpeg:h265:vaapi" | "ffmpeg:h265:qsv" => Some("ffmpeg:h265:software"),
+        "vaapi" | "qsv" => Some("software"),
+        name if name.starts_with("vaapi@") => Some("software"),
         _ => None,
     }
 }
@@ -1467,8 +1471,8 @@ fn replace_decoder(
     stats: Arc<crate::stats::StreamStats>,
 ) -> Result<()> {
     if let Some(state) = ffmpeg_media::state(pipeline) {
-        state.software_decoder()?;
-        *stats.decoder.lock().unwrap() = replacement.to_owned();
+        let label = state.software_decoder()?;
+        *stats.decoder.lock().unwrap() = label;
         return Ok(());
     }
     let old = pipeline
@@ -1508,6 +1512,19 @@ struct RecoveryBudget {
 }
 
 impl RecoveryBudget {
+    fn replacement(&self, backend: &str, decode_failed: bool) -> Option<&'static str> {
+        // CUDA and VideoToolbox get the same escape from repeated hard
+        // errors, but never downgrade them for network bursts alone.
+        if matches!(backend, "cuda" | "videotoolbox") && decode_failed && self.without_progress >= 3
+        {
+            return Some("software");
+        }
+        if self.recent.len() >= 3 || self.without_progress >= 3 {
+            return linux_software_fallback(backend);
+        }
+        None
+    }
+
     fn attempt(&mut self, fresh_frames: u64, now: Instant) -> Result<()> {
         while self
             .recent
@@ -1649,6 +1666,16 @@ async fn receive_video_inner(
     let mut error_checkpoint = stats.decode_errors.load(Ordering::Relaxed);
     let mut recoveries = RecoveryBudget::default();
     let mut decoder_started = None;
+    // Use the backend itself, independent of the display label's codec,
+    // bit depth, chroma and render node. Only replacement changes it.
+    let mut decoder_name = source
+        .parent()
+        .and_then(|parent| parent.downcast::<gst::Pipeline>().ok())
+        .and_then(|pipeline| ffmpeg_media::state(&pipeline))
+        .map_or_else(
+            || stats.decoder.lock().unwrap().clone(),
+            |state| state.decoder_backend(),
+        );
     let mut ready_checkpoint = stats.ready_frames.load(Ordering::Relaxed);
     let record_drop = |count: u32| {
         stats
@@ -1698,7 +1725,6 @@ async fn receive_video_inner(
                             bytes.len(),
                         );
                     }
-                    let decoder_name = stats.decoder.lock().unwrap().clone();
                     let ready = stats.ready_frames.load(Ordering::Relaxed);
                     if linux_software_fallback(&decoder_name).is_some()
                         && ready != ready_checkpoint
@@ -1725,18 +1751,9 @@ async fn receive_video_inner(
                     if decode_failed
                         || (!starting && decoder_needs_recovery(&source, &stats, stale_checkpoint))
                     {
-                        let recent = recoveries
-                            .recent
-                            .iter()
-                            .filter(|at| at.elapsed() <= Duration::from_secs(5))
-                            .count();
-                        let replacement = if recent >= 2 || recoveries.without_progress >= 2 {
-                            linux_software_fallback(&decoder_name)
-                        } else {
-                            None
-                        };
                         recoveries
                             .attempt(stats.ready_frames.load(Ordering::Relaxed), Instant::now())?;
+                        let replacement = recoveries.replacement(&decoder_name, decode_failed);
                         tracing::warn!(
                             queued_bytes = source.current_level_bytes(),
                             queued_frames = source.current_level_buffers(),
@@ -1752,13 +1769,14 @@ async fn receive_video_inner(
                         record_drop(1);
                         request_keyframe();
                         if let Some(replacement) = replacement {
-                            stats.software_fallback.store(true, Ordering::Relaxed);
                             tracing::warn!(
                                 replacement,
-                                "Linux hardware decode repeatedly stalled; switching this session to software at the next keyframe"
+                                "hardware decode repeatedly stalled; switching this session to software at the next keyframe"
                             );
                             reset_decoder_with_fallback(&source, stats.clone(), Some(replacement))
                                 .await?;
+                            decoder_name = replacement.into();
+                            stats.software_fallback.store(true, Ordering::Relaxed);
                             recoveries = RecoveryBudget::default();
                         } else {
                             reset_decoder(&source, stats.clone()).await?;
@@ -1974,18 +1992,18 @@ pub fn audio_subscription() -> moq_net::track::Subscription {
 
 /// `teleport doctor`: print the media checks.
 pub fn doctor() -> Result<()> {
-    let (report, missing) = doctor_report()?;
+    let (report, missing) = doctor_report(true)?;
     for line in &report {
         println!("{line}");
     }
     require_plugins(&missing)
 }
 
-/// Host start: the same checks as `teleport doctor`, with the table at debug
-/// only (it would otherwise fill the journal on every start).
+/// Host startup checks mandatory plugins. Its encoder selection probes the
+/// requested codecs, so skip the full diagnostic matrix here.
 #[cfg(target_os = "linux")]
 pub fn check_host_media() -> Result<()> {
-    let (report, missing) = doctor_report()?;
+    let (report, missing) = doctor_report(false)?;
     for line in &report {
         tracing::debug!("doctor: {line}");
     }
@@ -2002,7 +2020,7 @@ fn require_plugins(missing: &[&str]) -> Result<()> {
 }
 
 /// The `teleport doctor` lines and the required GStreamer elements missing.
-fn doctor_report() -> Result<(Vec<String>, Vec<&'static str>)> {
+fn doctor_report(probe_codecs: bool) -> Result<(Vec<String>, Vec<&'static str>)> {
     let direct = crate::ffmpeg::enabled()?;
     let mut report = vec![format!(
         "Video codec backend: {}",
@@ -2012,13 +2030,8 @@ fn doctor_report() -> Result<(Vec<String>, Vec<&'static str>)> {
             "GStreamer (legacy)"
         }
     )];
-    if direct {
-        for codec in [VideoCodec::H264, VideoCodec::H265] {
-            let decoder = ffmpeg_media::select_decoder(true, codec.into())?;
-            report.push(format!(
-                "FFmpeg {codec:?}: software encode/decode verified ({decoder}); hardware is probed on connection"
-            ));
-        }
+    if direct && probe_codecs {
+        ffmpeg_media::doctor_codecs(&mut report)?;
     }
     let mut missing = Vec::new();
     for name in [
@@ -2303,7 +2316,15 @@ mod tests {
     #[test]
     fn va_startup_grace_is_bounded_and_linux_only() {
         let now = Instant::now();
-        for decoder in ["vah264dec", "vah265dec", "qsvh264dec", "qsvh265dec"] {
+        for decoder in [
+            "vah264dec",
+            "vah265dec",
+            "qsvh264dec",
+            "qsvh265dec",
+            "qsv",
+            "vaapi",
+            "vaapi@/dev/dri/renderD128",
+        ] {
             assert_eq!(
                 va_starting(decoder, now, 59, MAX_DECODE_BACKLOG_BYTES - 1),
                 cfg!(target_os = "linux")
@@ -2329,6 +2350,32 @@ mod tests {
             assert_eq!(linux_software_fallback("qsvh264dec"), Some("avdec_h264"));
             assert_eq!(linux_software_fallback("qsvh265dec"), Some("avdec_h265"));
         }
+    }
+
+    #[test]
+    fn hardware_fallback_uses_backend_and_fresh_progress() -> Result<()> {
+        let mut budget = RecoveryBudget::default();
+        let now = Instant::now();
+        for _ in 0..2 {
+            budget.attempt(0, now)?;
+            assert!(budget.replacement("cuda", true).is_none());
+        }
+        budget.attempt(0, now)?;
+        for backend in ["cuda", "videotoolbox"] {
+            assert_eq!(budget.replacement(backend, true), Some("software"));
+            assert!(budget.replacement(backend, false).is_none());
+        }
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                budget.replacement("vaapi@/dev/dri/renderD129", false),
+                Some("software")
+            );
+            assert_eq!(budget.replacement("qsv", true), Some("software"));
+        }
+        assert!(budget.replacement("software", true).is_none());
+        budget.attempt(1, now)?;
+        assert!(budget.replacement("cuda", true).is_none());
+        Ok(())
     }
 
     async fn exercise_decoder_replacement(

@@ -5,7 +5,7 @@
 On macOS, build this revision with `nix build`, then launch:
 
 ```sh
-TELEPORT_MAC_GPU_VIDEO=1 ./result/bin/teleport
+TELEPORT_VIDEO_BACKEND=gstreamer TELEPORT_MAC_GPU_VIDEO=1 ./result/bin/teleport
 ```
 
 Choose SDR and hardware decoding (H.264 or H.265). This opt-in path passes the

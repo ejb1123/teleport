@@ -23,11 +23,13 @@ typedef struct {
     AVCodecContext *ctx;
     AVPacket *packet;
     AVFrame *frame, *download, *converted, *dithered;
+    /* Borrowed from the frames above until the next receive. */
+    const AVFrame *decoded;
     struct SwsContext *sws, *sws_dithered;
     /* input_format: what tp_send_frame takes; upload_format: the encoder's
      * hardware frames' software format (VA-API and QSV take 4:4:4 packed). */
     enum AVPixelFormat hw_format, input_format, upload_format;
-    int encoder, hdr, output_format, width, height, fps, kbps;
+    int encoder, hdr, width, height, fps, kbps;
     int live_bitrate; /* encoder applies bitrate changes in place */
     /* Encoders opened for GPU input (NVENC on CUDA frames, VA-API on an
      * explicit render node): the DMA-BUF importer of dmabuf_encode.c. */
@@ -191,7 +193,7 @@ TpCodec *tp_codec_open(int encoder, const char *name, int codec_id, int hdr, int
     codec->dithered = av_frame_alloc();
     if (!codec->ctx || !codec->packet || !codec->frame || !codec->download || !codec->converted
         || !codec->dithered) goto fail;
-    codec->encoder = encoder; codec->hdr = hdr; codec->output_format = output;
+    codec->encoder = encoder; codec->hdr = hdr;
     codec->width = width; codec->height = height; codec->fps = fps; codec->kbps = kbps;
     codec->live_bitrate = encoder && (strstr(name, "nvenc") || !strcmp(name, "libx264"));
     codec->hw_format = AV_PIX_FMT_NONE;
@@ -325,6 +327,10 @@ TpCodec *tp_codec_open(int encoder, const char *name, int codec_id, int hdr, int
         result = av_hwdevice_ctx_create(&codec->ctx->hw_device_ctx, type, device, NULL, 0);
         if (result < 0) goto fail;
         codec->ctx->get_format = choose_hw;
+        /* Without this QSV buffers three frames, so the low-delay probe
+         * finishes before the first frame is returned. */
+        if (type == AV_HWDEVICE_TYPE_QSV)
+            av_dict_set(&opts, "async_depth", "1", 0);
         /* GPU presentation holds the newest frame until it is drawn. */
         if (output == 3) codec->ctx->extra_hw_frames = 3;
     }
@@ -448,7 +454,27 @@ static void dither_p010(const AVFrame *p010, AVFrame *nv12) {
     }
 }
 
-int tp_receive_frame(TpCodec *codec, TpOutput *output) {
+/* Copy directly from FFmpeg's (possibly padded) planes into Rust's final
+ * packed buffer. No temporary AVPacket or intermediate full-frame copy. */
+int tp_copy_frame(const TpCodec *codec, uint8_t *data, int size) {
+    const AVFrame *frame = codec->decoded;
+    if (!frame || !data || size <= 0) return AVERROR(EINVAL);
+    return av_image_copy_to_buffer(data, size, (const uint8_t *const *)frame->data,
+        frame->linesize, frame->format, frame->width, frame->height, 1);
+}
+
+static int cpu_output(TpCodec *codec, TpOutput *output, const AVFrame *frame, int64_t pts) {
+    int size = av_image_get_buffer_size(frame->format, frame->width, frame->height, 1);
+    if (size < 0) return size;
+    codec->decoded = frame;
+    *output = (TpOutput){.size = size, .width = frame->width, .height = frame->height, .pts = pts};
+    return 1;
+}
+
+/* Presentation may switch from GPU interop to CPU upload while keeping
+ * the same compressed stream, hardware decoder and reference frames. */
+int tp_receive_frame(TpCodec *codec, TpOutput *output, int output_format) {
+    codec->decoded = NULL;
     av_frame_unref(codec->frame);
     int result = avcodec_receive_frame(codec->ctx, codec->frame);
     if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) return 0;
@@ -456,7 +482,7 @@ int tp_receive_frame(TpCodec *codec, TpOutput *output) {
     AVFrame *frame = codec->frame;
     if (!dimensions(frame->width, frame->height)) return AVERROR(EINVAL);
     int64_t pts = frame->pts;
-    if (codec->output_format == 3) {
+    if (output_format == 3) {
         if (frame->format != AV_PIX_FMT_CUDA && frame->format != AV_PIX_FMT_VAAPI) return AVERROR(EINVAL);
         AVFrame *reference = av_frame_clone(frame);
         if (!reference) return AVERROR(ENOMEM);
@@ -476,8 +502,12 @@ int tp_receive_frame(TpCodec *codec, TpOutput *output) {
     if (!description) return AVERROR(EINVAL);
     if (codec->hdr && (description->comp[0].depth < 10 || frame->color_primaries != AVCOL_PRI_BT2020
         || frame->color_trc != AVCOL_TRC_SMPTE2084 || frame->colorspace != AVCOL_SPC_BT2020_NCL)) return AVERROR(EINVAL);
-    enum AVPixelFormat target = codec->output_format == 2 ? AV_PIX_FMT_P010LE
-        : codec->output_format == 1 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_RGB24;
+    enum AVPixelFormat target = output_format == 2 ? AV_PIX_FMT_P010LE
+        : output_format == 1 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_RGB24;
+    /* Hardware downloads are commonly already in the requested format. */
+    if (frame->format == target && frame->color_range != AVCOL_RANGE_JPEG &&
+        frame->colorspace == (codec->hdr ? AVCOL_SPC_BT2020_NCL : AVCOL_SPC_BT709))
+        return cpu_output(codec, output, frame, pts);
     /* 10-bit SDR shown at 8 bits: through P010 and an ordered dither. */
     int dither = !codec->hdr && description->comp[0].depth > 8 && target != AV_PIX_FMT_P010LE;
     enum AVPixelFormat final_target = target;
@@ -506,7 +536,6 @@ int tp_receive_frame(TpCodec *codec, TpOutput *output) {
         if (result < 0) return result;
         dither_p010(codec->converted, codec->dithered);
         done = codec->dithered;
-        target = AV_PIX_FMT_NV12;
         if (final_target == AV_PIX_FMT_RGB24) {
             av_frame_unref(codec->converted);
             codec->converted->format = AV_PIX_FMT_RGB24;
@@ -522,19 +551,9 @@ int tp_receive_frame(TpCodec *codec, TpOutput *output) {
                 0, frame->height, codec->converted->data, codec->converted->linesize);
             if (result != frame->height) return AVERROR(EINVAL);
             done = codec->converted;
-            target = AV_PIX_FMT_RGB24;
         }
     }
-    int size = av_image_get_buffer_size(target, frame->width, frame->height, 1);
-    av_packet_unref(codec->packet);
-    result = av_new_packet(codec->packet, size);
-    if (result < 0) return result;
-    result = av_image_copy_to_buffer(codec->packet->data, size,
-        (const uint8_t *const *)done->data, done->linesize, target, frame->width, frame->height, 1);
-    if (result < 0) return result;
-    *output = (TpOutput){.data = codec->packet->data, .size = size,
-        .width = frame->width, .height = frame->height, .pts = pts};
-    return 1;
+    return cpu_output(codec, output, done, pts);
 }
 
 void tp_codec_flush(TpCodec *codec) { avcodec_flush_buffers(codec->ctx); }

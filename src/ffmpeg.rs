@@ -45,19 +45,18 @@ unsafe extern "C" {
         force_key: c_int,
     ) -> c_int;
     fn tp_receive_packet(codec: *mut c_void, output: *mut Output) -> c_int;
-    fn tp_receive_frame(codec: *mut c_void, output: *mut Output) -> c_int;
+    fn tp_receive_frame(codec: *mut c_void, output: *mut Output, output_format: c_int) -> c_int;
+    fn tp_copy_frame(codec: *const c_void, data: *mut u8, size: c_int) -> c_int;
     fn tp_codec_flush(codec: *mut c_void);
     fn tp_gpu_frame_free(frame: *mut c_void);
     #[cfg(any(test, target_os = "linux"))]
     fn tp_codec_set_bitrate(codec: *mut c_void, kbps: c_int) -> c_int;
     fn tp_codec_error(error: c_int, buffer: *mut c_char, length: c_int);
-    #[cfg(target_os = "linux")]
     fn tp_codec_available(encoder: c_int, name: *const c_char) -> c_int;
     fn tp_log_install(sink: extern "C" fn(c_int, *const c_char));
 }
 
 /// Whether this FFmpeg build has an encoder (or decoder) called `name`.
-#[cfg(target_os = "linux")]
 pub fn available(encoder: bool, name: &str) -> bool {
     let Ok(name) = CString::new(name) else {
         return false;
@@ -324,7 +323,7 @@ impl Codec {
             if self.config.encoder {
                 tp_receive_packet(self.pointer.as_ptr(), &mut output)
             } else {
-                tp_receive_frame(self.pointer.as_ptr(), &mut output)
+                tp_receive_frame(self.pointer.as_ptr(), &mut output, self.config.output)
             }
         };
         if check(result)? == 0 {
@@ -346,17 +345,28 @@ impl Codec {
             }));
         }
         ensure!(
-            !output.data.is_null() && output.size > 0 && output.size <= 128 * 1024 * 1024,
+            output.size > 0 && output.size <= 128 * 1024 * 1024,
             "invalid FFmpeg output allocation"
         );
-        if !self.config.encoder {
+        let bytes = if self.config.encoder {
+            ensure!(!output.data.is_null(), "empty FFmpeg packet");
+            unsafe { std::slice::from_raw_parts(output.data, output.size as usize) }.to_vec()
+        } else {
             crate::protocol::validate_video_size(
                 output.width.try_into()?,
                 output.height.try_into()?,
             )?;
-        }
-        let bytes =
-            unsafe { std::slice::from_raw_parts(output.data, output.size as usize) }.to_vec();
+            let mut bytes = Vec::with_capacity(output.size as usize);
+            // The decoder's AVFrame remains borrowed under &mut self. With
+            // alignment 1, av_image_copy_to_buffer initializes the full packed
+            // image and returns the exact number of bytes written.
+            let written = check(unsafe {
+                tp_copy_frame(self.pointer.as_ptr(), bytes.as_mut_ptr(), output.size)
+            })?;
+            ensure!(written == output.size, "incomplete FFmpeg frame");
+            unsafe { bytes.set_len(written as usize) };
+            bytes
+        };
         Ok(Some(Frame {
             bytes,
             width: output.width as u32,
@@ -483,7 +493,7 @@ unsafe extern "C" {
         height: c_int,
         framebuffer_height: c_int,
     ) -> c_int;
-    fn tp_cuda_gl_free(presenter: *mut c_void);
+    fn tp_cuda_gl_free(presenter: *mut c_void, context_current: c_int);
     fn tp_vaapi_egl_new(get: GetProc) -> *mut c_void;
     fn tp_vaapi_egl_render_node(presenter: *const c_void) -> *const c_char;
     fn tp_vaapi_egl_draw(
@@ -495,7 +505,7 @@ unsafe extern "C" {
         height: c_int,
         framebuffer_height: c_int,
     ) -> c_int;
-    fn tp_vaapi_egl_free(presenter: *mut c_void);
+    fn tp_vaapi_egl_free(presenter: *mut c_void, context_current: c_int);
     #[cfg(test)]
     fn tp_cuda_gl_self_test(frame: *const c_void, rgba: *mut u8) -> c_int;
     #[cfg(test)]
@@ -527,6 +537,7 @@ pub enum GpuInterop {
 #[cfg(target_os = "linux")]
 pub struct GlPresenter {
     pointer: NonNull<c_void>,
+    context_lost: bool,
     interop: GpuInterop,
     render_node: Option<String>,
 }
@@ -539,6 +550,7 @@ impl GlPresenter {
         NonNull::new(unsafe { tp_cuda_gl_new(get) }).map(|pointer| Self {
             pointer,
             interop: GpuInterop::Cuda,
+            context_lost: false,
             render_node: None,
         })
     }
@@ -556,12 +568,19 @@ impl GlPresenter {
         Some(Self {
             pointer,
             interop: GpuInterop::Vaapi,
+            context_lost: false,
             render_node,
         })
     }
 
     pub fn interop(&self) -> GpuInterop {
         self.interop
+    }
+
+    /// The GL driver will reclaim GL objects with the destroyed context.
+    /// Still release host allocations and CUDA registrations on drop.
+    pub fn context_lost(&mut self) {
+        self.context_lost = true;
     }
 
     /// The decoder that produces frames this presenter can draw: CUDA, or
@@ -607,8 +626,12 @@ impl Drop for GlPresenter {
     fn drop(&mut self) {
         unsafe {
             match self.interop {
-                GpuInterop::Cuda => tp_cuda_gl_free(self.pointer.as_ptr()),
-                GpuInterop::Vaapi => tp_vaapi_egl_free(self.pointer.as_ptr()),
+                GpuInterop::Cuda => {
+                    tp_cuda_gl_free(self.pointer.as_ptr(), (!self.context_lost).into())
+                }
+                GpuInterop::Vaapi => {
+                    tp_vaapi_egl_free(self.pointer.as_ptr(), (!self.context_lost).into())
+                }
             }
         }
     }

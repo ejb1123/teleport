@@ -1519,6 +1519,25 @@ fn remember_wake(options: &Options, desktop: &Desktop) {
     }
 }
 
+fn native_surface_enabled(options: &Options, format: media::VideoFormat) -> Result<bool> {
+    if !cfg!(target_os = "macos")
+        || std::env::var("TELEPORT_MAC_GPU_VIDEO").as_deref() != Ok("1")
+        || options.software_decoder
+        || options.software_renderer
+        || format.dynamic_range != protocol::DynamicRange::Sdr
+    {
+        return Ok(false);
+    }
+    if crate::ffmpeg::enabled()? || media::hardware_decoder(format)?.as_deref() != Some("vtdec_hw")
+    {
+        tracing::warn!(
+            "native Metal surfaces require TELEPORT_VIDEO_BACKEND=gstreamer and vtdec_hw; using SDL upload"
+        );
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool> {
     let session_path = link.path;
     tracing::info!(path = session_path.as_str(), width = link.desktop.width, height = link.desktop.height, source = %link.desktop.source, "desktop connected; Ctrl+Alt+Q quits locally");
@@ -1562,37 +1581,18 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
         ten_bit: link.desktop.ten_bit,
     };
     #[cfg(target_os = "linux")]
-    let mut zero_copy = match window_state.as_mut() {
-        Some((_, _, canvas))
-            if prefer_nv12
-                && !options.software_decoder
-                && canvas.info().name == "opengl"
-                && !ZERO_COPY_FAILED.load(std::sync::atomic::Ordering::Relaxed)
-                && std::env::var("TELEPORT_ZERO_COPY").as_deref() != Ok("0") =>
-        {
-            ZeroCopy::new(canvas)
-        }
-        _ => None,
-    };
+    let zero_copy = window_state
+        .as_mut()
+        .and_then(|(_, _, canvas)| ZeroCopy::new(canvas, options, prefer_nv12));
     #[cfg(not(target_os = "linux"))]
     let zero_copy: Option<()> = None;
     #[cfg(target_os = "linux")]
     tracing::info!(
-        zero_copy = zero_copy.is_some(),
+        presenter_available = zero_copy.is_some(),
         decoder = zero_copy.as_ref().map(ZeroCopy::decoder_name),
-        "GPU-resident video presentation"
+        "GPU presentation probe"
     );
-    #[cfg(not(target_os = "linux"))]
-    tracing::info!(
-        zero_copy = zero_copy.is_some(),
-        "GPU-resident video presentation"
-    );
-    let native_surface = cfg!(target_os = "macos")
-        && std::env::var("TELEPORT_MAC_GPU_VIDEO").as_deref() == Ok("1")
-        && window_state.is_some()
-        && !options.software_decoder
-        && !options.software_renderer
-        && format.dynamic_range == protocol::DynamicRange::Sdr;
+    let native_surface = window_state.is_some() && native_surface_enabled(options, format)?;
     let (pipeline, source, image) = if native_surface {
         tracing::info!("experimental GPU-resident VideoToolbox / Metal video enabled");
         media::decoder_with_stats_presentation(false, stream_stats.clone(), format, false, true)?
@@ -2476,6 +2476,10 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
         return Ok(false);
     }
     let (sdl, video, mut canvas) = window_state.take().context("session window missing")?;
+    // Rebind after moving the canvas so the presenter always drops first,
+    // while its SDL window and renderer-owned GL context are still alive.
+    #[cfg(target_os = "linux")]
+    let mut zero_copy = zero_copy;
     let presentation = configure_presentation(&video, &canvas, options.vsync);
     tracing::info!(presentation, "session presentation sync");
     // Dropped with the session: the host removes its pads when it ends.
@@ -2813,6 +2817,8 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                     pacer.clear();
                     hdr_frame = None;
                     hdr_frame_pending = false;
+                    frame_decoded_at = None;
+                    frame_latency = None;
                     initial_updates = initial_updates.saturating_sub(1);
                     switch_ack = !awaiting_initial
                         || (initial_updates == 0
@@ -3427,19 +3433,19 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                     size = (frame.width, frame.height);
                     texture = None;
                     gpu_frame = Some(gpu);
-                    last_frame = Instant::now();
-                    if switch_ack && frame.width == desktop.width && frame.height == desktop.height
-                    {
-                        switching = false;
-                        awaiting_initial = false;
-                        switch_ack = false;
-                    }
-                    frames += 1;
-                    total_frames += 1;
                     break 'frame;
                 }
                 let native_frame = frame.hdr.is_some() || frame.surface.is_some();
-                if size != (frame.width, frame.height) && !native_frame {
+                // Software recovery can switch away from a GPU surface at
+                // the same size. Never draw it over the new SDL texture.
+                #[cfg(target_os = "linux")]
+                if zero_copy.is_some() {
+                    // Release device registrations while the previous
+                    // decoder surface and the renderer are still alive.
+                    zero_copy = None;
+                }
+                gpu_frame = None;
+                if (texture.is_none() || size != (frame.width, frame.height)) && !native_frame {
                     size = (frame.width, frame.height);
                     if frame.nv12.is_some() {
                         set_nv12_conversion();
@@ -3558,20 +3564,30 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
             layers.push("video (SDL texture)");
         }
         #[cfg(target_os = "linux")]
-        if let (Some(presenter), Some(frame)) = (zero_copy.as_mut(), gpu_frame.as_ref())
-            && let Err(error) = presenter.draw(&mut canvas, frame, chrome.rect(window_size, size))
-        {
-            // Never show a frozen or black picture: switch this process to the
-            // CPU NV12 path and reconnect.
-            tracing::warn!(
-                error = format!("{error:#}"),
-                "zero-copy presentation failed; reconnecting with CPU presentation"
-            );
-            ZERO_COPY_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
-            return Ok(true);
-        }
-        #[cfg(target_os = "linux")]
-        if zero_copy.is_some() && gpu_frame.is_some() {
+        if let Some(frame) = gpu_frame.as_ref() {
+            if !ZeroCopy::draw_or_download(
+                &mut zero_copy,
+                &mut canvas,
+                frame,
+                chrome.rect(window_size, size),
+                &pipeline,
+            )? {
+                gpu_frame = None;
+                frame_decoded_at = None;
+                frame_latency = None;
+                pacer.clear();
+                continue;
+            }
+            if new_frame {
+                last_frame = Instant::now();
+                if switch_ack && size == (desktop.width, desktop.height) {
+                    switching = false;
+                    awaiting_initial = false;
+                    switch_ack = false;
+                }
+                frames += 1;
+                total_frames += 1;
+            }
             layers.push("video (zero-copy GL)");
         }
         if hdr_presenter.is_some() && hdr_frame.is_some() {
@@ -3890,10 +3906,15 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                         ""
                     } else if desktop.dynamic_range == protocol::DynamicRange::Hdr10 {
                         "P010 CPU copy / Metal upload"
-                    } else if prefer_nv12 {
+                    } else if texture
+                        .as_ref()
+                        .is_some_and(|t| t.query().format == PixelFormatEnum::NV12)
+                    {
                         "NV12 upload / renderer color conversion"
-                    } else {
+                    } else if texture.is_some() {
                         "RGB CPU conversion / upload"
+                    } else {
+                        "Waiting for decoded frame"
                     }
                 ),
                 format!(
@@ -4404,15 +4425,17 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                         }
                     }
                 }
-                crate::hdr_present::PresentOutcome::DrawableUnavailable => (),
+                crate::hdr_present::PresentOutcome::DrawableUnavailable => {
+                    // Keep the pending frame and its timings for the next
+                    // successful presentation (or replacement by a fresher one).
+                    deferred_redraw = hdr_frame_pending;
+                }
             }
         } else {
             canvas.present();
         }
-        if let Some(decoded_at) = frame_decoded_at.take() {
+        if !hdr_frame_pending && let Some(decoded_at) = frame_decoded_at.take() {
             present_timer.presented(decoded_at);
-        }
-        if new_frame {
             let now = Instant::now();
             let stages = frame_latency.and_then(|frame| e2e_latency.presented(&frame, now, &clock));
             health.frame(now, frame_latency.as_ref());
@@ -5088,11 +5111,6 @@ fn check_network(network: &mut Network, runtime: &Runtime) -> Result<()> {
     Ok(())
 }
 
-/// Set when zero-copy presentation failed in this process; later sessions
-/// use the CPU NV12 path instead of retrying a broken driver path.
-#[cfg(target_os = "linux")]
-static ZERO_COPY_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// Zero-copy presenter bound to the session window's GL context: CUDA→GL on
 /// an NVIDIA context, or VA-API dma-buf→EGLImage on an EGL context (Wayland,
 /// or X11 with `TELEPORT_X11_EGL=1`), with the VA-API decoder opened on that
@@ -5101,7 +5119,7 @@ static ZERO_COPY_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// the session context is made current explicitly before every GL use.
 #[cfg(target_os = "linux")]
 struct ZeroCopy {
-    presenter: Option<crate::ffmpeg::GlPresenter>,
+    presenter: crate::ffmpeg::GlPresenter,
     decoder: String,
     interop: crate::ffmpeg::GpuInterop,
     window: *mut sdl2::sys::SDL_Window,
@@ -5112,9 +5130,23 @@ struct ZeroCopy {
 impl ZeroCopy {
     /// Must run right after the session renderer is created, while its GL
     /// context is current.
-    fn new(canvas: &sdl2::render::Canvas<sdl2::video::Window>) -> Option<Self> {
+    fn new(
+        canvas: &sdl2::render::Canvas<sdl2::video::Window>,
+        options: &Options,
+        prefer_nv12: bool,
+    ) -> Option<Self> {
+        if !prefer_nv12
+            || options.software_decoder
+            || !crate::ffmpeg::enabled().ok()?
+            || canvas.info().name != "opengl"
+            || std::env::var("TELEPORT_ZERO_COPY").as_deref() == Ok("0")
+        {
+            return None;
+        }
         let context = unsafe { sdl2::sys::SDL_GL_GetCurrentContext() };
-        if context.is_null() {
+        if context.is_null()
+            || unsafe { sdl2::sys::SDL_GL_GetCurrentWindow() } != canvas.window().raw()
+        {
             return None;
         }
         let get = sdl2::sys::SDL_GL_GetProcAddress;
@@ -5123,7 +5155,7 @@ impl ZeroCopy {
         Some(Self {
             decoder: presenter.decoder_name(),
             interop: presenter.interop(),
-            presenter: Some(presenter),
+            presenter,
             window: canvas.window().raw(),
             context,
         })
@@ -5146,6 +5178,32 @@ impl ZeroCopy {
         }
     }
 
+    /// A failed import affects this window only. Keep its decoder and
+    /// switch subsequent frames to CPU upload without a reconnect.
+    fn draw_or_download(
+        presenter: &mut Option<Self>,
+        canvas: &mut sdl2::render::Canvas<sdl2::video::Window>,
+        frame: &crate::ffmpeg::GpuFrame,
+        rect: Rect,
+        pipeline: &media::Pipeline,
+    ) -> Result<bool> {
+        let Some(active) = presenter else {
+            // Already queued before a previous draw disabled interop.
+            return Ok(false);
+        };
+        if let Err(error) = active.draw(canvas, frame, rect) {
+            tracing::warn!(
+                window = canvas.window().id(),
+                error = format!("{error:#}"),
+                "GPU import failed; switching this window to CPU upload"
+            );
+            pipeline.download_gpu_frames()?;
+            *presenter = None;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     /// Draw `frame` at `rect` (logical pixels), after SDL has flushed what it
     /// queued so far; SDL then draws the toolbar and overlays on top.
     fn draw(
@@ -5165,7 +5223,7 @@ impl ZeroCopy {
                 "session GL context unavailable"
             );
         }
-        self.presenter.as_mut().context("presenter released")?.draw(
+        self.presenter.draw(
             frame,
             (
                 (rect.x() as f64 * scale_x).round() as i32,
@@ -5182,10 +5240,12 @@ impl ZeroCopy {
 impl Drop for ZeroCopy {
     fn drop(&mut self) {
         // Release GL objects in the context that owns them.
-        unsafe {
-            sdl2::sys::SDL_GL_MakeCurrent(self.window, self.context);
+        if unsafe { sdl2::sys::SDL_GL_MakeCurrent(self.window, self.context) } != 0 {
+            // A lost context cannot safely run GL deletion calls, especially
+            // when SDL has an auxiliary window's context current instead.
+            tracing::warn!(error = %sdl2::get_error(), "unable to release GL presenter in its context");
+            self.presenter.context_lost();
         }
-        self.presenter.take();
     }
 }
 

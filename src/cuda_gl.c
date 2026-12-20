@@ -26,26 +26,32 @@ typedef struct TpCudaGl {
     CudaFunctions *cu;
     int width, height, planes, sixteen;
     CUcontext registered_for;
+    AVBufferRef *registered_device;
     CUgraphicsResource resources[3];
 } TpCudaGl;
 
 static void unregister(TpCudaGl *g) {
-    for (int i = 0; i < 3; i++)
-        if (g->resources[i]) {
-            g->cu->cuGraphicsUnregisterResource(g->resources[i]);
-            g->resources[i] = NULL;
-        }
+    /* The renderer may outlive its decoder after switching to software.
+     * Release registrations in their original CUDA context. */
+    if (g->registered_for && g->cu->cuCtxPushCurrent(g->registered_for) == CUDA_SUCCESS) {
+        for (int i = 0; i < 3; i++)
+            if (g->resources[i]) g->cu->cuGraphicsUnregisterResource(g->resources[i]);
+        CUcontext ignored;
+        g->cu->cuCtxPopCurrent(&ignored);
+    }
+    memset(g->resources, 0, sizeof g->resources);
+    av_buffer_unref(&g->registered_device);
     g->width = g->height = 0;
     g->registered_for = NULL;
 }
 
-void tp_cuda_gl_free(TpCudaGl *g) {
+void tp_cuda_gl_free(TpCudaGl *g, int context_current) {
     if (!g) return;
     if (g->cu) {
         unregister(g);
         cuda_free_functions(&g->cu);
     }
-    tp_nv12_gl_destroy(&g->nv12);
+    if (context_current) tp_nv12_gl_destroy(&g->nv12);
     free(g);
 }
 
@@ -54,7 +60,7 @@ void tp_cuda_gl_free(TpCudaGl *g) {
 TpCudaGl *tp_cuda_gl_new(TpGetProc get) {
     TpCudaGl *g = calloc(1, sizeof *g);
     if (!g || !get || cuda_load_functions(&g->cu, NULL) != 0) {
-        tp_cuda_gl_free(g);
+        tp_cuda_gl_free(g, 1);
         return NULL;
     }
     /* CUDA can only register textures of an NVIDIA GL context (not Mesa,
@@ -62,7 +68,7 @@ TpCudaGl *tp_cuda_gl_new(TpGetProc get) {
     const unsigned char *(*get_string)(GLenum) = (const unsigned char *(*)(GLenum))get("glGetString");
     const char *vendor = get_string ? (const char *)get_string(GL_VENDOR) : NULL;
     if (!vendor || !strstr(vendor, "NVIDIA") || tp_nv12_gl_init(&g->nv12, get) != 0) {
-        tp_cuda_gl_free(g);
+        tp_cuda_gl_free(g, 1);
         return NULL;
     }
     return g;
@@ -72,7 +78,7 @@ TpCudaGl *tp_cuda_gl_new(TpGetProc get) {
  * half-size RG8 planes (R16 and RG16 for P010, whose normalised values the
  * same shader reads), or three full-size R8 planes (4:4:4). Runs inside
  * tp_nv12_gl_draw's saved-state region. */
-static int ensure_textures(TpCudaGl *g, CUcontext ctx, int width, int height, int planes, int sixteen) {
+static int ensure_textures(TpCudaGl *g, CUcontext ctx, AVBufferRef *device, int width, int height, int planes, int sixteen) {
     if (g->width == width && g->height == height && g->planes == planes && g->sixteen == sixteen
         && g->registered_for == ctx) return 0;
     TpGl *gl = &g->nv12.gl;
@@ -85,6 +91,9 @@ static int ensure_textures(TpCudaGl *g, CUcontext ctx, int width, int height, in
             sixteen ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE, NULL);
     }
     if (gl->GetError() != GL_NO_ERROR) return AVERROR_EXTERNAL;
+    g->registered_device = av_buffer_ref(device);
+    if (!g->registered_device) return AVERROR(ENOMEM);
+    g->registered_for = ctx;
     for (int i = 0; i < planes; i++) {
         if (g->cu->cuGraphicsGLRegisterImage(&g->resources[i], g->nv12.textures[i], GL_TEXTURE_2D,
                 CU_GRAPHICS_REGISTER_FLAGS_WRITE_DISCARD) != CUDA_SUCCESS) {
@@ -92,7 +101,7 @@ static int ensure_textures(TpCudaGl *g, CUcontext ctx, int width, int height, in
             return AVERROR_EXTERNAL;
         }
     }
-    g->width = width; g->height = height; g->planes = planes; g->sixteen = sixteen; g->registered_for = ctx;
+    g->width = width; g->height = height; g->planes = planes; g->sixteen = sixteen;
     return 0;
 }
 
@@ -110,7 +119,7 @@ static int upload(void *presenter, const AVFrame *frame) {
     AVCUDADeviceContext *device = frames->device_ctx->hwctx;
     CudaFunctions *cu = g->cu;
     if (cu->cuCtxPushCurrent(device->cuda_ctx) != CUDA_SUCCESS) return AVERROR_EXTERNAL;
-    int result = ensure_textures(g, device->cuda_ctx, frame->width, frame->height, planes, sixteen);
+    int result = ensure_textures(g, device->cuda_ctx, frames->device_ref, frame->width, frame->height, planes, sixteen);
     g->nv12.planar = planes == 3;
     g->nv12.ten_bit = sixteen;
     if (result == 0 && cu->cuGraphicsMapResources(planes, g->resources, 0) != CUDA_SUCCESS)
@@ -161,7 +170,7 @@ static int draw_cuda(void *context, TpGetProc get) {
     TpCudaGl *g = tp_cuda_gl_new(get);
     if (!g) return AVERROR_EXTERNAL;
     int result = tp_cuda_gl_draw(g, frame, 0, 0, frame->width, frame->height, frame->height);
-    tp_cuda_gl_free(g);
+    tp_cuda_gl_free(g, 1);
     return result;
 }
 

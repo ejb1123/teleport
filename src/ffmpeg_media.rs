@@ -62,14 +62,23 @@ impl State {
     pub fn flush(&self) {
         self.codec.lock().unwrap().flush();
     }
-    pub fn software_decoder(&self) -> Result<()> {
+    pub fn decoder_backend(&self) -> String {
+        self.codec.lock().unwrap().config.name.clone()
+    }
+    #[cfg(target_os = "linux")]
+    pub fn download_gpu_frames(&self) {
+        use_cpu_output(&mut self.codec.lock().unwrap().config);
+    }
+    pub fn software_decoder(&self) -> Result<String> {
         let mut codec = self.codec.lock().unwrap();
         ensure!(!codec.config.encoder, "not a decoder");
-        *codec = Codec::new(Config {
-            name: "software".into(),
-            ..codec.config.clone()
-        })?;
-        Ok(())
+        let mut config = codec.config.clone();
+        config.name = "software".into();
+        // A software decoder cannot supply CUDA or VA-API surfaces. The
+        // presenter already verified NV12 upload before requesting them.
+        use_cpu_output(&mut config);
+        *codec = Codec::new(config)?;
+        Ok(decoder_label(&codec.config))
     }
     #[cfg(target_os = "linux")]
     pub fn request_keyframe(&self) {
@@ -229,6 +238,104 @@ fn software_encoder(codec: VideoCodec) -> &'static str {
         VideoCodec::H265 => "libx265",
         VideoCodec::Av1 => "libsvtav1",
     }
+}
+
+// A decoder-only install may have no encoders at all. Keep three real
+// packets per format, each preceded by a big-endian u16 length. The same
+// neutral frames and settings are used by the optional encoder self-test.
+fn probe_packets(format: VideoFormat) -> Result<[&'static [u8]; 3]> {
+    format.validate()?;
+    let mut data: &[u8] = match (format.codec, format.hdr(), format.chroma444, format.ten_bit) {
+        (VideoCodec::H264, false, false, false) => include_bytes!("ffmpeg/probes/h264.bin"),
+        (VideoCodec::H264, false, true, false) => include_bytes!("ffmpeg/probes/h264-444.bin"),
+        (VideoCodec::H265, false, false, false) => include_bytes!("ffmpeg/probes/h265.bin"),
+        (VideoCodec::H265, false, true, false) => include_bytes!("ffmpeg/probes/h265-444.bin"),
+        (VideoCodec::H265, false, false, true) => include_bytes!("ffmpeg/probes/h265-10.bin"),
+        (VideoCodec::H265, true, false, false) => include_bytes!("ffmpeg/probes/h265-hdr.bin"),
+        (VideoCodec::Av1, false, false, false) => include_bytes!("ffmpeg/probes/av1.bin"),
+        (VideoCodec::Av1, false, false, true) => include_bytes!("ffmpeg/probes/av1-10.bin"),
+        _ => anyhow::bail!("no decoder probe for {format:?}"),
+    };
+    let mut packets = [&[][..]; 3];
+    for packet in &mut packets {
+        let (length, rest) = data
+            .split_first_chunk()
+            .context("missing probe packet length")?;
+        (*packet, data) = rest
+            .split_at_checked(usize::from(u16::from_be_bytes(*length)))
+            .context("truncated probe packet")?;
+    }
+    ensure!(data.is_empty(), "unexpected trailing decoder probe data");
+    Ok(packets)
+}
+
+#[cfg(test)]
+fn fixture_formats() -> impl Iterator<Item = VideoFormat> {
+    VideoCodec::ALL.into_iter().flat_map(|codec| {
+        let base = VideoFormat::from(codec);
+        [
+            base,
+            VideoFormat {
+                chroma444: true,
+                ..base
+            },
+            VideoFormat {
+                ten_bit: true,
+                ..base
+            },
+            VideoFormat {
+                dynamic_range: DynamicRange::Hdr10,
+                ..base
+            },
+        ]
+        .into_iter()
+        .filter(|format| format.validate().is_ok())
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn embedded_probe_streams_decode_all_supported_formats() -> Result<()> {
+    for format in fixture_formats() {
+        let packets = probe_packets(format)?;
+        probe_decoder("software", format, &packets, output_format(format, true))
+            .with_context(|| format!("failed to decode embedded {format:?} probe"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "regenerate decoder probe streams in TELEPORT_WRITE_PROBES"]
+fn regenerate_decoder_probes() -> Result<()> {
+    let Some(dir) = std::env::var_os("TELEPORT_WRITE_PROBES") else {
+        return Ok(());
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir)?;
+    for format in fixture_formats() {
+        let suffix = if format.hdr() {
+            "-hdr"
+        } else if format.ten_bit {
+            "-10"
+        } else if format.chroma444 {
+            "-444"
+        } else {
+            ""
+        };
+        let packets = synthetic(format)?;
+        ensure!(packets.len() == 3, "expected three probe packets");
+        let mut data = Vec::new();
+        for packet in packets {
+            data.extend(u16::try_from(packet.len())?.to_be_bytes());
+            data.extend(packet);
+        }
+        std::fs::write(
+            dir.join(format!("{}{suffix}.bin", format.codec.track())),
+            data,
+        )?;
+    }
+    Ok(())
 }
 
 fn synthetic(format: VideoFormat) -> Result<Vec<Vec<u8>>> {
@@ -700,15 +807,19 @@ mod tests {
             .build()?;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
         runtime.block_on(async {
-            while let Ok(Ok(Some(mut group))) =
-                tokio::time::timeout_at(deadline, subscriber.recv_group()).await
+            while tokio::time::Instant::now() < deadline
+                && let Ok(Ok(Some(mut group))) =
+                    tokio::time::timeout_at(deadline, subscriber.recv_group()).await
             {
                 let mut frames = Vec::new();
-                while let Ok(Ok(Some(packet))) = tokio::time::timeout(
-                    Duration::from_millis(50),
-                    crate::protocol::read_frame(&mut group, crate::protocol::MAX_FRAME),
-                )
-                .await
+                // Pending packets can complete immediately even past a Tokio
+                // timeout. Bound reads inside a continuously active GOP too.
+                while tokio::time::Instant::now() < deadline
+                    && let Ok(Ok(Some(packet))) = tokio::time::timeout_at(
+                        deadline.min(tokio::time::Instant::now() + Duration::from_millis(50)),
+                        crate::protocol::read_frame(&mut group, crate::protocol::MAX_FRAME),
+                    )
+                    .await
                 {
                     frames.push(packet.to_vec());
                 }
@@ -1163,14 +1274,14 @@ fn neutral_frame(width: u32, height: u32, depth10: bool, chroma444: bool) -> Vec
 
 /// Decode the synthetic stream with `name` and require timestamped frames of
 /// the probe size (and, for output 3, GPU-resident frames).
-fn probe_decoder(name: &str, format: VideoFormat, packets: &[Vec<u8>], output: i32) -> Result<()> {
+fn probe_decoder(name: &str, format: VideoFormat, packets: &[&[u8]], output: i32) -> Result<()> {
     crate::ffmpeg::probing(|| probe_decoder_inner(name, format, packets, output))
 }
 
 fn probe_decoder_inner(
     name: &str,
     format: VideoFormat,
-    packets: &[Vec<u8>],
+    packets: &[&[u8]],
     output: i32,
 ) -> Result<()> {
     let config = config(name, format, output);
@@ -1195,11 +1306,15 @@ fn probe_decoder_inner(
     Ok(())
 }
 
+// A device can be temporarily unavailable during a GPU reset or when
+// another session has exhausted the driver's surface budget.
+const DECODER_RETRY: Duration = Duration::from_secs(30);
+
 /// Whether `name` (e.g. "vaapi@/dev/dri/renderD128", the presenter's own GPU)
 /// decodes GPU-resident frames of `format`. Cached per process.
 #[cfg(target_os = "linux")]
 fn gpu_decoder_verified(name: &str, format: VideoFormat) -> bool {
-    type Cache = BTreeMap<(String, &'static str, bool, bool), bool>;
+    type Cache = BTreeMap<(String, &'static str, bool, bool), (Instant, bool)>;
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
     let mut cache = CACHE.get_or_init(Mutex::default).lock().unwrap();
     let key = (
@@ -1208,10 +1323,12 @@ fn gpu_decoder_verified(name: &str, format: VideoFormat) -> bool {
         format.chroma444,
         format.ten_bit,
     );
-    if let Some(&verified) = cache.get(&key) {
+    if let Some(&(at, verified)) = cache.get(&key)
+        && (verified || at.elapsed() < DECODER_RETRY)
+    {
         return verified;
     }
-    let verified = match synthetic(format)
+    let verified = match probe_packets(format)
         .and_then(|packets| probe_decoder(name, format, &packets, 3))
     {
         Ok(()) => {
@@ -1227,12 +1344,74 @@ fn gpu_decoder_verified(name: &str, format: VideoFormat) -> bool {
             false
         }
     };
-    cache.insert(key, verified);
+    cache.insert(key, (Instant::now(), verified));
     verified
 }
 
+fn hardware_decoders() -> &'static [&'static str] {
+    if cfg!(target_os = "macos") {
+        &["videotoolbox"]
+    } else {
+        &["cuda", "vaapi", "qsv"]
+    }
+}
+
+/// Exercise all installed backends for an explicit doctor invocation only.
+/// A successful probe requires actual output, not just codec registration.
+pub(super) fn doctor_codecs(report: &mut Vec<String>) -> Result<()> {
+    for codec in [VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1] {
+        let format = codec.into();
+        let packets = probe_packets(format)?;
+        let available = |names: Vec<String>| {
+            if names.is_empty() {
+                "none verified".to_owned()
+            } else {
+                names.join(", ")
+            }
+        };
+        let decoders = hardware_decoders()
+            .iter()
+            .copied()
+            .filter(|name| probe_decoder(name, format, &packets, 1).is_ok())
+            .map(str::to_owned)
+            .collect();
+        report.push(format!(
+            "FFmpeg {codec:?} hardware decode: {}",
+            available(decoders)
+        ));
+        #[cfg(target_os = "linux")]
+        {
+            let encoders = [EncoderKind::Nvidia, EncoderKind::Qsv, EncoderKind::Vaapi]
+                .into_iter()
+                .filter_map(|kind| hardware_encoder(kind, format))
+                .collect();
+            report.push(format!(
+                "FFmpeg {codec:?} hardware encode: {}",
+                available(encoders)
+            ));
+        }
+        let name = software_encoder(codec);
+        let encoder = if !crate::ffmpeg::available(true, name) {
+            "not installed".to_owned()
+        } else {
+            match crate::ffmpeg::probing(|| synthetic(format)) {
+                Ok(_) => "verified".to_owned(),
+                Err(error) => format!("failed ({error:#})"),
+            }
+        };
+        let decoder = match probe_decoder("software", format, &packets, 1) {
+            Ok(()) => "verified".to_owned(),
+            Err(error) => format!("unavailable ({error:#})"),
+        };
+        report.push(format!(
+            "FFmpeg {codec:?} software encode ({name}): {encoder}, decode: {decoder}"
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn select_decoder(software: bool, format: VideoFormat) -> Result<String> {
-    type Cache = BTreeMap<(bool, &'static str, bool, bool, bool), String>;
+    type Cache = BTreeMap<(bool, &'static str, bool, bool, bool), (Instant, String)>;
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
     format.validate()?;
     let mut cache = CACHE.get_or_init(Mutex::default).lock().unwrap();
@@ -1243,30 +1422,30 @@ pub(super) fn select_decoder(software: bool, format: VideoFormat) -> Result<Stri
         format.chroma444,
         format.ten_bit,
     );
-    if let Some(name) = cache.get(&key) {
+    if let Some((at, name)) = cache.get(&key)
+        && (software || name != "software" || at.elapsed() < DECODER_RETRY)
+    {
         return Ok(name.clone());
     }
-    let packets = synthetic(format)?;
-    let candidates: &[&str] = if software {
-        &["software"]
-    } else if cfg!(target_os = "macos") {
-        &["videotoolbox", "software"]
+    let packets = probe_packets(format)?;
+    let hardware = if software {
+        &[][..]
     } else {
-        &["cuda", "vaapi", "qsv", "software"]
+        hardware_decoders()
     };
     let mut last = None;
-    for &name in candidates {
+    for name in hardware.iter().copied().chain(["software"]) {
         match probe_decoder(name, format, &packets, output_format(format, false)) {
             // A forced software check (`teleport doctor`, host start) is not
             // a decoder choice worth reporting at info.
             Ok(()) if software => {
                 tracing::debug!(backend="ffmpeg", decoder=name, codec=?format.codec, chroma444=format.chroma444, ten_bit=format.ten_bit, "direct decoder produced verified output");
-                cache.insert(key, name.into());
+                cache.insert(key, (Instant::now(), name.into()));
                 return Ok(name.into());
             }
             Ok(()) => {
                 tracing::info!(backend="ffmpeg", decoder=name, codec=?format.codec, chroma444=format.chroma444, ten_bit=format.ten_bit, "direct decoder produced verified output");
-                cache.insert(key, name.into());
+                cache.insert(key, (Instant::now(), name.into()));
                 return Ok(name.into());
             }
             Err(error) => {
@@ -1295,6 +1474,161 @@ fn output_format(format: VideoFormat, nv12: bool) -> i32 {
     } else {
         1
     }
+}
+
+fn use_cpu_output(config: &mut Config) {
+    if config.output == 3 {
+        config.output = if config.chroma444 { 0 } else { 1 };
+    }
+}
+
+fn decoder_label(config: &Config) -> String {
+    format!(
+        "ffmpeg:{}{}{}:{}",
+        config.codec.track(),
+        if config.chroma444 { " 4:4:4" } else { "" },
+        if config.ten_bit { " 10-bit" } else { "" },
+        config.name
+    )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "requires CUDA or VA-API decoding"]
+fn gpu_presentation_fallback_downloads_the_next_frame_in_place() -> Result<()> {
+    if std::env::var("TELEPORT_TEST_HARDWARE").as_deref() != Ok("1") {
+        eprintln!("SKIP: set TELEPORT_TEST_HARDWARE=1");
+        return Ok(());
+    }
+    let mut backends = vec!["cuda".to_owned()];
+    if let Ok(entries) = std::fs::read_dir("/dev/dri") {
+        for node in entries.flatten().map(|entry| entry.path()) {
+            if node
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("renderD"))
+            {
+                backends.push(format!("vaapi@{}", node.display()));
+            }
+        }
+    }
+    let format = VideoFormat::from(VideoCodec::H264);
+    let mut verified = 0;
+    for name in backends {
+        if !gpu_decoder_verified(&name, format) {
+            continue;
+        }
+        let mut decoder = Codec::new(config(&name, format, 3))?;
+        let mut downloaded = false;
+        for (i, packet) in probe_packets(format)?.into_iter().enumerate() {
+            decoder.submit(packet, i as u64)?;
+            while let Some(frame) = decoder.receive()? {
+                if decoder.config.output == 3 {
+                    ensure!(frame.gpu.is_some(), "expected a GPU surface");
+                    use_cpu_output(&mut decoder.config);
+                } else {
+                    ensure!(
+                        frame.gpu.is_none()
+                            && frame.bytes.len() == (frame.width * frame.height * 3 / 2) as usize,
+                        "expected downloaded NV12"
+                    );
+                    downloaded = true;
+                }
+            }
+        }
+        ensure!(
+            downloaded,
+            "{name} could not switch output without reopening"
+        );
+        eprintln!("PASS {name}: GPU surface followed by downloaded NV12");
+        verified += 1;
+    }
+    ensure!(verified > 0, "no CUDA or VA-API hardware decoder verified");
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires FFmpeg software codecs and GStreamer appsrc/appsink"]
+async fn gpu_replacement_changes_output_without_rebuilding_the_pipeline() -> Result<()> {
+    gst::init()?;
+    for chroma444 in [false, true] {
+        let format = VideoFormat {
+            codec: VideoCodec::H264,
+            chroma444,
+            ..Default::default()
+        };
+        let stats = Arc::new(crate::stats::StreamStats::default());
+        let (pipeline, source, image) = decoder(true, stats.clone(), format, false, false, None)?;
+        // Simulate the old GPU decoder's requested output. Its replacement
+        // and all subsequent frame delivery use the actual FFmpeg pipeline.
+        let state = state(&pipeline.0).unwrap();
+        state.codec.lock().unwrap().config.output = 3;
+        super::reset_decoder_with_fallback(&source, stats.clone(), Some("software")).await?;
+        for packet in probe_packets(format)? {
+            let key = stats.received(packet.len(), 7);
+            let mut buffer = gst::Buffer::from_slice(packet);
+            stamp_video_buffer(buffer.get_mut().unwrap(), key);
+            source.push_buffer(buffer)?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while stats.ready_frames.load(Ordering::Relaxed) == 0 {
+            pipeline.error()?;
+            ensure!(Instant::now() < deadline, "replacement decoder stalled");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let frame = image.lock().unwrap().take().unwrap();
+        assert_eq!(frame.video_group, Some(7));
+        assert_eq!(frame.nv12.is_some(), !chroma444);
+        assert_eq!(!frame.data.is_empty(), chroma444);
+        assert!(frame.gpu.is_none());
+        assert_eq!(stats.decode_errors.load(Ordering::Relaxed), 0);
+    }
+    Ok(())
+}
+
+/// Probe results may be stale by the time a window opens, for example when
+/// another display has taken the last hardware decoder session.
+fn open_decoder(
+    selected: &str,
+    gpu: Option<&str>,
+    format: VideoFormat,
+    nv12: bool,
+) -> Result<Codec> {
+    if let Some(name) = gpu {
+        match Codec::new(config(name, format, 3)) {
+            Ok(codec) => return Ok(codec),
+            Err(error) => {
+                tracing::warn!(%error, name, "GPU decoder open failed; trying CPU upload")
+            }
+        }
+    }
+    let output = if !nv12 && !format.hdr() {
+        0
+    } else {
+        output_format(format, nv12)
+    };
+    if selected != "software" {
+        match Codec::new(config(selected, format, output)) {
+            Ok(codec) => return Ok(codec),
+            Err(error) => {
+                tracing::warn!(%error, selected, "hardware decoder open failed; trying software")
+            }
+        }
+    }
+    Codec::new(config("software", format, output))
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires FFmpeg H.264 software decoding"]
+fn unavailable_cached_decoder_falls_back_to_compatible_upload() -> Result<()> {
+    let format = VideoFormat::from(VideoCodec::H264);
+    for (nv12, expected) in [(false, 0), (true, 1)] {
+        let decoder = open_decoder("missing-device", Some("missing-device"), format, nv12)?;
+        assert_eq!(decoder.config.name, "software");
+        assert_eq!(decoder.config.output, expected);
+    }
+    Ok(())
 }
 
 pub(super) fn decoder(
@@ -1327,15 +1661,13 @@ pub(super) fn decoder(
     let gpu = gpu.filter(|preferred| {
         !format.hdr() && !format.chroma444 && !format.ten_bit && *preferred == selected
     });
-    let (name, output) = if let Some(preferred) = gpu {
-        (preferred.to_owned(), 3)
-    } else if !nv12 && !format.hdr() {
-        (selected, 0)
-    } else {
-        (selected, output_format(format, nv12))
-    };
+    let codec = open_decoder(&selected, gpu, format, nv12)?;
+    if selected != "software" && codec.config.name == "software" {
+        stats.software_fallback.store(true, Ordering::Relaxed);
+    }
+    let label = decoder_label(&codec.config);
     let state = Arc::new(State {
-        codec: Mutex::new(Codec::new(config(&name, format, output))?),
+        codec: Mutex::new(codec),
         #[cfg(target_os = "linux")]
         keyframe: Default::default(),
         #[cfg(target_os = "linux")]
@@ -1347,12 +1679,7 @@ pub(super) fn decoder(
         #[cfg(target_os = "linux")]
         reopen: Default::default(),
     });
-    *stats.decoder.lock().unwrap() = format!(
-        "ffmpeg:{}{}{}:{name}",
-        format.codec.track(),
-        if format.chroma444 { " 4:4:4" } else { "" },
-        if format.ten_bit { " 10-bit" } else { "" }
-    );
+    *stats.decoder.lock().unwrap() = label;
     let pipeline = Pipeline(gst::parse::launch(&format!(
         "appsrc name=in is-live=true format=time max-bytes=8388608 block=false caps={},stream-format=byte-stream,alignment=au ! appsink name=compressed sync=false max-buffers=1 drop=false",
         compressed_caps(format.codec)
@@ -1384,6 +1711,9 @@ pub(super) fn decoder(
                     stats.decoder_entered(key);
                     let bytes = buffer.map_readable()?;
                     let mut codec = state.codec.lock().unwrap();
+                    // A recovery at the keyframe boundary may have replaced
+                    // GPU surfaces with a CPU-backed decoder in this pipeline.
+                    let output = codec.config.output;
                     codec.submit(bytes.as_slice(), key)?;
                     while let Some(frame) = codec.receive()? {
                         if let Some(key) = frame.pts {
@@ -1478,11 +1808,56 @@ pub(super) fn decoder(
     Ok((pipeline, source, image))
 }
 
-/// Set when DMA-BUF capture failed in this process (negotiation, import or
-/// conversion). Later encoders capture through the CPU path instead of
-/// retrying a broken driver path.
-#[cfg(target_os = "linux")]
+/// Test instrumentation only. Production retries are scoped to the source,
+/// encoder and negotiated format, so one bad monitor cannot poison others.
+#[cfg(all(test, target_os = "linux"))]
 static ZERO_COPY_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ImportPath {
+    source: String,
+    encoder: String,
+    size: (u32, u32),
+    chroma444: bool,
+    ten_bit: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl ImportPath {
+    fn new(source: &str, config: &Config) -> Self {
+        Self {
+            // Reopening PipeWire changes the fd, not the monitor's node.
+            source: source
+                .split_ascii_whitespace()
+                .filter(|field| !field.starts_with("fd="))
+                .collect::<Vec<_>>()
+                .join(" "),
+            encoder: config.name.clone(),
+            size: (config.width, config.height),
+            chroma444: config.chroma444,
+            ten_bit: config.ten_bit,
+        }
+    }
+
+    fn cooling_down(&self, now: Instant) -> bool {
+        let mut failures = IMPORT_FAILURES.lock().unwrap();
+        failures.retain(|_, retry| *retry > now);
+        failures.contains_key(self)
+    }
+
+    fn failed(&self, now: Instant) {
+        #[cfg(test)]
+        ZERO_COPY_FAILED.store(true, Ordering::Relaxed);
+        IMPORT_FAILURES
+            .lock()
+            .unwrap()
+            .insert(self.clone(), now + Duration::from_secs(30));
+    }
+}
+
+#[cfg(target_os = "linux")]
+static IMPORT_FAILURES: Mutex<BTreeMap<ImportPath, Instant>> = Mutex::new(BTreeMap::new());
 
 /// How long a new DMA-BUF capture may take to encode its first frame before
 /// it is trusted; a failure within this window falls back to CPU capture.
@@ -1570,18 +1945,21 @@ impl Refiner {
         unchanged
     }
 
-    /// Whether to refine now: still for `REFINE_AFTER`, not yet refined, an
-    /// encoder that gains from repeats (Intel's VA-API and Quick Sync did
-    /// not, see docs/ffmpeg.md) and a low bitrate for the frame size.
-    fn due(&mut self, unchanged: bool, config: &Config) -> bool {
+    /// Skip even the CPU frame hash on encoders and rates that gain
+    /// nothing from refinement (see docs/ffmpeg.md).
+    fn eligible(config: &Config) -> bool {
         let bits_per_pixel = f64::from(config.kbps) * 1000.0
             / (f64::from(config.width) * f64::from(config.height) * f64::from(config.fps.max(1)));
+        !config.name.contains("vaapi")
+            && !config.name.contains("qsv")
+            && bits_per_pixel < REFINE_MAX_BITS_PER_PIXEL
+    }
+
+    fn due(&mut self, unchanged: bool, config: &Config) -> bool {
         let due = unchanged
             && !self.refined
             && self.changed_at.elapsed() >= REFINE_AFTER
-            && !config.name.contains("vaapi")
-            && !config.name.contains("qsv")
-            && bits_per_pixel < REFINE_MAX_BITS_PER_PIXEL;
+            && Self::eligible(config);
         self.refined |= due;
         due
     }
@@ -1762,7 +2140,7 @@ fn probe_encoder_inner(config: &Config) -> Result<()> {
 /// hosts advertise this to clients choosing a codec automatically.
 #[cfg(target_os = "linux")]
 pub(super) fn hardware_encoder(kind: EncoderKind, format: VideoFormat) -> Option<String> {
-    type Cache = BTreeMap<(String, &'static str, bool, bool), Option<String>>;
+    type Cache = BTreeMap<(String, &'static str, bool, bool), (Instant, Option<String>)>;
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
     let mut cache = CACHE.get_or_init(Mutex::default).lock().unwrap();
     let codec = format.codec;
@@ -1772,7 +2150,9 @@ pub(super) fn hardware_encoder(kind: EncoderKind, format: VideoFormat) -> Option
         format.chroma444,
         format.ten_bit,
     );
-    if let Some(found) = cache.get(&key) {
+    if let Some((at, found)) = cache.get(&key)
+        && (found.is_some() || at.elapsed() < Duration::from_secs(30))
+    {
         return found.clone();
     }
     let kinds: &[EncoderKind] = match kind {
@@ -1804,8 +2184,79 @@ pub(super) fn hardware_encoder(kind: EncoderKind, format: VideoFormat) -> Option
         }
     });
     tracing::debug!(?codec, chroma444 = format.chroma444, ten_bit = format.ten_bit, encoder = ?found, "hardware encoder probe");
-    cache.insert(key, found.clone());
+    cache.insert(key, (Instant::now(), found.clone()));
     found
+}
+
+/// Try GPU-native capture first on import-capable encoders. Quick Sync
+/// requires CPU capture today, so prefer VA-API for DMA-BUF inputs. Keep
+/// the existing order on system-memory sources and respect explicit choices.
+#[cfg(target_os = "linux")]
+fn encoder_candidates(
+    kind: EncoderKind,
+    dmabuf: bool,
+    cpu: bool,
+    chroma444: bool,
+) -> Vec<(EncoderKind, bool)> {
+    use EncoderKind::*;
+    let kinds: &[EncoderKind] = match kind {
+        Auto => &[Nvidia, Qsv, Vaapi, Software],
+        _ => std::slice::from_ref(&kind),
+    };
+    let mut candidates = Vec::new();
+    if dmabuf {
+        for &candidate in kinds {
+            if matches!(candidate, Nvidia) || (matches!(candidate, Vaapi) && !chroma444) {
+                candidates.push((candidate, true));
+            }
+        }
+    }
+    if cpu {
+        candidates.extend(kinds.iter().map(|&candidate| (candidate, false)));
+    }
+    candidates
+}
+
+/// Cache the result of exercising a candidate, never the selection itself.
+/// Recheck unavailable hardware after a short cooldown and always try the
+/// remaining candidates if a previously working encoder now fails to open.
+#[cfg(target_os = "linux")]
+fn cached_open<T>(
+    config: &Config,
+    auto_hardware: bool,
+    open: impl FnOnce(bool) -> Result<T>,
+) -> Result<T> {
+    type Key = (String, bool, bool, bool, bool, u32, u32, u32, u32, i32, u32);
+    static PROBES: Mutex<BTreeMap<Key, (Instant, bool)>> = Mutex::new(BTreeMap::new());
+    let key = (
+        config.name.clone(),
+        config.gpu_input,
+        config.hdr,
+        config.chroma444,
+        config.ten_bit,
+        config.width,
+        config.height,
+        config.fps,
+        config.kbps,
+        config.preset.level(),
+        config.intra_refresh,
+    );
+    let cached = {
+        let mut probes = PROBES.lock().unwrap();
+        let now = Instant::now();
+        probes.retain(|_, (expiry, _)| *expiry > now);
+        probes.get(&key).map(|&(_, ok)| ok)
+    };
+    if auto_hardware && cached == Some(false) {
+        anyhow::bail!("recent encoder failure; retrying after cooldown");
+    }
+    let result = open(cached != Some(true));
+    let ttl = Duration::from_secs(if result.is_ok() { 120 } else { 10 });
+    PROBES
+        .lock()
+        .unwrap()
+        .insert(key, (Instant::now() + ttl, result.is_ok()));
+    result
 }
 
 #[cfg(target_os = "linux")]
@@ -1825,50 +2276,17 @@ pub(super) fn encoder(
     } = choice.into();
     format.validate()?;
     crate::protocol::validate_video_size(size.0, size.1)?;
-    // Zero-copy capture needs a DMA-BUF source, an 8-bit stream and an
-    // encoder whose GPU can import (NVENC through CUDA, or VA-API; 4:4:4
-    // through CUDA only).
-    let zero_copy = dmabuf_source(source)
-        .filter(|_| !format.hdr() && !ZERO_COPY_FAILED.load(Ordering::Relaxed));
-    // Probing opens and exercises up to four encoders. Quality and monitor
-    // changes re-create the encoder inside the session loop, so remember which
-    // one worked for this request and only probe again if it later fails.
-    type Cache = BTreeMap<(String, &'static str, bool, bool, bool, u32, u32), String>;
-    static ENCODERS: OnceLock<Mutex<Cache>> = OnceLock::new();
-    let cache_key = (
-        format!("{kind:?}"),
-        format.codec.track(),
-        format.hdr(),
-        format.chroma444,
-        format.ten_bit,
-        size.0,
-        size.1,
-    );
-    let cached = ENCODERS
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap()
-        .get(&cache_key)
-        .cloned();
-    let choices = if matches!(kind, EncoderKind::Auto) {
-        vec![
-            EncoderKind::Nvidia,
-            EncoderKind::Qsv,
-            EncoderKind::Vaapi,
-            EncoderKind::Software,
-        ]
-    } else {
-        vec![kind]
-    };
-    let mut selected = None;
+    let zero_copy = dmabuf_source(source).filter(|_| !format.hdr());
+    // Tiled KMS framebuffers cannot be fed through the CPU fallback.
+    let cpu = !source.contains("video/x-raw(memory:DMABuf)");
+    let choices = encoder_candidates(kind, zero_copy.is_some(), cpu, format.chroma444);
     let mut last = None;
-    for choice in choices {
+    for (choice, gpu_input) in choices {
         let name = encoder_name(choice, format.codec);
         let intra_refresh = intra_refresh_frames(&name, fps);
         let config = Config {
             encoder: true,
-            gpu_input: zero_copy.is_some()
-                && (name.ends_with("_nvenc") || (name.ends_with("_vaapi") && !format.chroma444)),
+            gpu_input,
             name,
             width: size.0,
             height: size.1,
@@ -1881,74 +2299,64 @@ pub(super) fn encoder(
             intra_refresh,
             ..config("", format, 1)
         };
-        if let Some(cached) = &cached {
-            if &config.name != cached {
+        let import = zero_copy
+            .as_deref()
+            .filter(|_| gpu_input)
+            .map(|source| (source, ImportPath::new(source, &config)));
+        if let Some((_, path)) = &import
+            && cpu
+            && path.cooling_down(Instant::now())
+        {
+            continue;
+        }
+        let auto_hardware =
+            matches!(kind, EncoderKind::Auto) && !matches!(choice, EncoderKind::Software);
+        let mut codec = match cached_open(&config, auto_hardware, |probe| {
+            if probe {
+                probe_encoder(&config)?;
+            }
+            Codec::new(config.clone())
+        }) {
+            Ok(codec) => codec,
+            Err(error) => {
+                tracing::debug!(encoder=%config.name, gpu_input, error=format!("{error:#}"), "FFmpeg encoder unavailable");
+                last = Some(error.context(format!("could not open {}", config.name)));
                 continue;
             }
-            selected = Some(config);
-            break;
+        };
+        if let Some((dmabuf, path)) = import {
+            let attempt = dmabuf_caps(&mut codec).and_then(|caps| {
+                let caps =
+                    caps.context("encoder GPU imports none of the offered DMA-BUF formats")?;
+                start(
+                    dmabuf,
+                    Some((caps, path.clone())),
+                    codec,
+                    size,
+                    fps,
+                    bitrate,
+                    track.clone(),
+                    format,
+                )
+            });
+            match attempt {
+                Ok(pipeline) => return Ok(frame_timing_on(pipeline, frame_timing)),
+                Err(error) => {
+                    path.failed(Instant::now());
+                    tracing::warn!(
+                        encoder = %config.name, error = format!("{error:#}"),
+                        "DMA-BUF capture unavailable on this encoder; trying remaining paths"
+                    );
+                    last = Some(error);
+                    continue;
+                }
+            }
         }
-        match probe_encoder(&config) {
-            Ok(()) => {
-                selected = Some(config);
-                break;
-            }
-            // Auto walks every hardware kind: missing ones are expected (the
-            // host start probe summary already says which work).
-            Err(error) if matches!(kind, EncoderKind::Auto) => {
-                tracing::debug!(encoder=%config.name, error=format!("{error:#}"), "FFmpeg encoder unavailable; trying fallback");
-                last = Some(error);
-            }
-            Err(error) => {
-                tracing::warn!(encoder=%config.name, error=format!("{error:#}"), "FFmpeg encoder unavailable");
-                last = Some(error);
-            }
-        }
+        return start(source, None, codec, size, fps, bitrate, track, format)
+            .map(|pipeline| frame_timing_on(pipeline, frame_timing));
     }
-    let config = match selected {
-        Some(config) => config,
-        None => return Err(last.context("no FFmpeg encoders")?),
-    };
-    let name = config.name.clone();
-    let codec = Codec::new(config.clone());
-    {
-        let mut cache = ENCODERS.get_or_init(Mutex::default).lock().unwrap();
-        if codec.is_ok() {
-            cache.insert(cache_key, name);
-        } else {
-            cache.remove(&cache_key);
-        }
-    }
-    let mut codec = codec?;
-    if let Some(dmabuf) = zero_copy.filter(|_| config.gpu_input) {
-        let attempt = dmabuf_caps(&mut codec).and_then(|caps| {
-            let caps = caps.context("encoder GPU imports none of the offered DMA-BUF formats")?;
-            start(
-                &dmabuf,
-                Some(caps),
-                codec,
-                size,
-                fps,
-                bitrate,
-                track.clone(),
-                format,
-            )
-        });
-        match attempt {
-            Ok(pipeline) => return Ok(frame_timing_on(pipeline, frame_timing)),
-            Err(error) => {
-                ZERO_COPY_FAILED.store(true, Ordering::Relaxed);
-                tracing::warn!(
-                    encoder = %config.name,
-                    error = format!("{error:#}"),
-                    "DMA-BUF zero-copy capture unavailable; using CPU capture"
-                );
-                codec = Codec::new(config)?;
-            }
-        }
-    }
-    start(source, None, codec, size, fps, bitrate, track, format)
-        .map(|pipeline| frame_timing_on(pipeline, frame_timing))
+    Err(last
+        .unwrap_or_else(|| anyhow::anyhow!("no encoder supports this capture source and format")))
 }
 
 #[cfg(target_os = "linux")]
@@ -1959,6 +2367,32 @@ fn frame_timing_on(pipeline: Pipeline, enabled: bool) -> Pipeline {
     pipeline
 }
 
+/// A single contiguous CPU buffer in native FFmpeg layout needs no
+/// repacking. Honour custom GStreamer plane offsets and padded strides.
+#[cfg(target_os = "linux")]
+fn packed_len(
+    planes: &[(usize, usize)],
+    stride: usize,
+    height: usize,
+    offsets: &[usize],
+    strides: &[i32],
+) -> Option<usize> {
+    let mut len = 0;
+    for &(plane, divisor) in planes {
+        if *offsets.get(plane)? != len || usize::try_from(*strides.get(plane)?).ok()? != stride {
+            return None;
+        }
+        len += stride * (height / divisor);
+    }
+    Some(len)
+}
+
+#[cfg(target_os = "linux")]
+fn starts_group(codec: VideoCodec, intra_refresh: bool, key: bool, bytes: &[u8]) -> bool {
+    // With intra refresh, encoders also flag refresh starts as key frames.
+    key && (!intra_refresh || crate::protocol::keyframe(codec, bytes))
+}
+
 /// Build and start the capture → encode pipeline around an open encoder.
 /// With `dmabuf` caps the source must produce DMA-BUFs, which go to the
 /// encoder's GPU without a CPU copy; the first frame is verified before
@@ -1967,7 +2401,7 @@ fn frame_timing_on(pipeline: Pipeline, enabled: bool) -> Pipeline {
 #[allow(clippy::too_many_arguments)]
 fn start(
     source: &str,
-    dmabuf: Option<gst::Caps>,
+    dmabuf: Option<(gst::Caps, ImportPath)>,
     codec: Codec,
     size: (u32, u32),
     fps: u32,
@@ -1981,7 +2415,7 @@ fn start(
         backend = "ffmpeg",
         ?format.codec,
         bitrate,
-        capture = if zero_copy { "DMA-BUF zero-copy" } else { "CPU" },
+        capture = if zero_copy { "DMA-BUF pending verification" } else { "CPU" },
         chroma444 = format.chroma444,
         ten_bit = format.ten_bit,
         "direct video encoder"
@@ -2060,9 +2494,10 @@ fn start(
         .unwrap()
         .downcast::<AppSink>()
         .unwrap();
-    if let Some(caps) = &dmabuf {
-        sink.set_caps(Some(caps));
-    }
+    let import = dmabuf.map(|(caps, path)| {
+        sink.set_caps(Some(&caps));
+        path
+    });
     let hdr_source = if format.hdr() {
         Some(
             pipeline
@@ -2086,6 +2521,8 @@ fn start(
     let mut since_key = u32::MAX;
     // When each pending frame was captured (its running-time timestamp).
     let mut captured: BTreeMap<u64, Instant> = BTreeMap::new();
+    // Reuse the staging buffer for padded input and test overlays.
+    let mut staging = Vec::new();
     // Static-scene refinement (G9); a frame waiting here ends a burst.
     let mut refiner = Refiner::new();
     let capture_queue = pipeline
@@ -2119,224 +2556,216 @@ fn start(
                             .context("HDR source caps missing")?;
                         validate_hdr_raw(&gstreamer_video::VideoInfo::from_caps(&caps)?, true)?;
                     }
-                    let dmabuf = if zero_copy {
-                        Some(dmabuf_frame(&sample)?)
-                    } else {
-                        None
-                    };
-                    let mut raw = Vec::new();
+                    let dmabuf = import.as_ref().map(|path| {
+                        dmabuf_frame(&sample).inspect_err(|_| path.failed(Instant::now()))
+                    }).transpose()?;
+                    let flash = crate::media::test_flash::white().filter(|_| !format.depth10());
+                    staging.clear();
+                    let mut packed = None;
                     if dmabuf.is_none() {
+                        use gstreamer_video::prelude::*;
                         let info = gstreamer_video::VideoInfo::from_caps(
                             sample.caps().context("missing capture caps")?,
                         )?;
-                        let frame = gstreamer_video::VideoFrameRef::from_buffer_ref_readable(
-                            sample.buffer().context("missing capture buffer")?,
-                            &info,
-                        )?;
-                        use gstreamer_video::prelude::*;
+                        let buffer = sample.buffer().context("missing capture buffer")?;
                         let stride = size.0 as usize * if format.depth10() { 2 } else { 1 };
-                        raw.reserve(stride * size.1 as usize * 3);
-                        for &(plane, divisor) in planes {
-                            let rows = size.1 as usize / divisor;
-                            let pitch = usize::try_from(frame.plane_stride()[plane])?;
-                            ensure!(pitch >= stride, "invalid capture stride");
-                            let bytes = frame.plane_data(plane as u32)?;
-                            for row in 0..rows {
-                                raw.extend_from_slice(
-                                    bytes
-                                        .get(row * pitch..row * pitch + stride)
-                                        .context("short capture plane")?,
-                                );
+                        let height = size.1 as usize;
+                        let meta = buffer.meta::<gstreamer_video::VideoMeta>();
+                        let (offsets, strides) = match &meta {
+                            Some(meta) => (meta.offset(), meta.stride()),
+                            None => (info.offset(), info.stride()),
+                        };
+                        if flash.is_none()
+                            && buffer.n_memory() == 1
+                            && let Some(len) = packed_len(planes, stride, height, offsets, strides)
+                            && let Ok(map) = buffer.map_readable()
+                            && map.len() >= len
+                        {
+                            packed = Some((map, len));
+                        } else {
+                            let frame =
+                                gstreamer_video::VideoFrameRef::from_buffer_ref_readable(buffer, &info)?;
+                            for &(plane, divisor) in planes {
+                                let rows = height / divisor;
+                                let pitch = usize::try_from(frame.plane_stride()[plane])?;
+                                ensure!(pitch >= stride, "invalid capture stride");
+                                let bytes = frame.plane_data(plane as u32)?;
+                                staging.reserve(rows * stride);
+                                for row in 0..rows {
+                                    staging.extend_from_slice(
+                                        bytes
+                                            .get(row * pitch..row * pitch + stride)
+                                            .context("short capture plane")?,
+                                    );
+                                }
+                            }
+                            if let Some(white) = flash {
+                                let luma = size.0 as usize * height;
+                                staging[..luma].fill(if white { 235 } else { 16 });
+                                staging[luma..].fill(128);
                             }
                         }
                     }
-                    if let Some(white) = crate::media::test_flash::white()
-                        && !format.depth10()
-                        && !raw.is_empty()
-                    {
-                        // `--flash-on-input`: the whole frame black or white.
-                        let luma = size.0 as usize * size.1 as usize;
-                        raw[..luma].fill(if white { 235 } else { 16 });
-                        raw[luma..].fill(128);
-                    }
-                    let unchanged = refiner.unchanged(&sample, &raw, size.0 as usize);
-                    let start = Instant::now();
-                    let prepare_us = start.duration_since(pulled).as_micros() as u64;
+                    let raw = match &packed {
+                        Some((map, len)) => &map[..*len],
+                        None => staging.as_slice(),
+                    };
                     let mut codec = state.codec.lock().unwrap();
                     if state.apply_bitrate(&mut codec) {
-                        // Its first frame is an IDR, which starts a new group below.
                         metrics.pending.lock().unwrap().clear();
+                        captured.clear();
                     }
-                    frame_id = frame_id
-                        .checked_add(1)
-                        .context("encoder timestamp exhausted")?;
-                    {
-                        let mut pending = metrics.pending.lock().unwrap();
-                        pending.insert(frame_id, start);
-                        while pending.len() > 256 {
-                            pending.pop_first();
-                        }
-                    }
-                    captured.insert(frame_id, pulled.checked_sub(age).unwrap_or(pulled));
-                    while captured.len() > 256 {
-                        captured.pop_first();
-                    }
-                    let mut packets = Vec::new();
-                    let force_key = state.keyframe.swap(false, Ordering::Relaxed)
-                        || since_key >= state.key_interval.load(Ordering::Relaxed);
-                    since_key = since_key.saturating_add(1);
-                    let submitted = match &dmabuf {
-                        // The sample (and the compositor's buffer) stays
-                        // alive until the GPU has finished reading it.
-                        Some(dmabuf) => codec.submit_dmabuf(dmabuf, frame_id, force_key),
-                        None => codec.submit_frame(&raw, frame_id, force_key),
+                    let unchanged = if Refiner::eligible(&codec.config) {
+                        refiner.unchanged(&sample, raw, size.0 as usize)
+                    } else {
+                        refiner = Refiner::new();
+                        false
                     };
-                    // The sample stays alive for a refinement burst below.
-                    let encoded = submitted.and_then(|()| {
-                        while let Some(packet) = codec.receive()? {
-                            packets.push(packet);
+                    // Refinement packets use exactly the same IDR check,
+                    // accounting, framing and clock as ordinary captures.
+                    let mut repeats = 0;
+                    loop {
+                        let start = Instant::now();
+                        let prepare_us = if repeats == 0 {
+                            start.duration_since(pulled).as_micros() as u64
+                        } else {
+                            0
+                        };
+                        frame_id = frame_id
+                            .checked_add(1)
+                            .context("encoder timestamp exhausted")?;
+                        {
+                            let mut pending = metrics.pending.lock().unwrap();
+                            pending.insert(frame_id, start);
+                            while pending.len() > 256 {
+                                pending.pop_first();
+                            }
                         }
-                        Ok(())
-                    });
-                    if let Err(error) = encoded {
-                        // An import or conversion failure before the first
-                        // frame means DMA-BUF capture does not work here: let
-                        // the caller fall back to CPU capture.
-                        if zero_copy && ready_tx.is_some() {
-                            return Err(error);
+                        captured.insert(frame_id, pulled.checked_sub(age).unwrap_or(pulled));
+                        while captured.len() > 256 {
+                            captured.pop_first();
                         }
-                        // A transient driver error must not end the session.
-                        // Reopen the encoder so its next output is an IDR that
-                        // starts a fresh group; persistent failure stays fatal.
-                        encode_failures += 1;
-                        if zero_copy && encode_failures > MAX_CONSECUTIVE_ENCODE_FAILURES {
-                            // Later encoders (the host recreates capture after
-                            // this pipeline error) use CPU capture.
-                            ZERO_COPY_FAILED.store(true, Ordering::Relaxed);
-                        }
-                        ensure!(
-                            encode_failures <= MAX_CONSECUTIVE_ENCODE_FAILURES,
-                            "encoder failed {encode_failures} consecutive frames: {error:#}"
-                        );
-                        tracing::warn!(%error, encode_failures, "direct FFmpeg encode failed; reopening encoder");
-                        *codec = Codec::new(codec.config.clone())?;
-                        metrics.pending.lock().unwrap().clear();
-                        if let Some(mut old) = group.take() {
-                            let _ = old.finish();
-                        }
-                        return Ok(());
-                    }
-                    encode_failures = 0;
-                    let refresh = codec.config.intra_refresh > 0;
-                    let encoded = Instant::now();
-                    for packet in packets {
-                        // With intra refresh, encoders flag refresh starts as key
-                        // frames too; only IDRs start a group a decoder can join.
-                        let key = packet.key
-                            && (!refresh || crate::protocol::keyframe(format.codec, &packet.bytes));
-                        if key {
-                            since_key = 1;
-                        }
-                        let elapsed = packet
-                            .pts
-                            .and_then(|pts| metrics.pending.lock().unwrap().remove(&pts))
-                            .map(|at| at.elapsed());
-                        let captured_at = packet.pts.and_then(|pts| captured.remove(&pts));
-                        let capture = captured_at.map(|at| at.elapsed());
-                        metrics.record_packet(packet.bytes.len(), key);
-                        metrics.encode_us.store(
-                            elapsed.map_or(0, |elapsed| elapsed.as_micros().max(1) as u64),
-                            Ordering::Relaxed,
-                        );
-                        if let Some(elapsed) = elapsed {
-                            let mut totals = metrics.totals.lock().unwrap();
-                            totals.0 += prepare_us;
-                            totals.1 += elapsed.as_micros() as u64;
-                            totals.2 += 1;
-                            totals.3 += capture.unwrap_or(elapsed).as_micros() as u64;
-                        }
-                        if key {
+                        let mut packets = Vec::new();
+                        let force_key = state.keyframe.swap(false, Ordering::Relaxed)
+                            || (repeats == 0 && since_key >= state.key_interval.load(Ordering::Relaxed));
+                        since_key = since_key.saturating_add(1);
+                        let submitted = match &dmabuf {
+                            // The sample (and the compositor's buffer) stays
+                            // alive until the GPU has finished reading it.
+                            Some(dmabuf) => codec.submit_dmabuf(dmabuf, frame_id, force_key),
+                            None => codec.submit_frame(raw, frame_id, force_key),
+                        };
+                        // The sample stays alive for a refinement burst below.
+                        let encoded = submitted.and_then(|()| {
+                            while let Some(packet) = codec.receive()? {
+                                packets.push(packet);
+                            }
+                            Ok(())
+                        });
+                        if let Err(error) = encoded {
+                            // An import or conversion failure before the first
+                            // frame means DMA-BUF capture does not work here: let
+                            // the caller fall back to CPU capture.
+                            if zero_copy && ready_tx.is_some() {
+                                return Err(error);
+                            }
+                            // A transient driver error must not end the session.
+                            // Reopen the encoder so its next output is an IDR that
+                            // starts a fresh group; persistent failure stays fatal.
+                            encode_failures += 1;
+                            if encode_failures > MAX_CONSECUTIVE_ENCODE_FAILURES
+                                && let Some(path) = &import
+                            {
+                                path.failed(Instant::now());
+                            }
+                            ensure!(
+                                encode_failures <= MAX_CONSECUTIVE_ENCODE_FAILURES,
+                                "encoder failed {encode_failures} consecutive frames: {error:#}"
+                            );
+                            tracing::warn!(%error, encode_failures, "direct FFmpeg encode failed; reopening encoder");
+                            *codec = Codec::new(codec.config.clone())?;
+                            metrics.pending.lock().unwrap().clear();
                             if let Some(mut old) = group.take() {
                                 let _ = old.finish();
                             }
-                            group = Some(track.append_group()?);
+                            return Ok(());
                         }
-                        if let Some(group) = &mut group {
-                            let payload = match captured_at {
-                                Some(captured)
-                                    if state.frame_timing.load(Ordering::Relaxed) =>
-                                {
-                                    crate::protocol::FrameTiming {
-                                        capture_us: crate::protocol::clock_us(captured),
-                                        encoded_us: crate::protocol::clock_us(encoded),
-                                        sent_us: crate::protocol::clock_us(Instant::now()),
-                                    }
-                                    .prepend(&packet.bytes)
+                        encode_failures = 0;
+                        let refresh = codec.config.intra_refresh > 0;
+                        let encoded = Instant::now();
+                        for packet in packets {
+                            let key = starts_group(format.codec, refresh, packet.key, &packet.bytes);
+                            if key {
+                                since_key = 1;
+                            }
+                            let elapsed = packet
+                                .pts
+                                .and_then(|pts| metrics.pending.lock().unwrap().remove(&pts))
+                                .map(|at| at.elapsed());
+                            let captured_at = packet.pts.and_then(|pts| captured.remove(&pts));
+                            let capture = captured_at.map(|at| at.elapsed());
+                            metrics.record_packet(packet.bytes.len(), key);
+                            metrics.encode_us.store(
+                                elapsed.map_or(0, |elapsed| elapsed.as_micros().max(1) as u64),
+                                Ordering::Relaxed,
+                            );
+                            if let Some(elapsed) = elapsed {
+                                let mut totals = metrics.totals.lock().unwrap();
+                                totals.0 += prepare_us;
+                                totals.1 += elapsed.as_micros() as u64;
+                                totals.2 += 1;
+                                totals.3 += capture.unwrap_or(elapsed).as_micros() as u64;
+                            }
+                            if key {
+                                if let Some(mut old) = group.take() {
+                                    let _ = old.finish();
                                 }
-                                _ => bytes::Bytes::from(packet.bytes),
-                            };
-                            group.write_frame(
-                                crate::protocol::video_timestamp(
-                                    captured_at.unwrap_or_else(Instant::now),
-                                ),
-                                payload,
-                            )?;
+                                group = Some(track.append_group()?);
+                            }
+                            if let Some(group) = &mut group {
+                                let payload = match captured_at {
+                                    Some(captured) if state.frame_timing.load(Ordering::Relaxed) => {
+                                        crate::protocol::FrameTiming {
+                                            capture_us: crate::protocol::clock_us(captured),
+                                            encoded_us: crate::protocol::clock_us(encoded),
+                                            sent_us: crate::protocol::clock_us(Instant::now()),
+                                        }
+                                        .prepend(&packet.bytes)
+                                    }
+                                    _ => bytes::Bytes::from(packet.bytes),
+                                };
+                                group.write_frame(
+                                    crate::protocol::video_timestamp(
+                                        captured_at.unwrap_or_else(Instant::now),
+                                    ),
+                                    payload,
+                                )?;
+                            }
+                            if group.is_some()
+                                && let Some(tx) = ready_tx.take()
+                            {
+                                let _ = tx.send(Ok(()));
+                            }
                         }
-                        if let Some(tx) = ready_tx.take() {
-                            let _ = tx.send(Ok(()));
-                        }
-                    }
-                    // G9: the screen settled; encode the still frame again
-                    // a few times so the encoder refines it with the bits
-                    // an idle link would not use. A new capture ends it.
-                    if ready_tx.is_none() && refiner.due(unchanged, &codec.config) {
-                        let mut repeats = 0;
-                        while repeats < REFINE_FRAMES
-                            && !capture_queue
+                        // G9: the screen settled; encode the still frame again
+                        // a few times so the encoder refines it with the bits
+                        // an idle link would not use. A new capture ends it.
+                        if (repeats == 0 && (ready_tx.is_some() || !refiner.due(unchanged, &codec.config)))
+                            || repeats >= REFINE_FRAMES
+                            || capture_queue
                                 .as_ref()
                                 .and_then(|queue| queue.upgrade())
-                                .is_some_and(|queue| {
-                                    queue.property::<u32>("current-level-buffers") > 0
-                                })
+                                .is_some_and(|queue| queue.property::<u32>("current-level-buffers") > 0)
                         {
-                            frame_id += 1;
-                            since_key = since_key.saturating_add(1);
-                            let submitted = match &dmabuf {
-                                Some(dmabuf) => codec.submit_dmabuf(dmabuf, frame_id, false),
-                                None => codec.submit_frame(&raw, frame_id, false),
-                            };
-                            let mut packets = Vec::new();
-                            if let Err(error) = submitted.and_then(|()| {
-                                while let Some(packet) = codec.receive()? {
-                                    packets.push(packet);
-                                }
-                                Ok(())
-                            }) {
-                                tracing::debug!(%error, "refinement frame failed; stopping the burst");
-                                break;
-                            }
-                            for packet in packets {
-                                if packet.key {
-                                    since_key = 1;
-                                    if let Some(mut old) = group.take() {
-                                        let _ = old.finish();
-                                    }
-                                    group = Some(track.append_group()?);
-                                }
-                                if let Some(group) = &mut group {
-                                    group.write_frame(
-                                        moq_net::Timestamp::now(),
-                                        bytes::Bytes::from(packet.bytes),
-                                    )?;
-                                }
-                            }
-                            repeats += 1;
+                            break;
                         }
+                        repeats += 1;
+                    }
+                    if repeats != 0 {
                         #[cfg(test)]
                         REFINED.fetch_add(u64::from(repeats), Ordering::Relaxed);
                         tracing::debug!(repeats, "refined the still frame");
                     }
-                    drop(sample);
                     Ok(())
                 };
                 process().map(|()| gst::FlowSuccess::Ok).map_err(|error| {
@@ -2357,9 +2786,8 @@ fn start(
             .map_err(|error| anyhow::anyhow!(error))?;
     } else if zero_copy {
         // Negotiation errors (no common DMA-BUF format) arrive on the bus;
-        // import errors through the first frame. A source that is merely
-        // slow to start keeps zero-copy: runtime failures still end this
-        // pipeline and later ones use CPU capture.
+        // import errors through the first frame. Never advertise an
+        // unverified DMA-BUF path as active.
         let deadline = Instant::now() + DMABUF_VERIFY;
         loop {
             match ready_rx.recv_timeout(Duration::from_millis(20)) {
@@ -2371,8 +2799,7 @@ fn start(
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     pipeline.error()?;
                     if Instant::now() >= deadline {
-                        tracing::warn!("DMA-BUF capture produced no frame yet; keeping it");
-                        break;
+                        anyhow::bail!("DMA-BUF capture timed out before the first encoded frame");
                     }
                 }
             }
@@ -2380,4 +2807,135 @@ fn start(
         tracing::info!("DMA-BUF zero-copy capture active");
     }
     Ok(pipeline)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod encoder_tests {
+    use super::*;
+
+    #[test]
+    fn auto_prefers_gpu_import_then_falls_back_to_cpu_upload() {
+        use EncoderKind::*;
+        let candidates = |kind, dmabuf, cpu, chroma444| {
+            encoder_candidates(kind, dmabuf, cpu, chroma444)
+                .into_iter()
+                .map(|(kind, gpu)| (encoder_name(kind, VideoCodec::H264), gpu))
+                .collect::<Vec<_>>()
+        };
+        let both = candidates(Auto, true, true, false);
+        assert_eq!(
+            both,
+            [
+                ("h264_nvenc".into(), true),
+                ("h264_vaapi".into(), true),
+                ("h264_nvenc".into(), false),
+                ("h264_qsv".into(), false),
+                ("h264_vaapi".into(), false),
+                ("libx264".into(), false),
+            ]
+        );
+        assert_eq!(candidates(Auto, false, true, false), both[2..]);
+        assert_eq!(candidates(Auto, true, false, false), both[..2]);
+        assert_eq!(candidates(Auto, true, false, true), both[..1]);
+        assert_eq!(candidates(Qsv, true, true, false), both[3..4]);
+        assert!(candidates(Software, true, false, false).is_empty());
+    }
+
+    #[test]
+    fn cached_encoder_failure_allows_fallback_and_explicit_retry() -> Result<()> {
+        let mut first = config("test_gpu", VideoCodec::H264.into(), 1);
+        cached_open(&first, true, |probe| {
+            assert!(probe);
+            Ok(())
+        })?;
+        let failed: Result<()> = cached_open(&first, true, |probe| {
+            assert!(!probe);
+            anyhow::bail!("out of encoder sessions")
+        });
+        assert!(failed.is_err());
+        let skipped: Result<()> = cached_open(&first, true, |_| panic!("still cooling down"));
+        assert!(skipped.is_err());
+        let second = Config {
+            name: "test_fallback".into(),
+            ..first.clone()
+        };
+        cached_open(&second, true, |probe| {
+            assert!(probe);
+            Ok(())
+        })?;
+        cached_open(&first, false, |probe| {
+            assert!(probe);
+            Ok(())
+        })?;
+        first.gpu_input = true;
+        cached_open(&first, true, |probe| {
+            assert!(probe);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn import_retry_is_scoped_to_monitor_encoder_and_format() {
+        let cfg = config("test_encoder", VideoCodec::H264.into(), 1);
+        let path = ImportPath::new("pipewiresrc fd=9 path=99999", &cfg);
+        let now = Instant::now();
+        IMPORT_FAILURES
+            .lock()
+            .unwrap()
+            .insert(path.clone(), now + Duration::from_secs(30));
+        assert!(ImportPath::new("pipewiresrc fd=11 path=99999", &cfg).cooling_down(now));
+        assert!(!ImportPath::new("pipewiresrc fd=9 path=99998", &cfg).cooling_down(now));
+        assert!(
+            !ImportPath {
+                encoder: "test_other".into(),
+                ..path.clone()
+            }
+            .cooling_down(now)
+        );
+        assert!(
+            !ImportPath {
+                ten_bit: true,
+                ..path.clone()
+            }
+            .cooling_down(now)
+        );
+        assert!(!path.cooling_down(now + Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn packed_cpu_capture_respects_plane_offsets_and_padding() {
+        let nv12 = [(0, 1), (1, 2)];
+        assert_eq!(packed_len(&nv12, 4, 4, &[0, 16], &[4, 4]), Some(24));
+        assert_eq!(packed_len(&nv12, 8, 4, &[0, 32], &[8, 8]), Some(48));
+        assert_eq!(packed_len(&nv12, 4, 4, &[0, 20], &[4, 4]), None);
+        assert_eq!(packed_len(&nv12, 4, 4, &[0, 16], &[4, 8]), None);
+        assert_eq!(packed_len(&nv12, 4, 4, &[0, 16], &[-4, 4]), None);
+        assert_eq!(
+            packed_len(&[(0, 1), (1, 1), (2, 1)], 4, 4, &[0, 16, 32], &[4, 4, 4]),
+            Some(48)
+        );
+    }
+
+    #[test]
+    fn static_refinement_only_starts_groups_at_independent_frames() {
+        let h264 = VideoCodec::H264;
+        assert!(!starts_group(h264, true, true, &[0, 0, 1, 0x41, 0x9a]));
+        assert!(starts_group(h264, true, true, &[0, 0, 1, 0x65, 0x88]));
+        assert!(!starts_group(h264, false, false, &[0, 0, 1, 0x41]));
+        let mut cfg = Config {
+            width: 3840,
+            height: 2160,
+            fps: 60,
+            kbps: 8000,
+            ..config("h264_nvenc", h264.into(), 1)
+        };
+        assert!(Refiner::eligible(&cfg));
+        cfg.kbps = 30_000;
+        assert!(!Refiner::eligible(&cfg));
+        cfg.kbps = 8000;
+        for name in ["h264_qsv", "h264_vaapi"] {
+            cfg.name = name.to_owned();
+            assert!(!Refiner::eligible(&cfg));
+        }
+    }
 }
