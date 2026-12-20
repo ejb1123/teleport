@@ -667,6 +667,11 @@ mod tests {
                 Self::Dmabuf(source) => Self::Dmabuf(source.clone()),
                 Self::Cpu(bytes) => Self::Cpu(bytes.clone()),
             };
+            let motion = crate::capture::TEST_GPU_SOURCE
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|source| source.size);
             let jitter: u64 = std::env::var("TELEPORT_BENCH_JITTER_US")
                 .ok()
                 .and_then(|value| value.parse().ok())
@@ -704,6 +709,17 @@ mod tests {
                                 &[frame.pitches[0] as i32],
                             )
                             .unwrap();
+                            if let Some((width, height)) = motion {
+                                // Pan a native-sized crop over the larger texture. Both
+                                // quadrant boundaries move without CPU pixel uploads.
+                                let n = PUSHED.load(Ordering::Relaxed) as u32;
+                                let x = (n * 4 % 512).abs_diff(256);
+                                let y = (n * 2 % 256).abs_diff(128);
+                                gstreamer_video::VideoCropMeta::add(
+                                    writable,
+                                    (x, y, width, height),
+                                );
+                            }
                             buffer
                         }
                     };
@@ -1191,6 +1207,157 @@ mod tests {
             "zero-copy fell back"
         );
         Ok(())
+    }
+
+    /// Run alone. A GPU test source feeds a normal host, local QUIC connection
+    /// and a separate SDL client. Presentation stops at swap, before scanout.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires an offscreen NVIDIA GL context and a built client"]
+    async fn gpu_loopback_latency() -> Result<()> {
+        use clap::Parser;
+        let binary = std::env::var("TELEPORT_TEST_BINARY")
+            .context("set TELEPORT_TEST_BINARY to a built client")?;
+        let size = std::env::var("TELEPORT_BENCH_SIZE").unwrap_or_else(|_| "1920x1080".into());
+        let (width, height) = size.split_once('x').context("expected WIDTHxHEIGHT")?;
+        let size = (width.parse()?, height.parse()?);
+        crate::protocol::validate_video_size(size.0, size.1)?;
+        let fps = std::env::var("TELEPORT_BENCH_FPS").unwrap_or_else(|_| "240".into());
+        let rate: u32 = fps.parse()?;
+        ensure!((1..=240).contains(&rate));
+        let frames = (rate * 6).to_string();
+        gst::init()?;
+        test_tracing();
+        crate::protocol::clock_us(Instant::now());
+        let texture = (size.0 + 256, size.1 + 128);
+        let capture =
+            TestCapture::new(true, None, texture)?.context("no NVIDIA DMA-BUF capture")?;
+        struct ResetCapture;
+        impl Drop for ResetCapture {
+            fn drop(&mut self) {
+                PIPELINE_HOOK.lock().unwrap().take();
+                crate::capture::TEST_GPU_SOURCE.lock().unwrap().take();
+            }
+        }
+        let _reset = ResetCapture;
+        ZERO_COPY_FAILED.store(false, Ordering::Relaxed);
+        PUSHED.store(0, Ordering::Relaxed);
+        *crate::capture::TEST_GPU_SOURCE.lock().unwrap() = Some(crate::capture::TestGpuSource {
+            pipeline: capture.description(texture, rate)?,
+            size,
+        });
+        *PIPELINE_HOOK.lock().unwrap() =
+            Some(Box::new(move |pipeline| capture.feed(pipeline, rate)));
+        let temp = tempfile::tempdir()?;
+        let pairing = temp.path().join("pair.json");
+        let address = std::net::UdpSocket::bind("127.0.0.1:0")?
+            .local_addr()?
+            .to_string();
+        let cli = crate::Cli::try_parse_from([
+            "teleport",
+            "host",
+            "--source",
+            "test",
+            "--width",
+            "0",
+            "--fps",
+            &fps,
+            "--encoder",
+            "nvidia",
+            "--listen",
+            &address,
+            "--pairing-file",
+            pairing.to_str().unwrap(),
+        ])?;
+        let Some(crate::Command::Host(options)) = cli.command else {
+            unreachable!()
+        };
+        let client = async {
+            while !pairing.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let output = tokio::process::Command::new(binary)
+                .args([
+                    "client",
+                    &address,
+                    "--codec",
+                    "h264",
+                    "--exit-after-frames",
+                    &frames,
+                    "--pairing-file",
+                ])
+                .arg(&pairing)
+                .env("SDL_VIDEODRIVER", "offscreen")
+                .env("TELEPORT_BENCH_SIZE", format!("{}x{}", size.0, size.1))
+                .env("NO_COLOR", "1")
+                .env("RUST_LOG", "teleport=info")
+                .kill_on_drop(true)
+                .output()
+                .await?;
+            let log = String::from_utf8_lossy(&output.stdout);
+            eprintln!("{log}");
+            ensure!(
+                output.status.success(),
+                "client failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let field = |key: &str| -> Result<u64> {
+                let value = log
+                    .split_once(key)
+                    .context("missing client timing field")?
+                    .1;
+                Ok(value
+                    .split_whitespace()
+                    .next()
+                    .context("missing field value")?
+                    .parse()?)
+            };
+            ensure!(
+                field("gpu_presented=")? == u64::from(rate * 6),
+                "GPU presentation fell back"
+            );
+            ensure!(
+                log.contains(&format!(
+                    "GPU video viewport width={} height={}",
+                    size.0, size.1
+                )),
+                "unexpected presentation size"
+            );
+            let interval = field("frame_time_mean_us=")?;
+            let presented = 1_000_000.0 / interval as f64;
+            let timings = log
+                .split_once(" total_us=\"")
+                .context("missing latency summary")?
+                .1;
+            let (median, tail) = timings
+                .split_once('"')
+                .context("missing latency values")?
+                .0
+                .split_once('/')
+                .context("missing p95")?;
+            let p95: u64 = tail.parse()?;
+            ensure!(interval > 0 && p95 > 0);
+            eprintln!(
+                "LOOPBACK {}x{} at {rate}: {presented:.1} presented/s, capture to swap p50/p95 {median}/{p95} us",
+                size.0, size.1
+            );
+            if let Ok(min) = std::env::var("TELEPORT_BENCH_MIN_FPS") {
+                ensure!(
+                    presented >= min.parse::<f64>()?,
+                    "missed minimum frame rate"
+                );
+            }
+            if let Ok(max) = std::env::var("TELEPORT_BENCH_MAX_P95_US") {
+                ensure!(p95 <= max.parse::<u64>()?, "exceeded p95 latency budget");
+            }
+            ensure!(
+                !ZERO_COPY_FAILED.load(Ordering::Relaxed) && PUSHED.load(Ordering::Relaxed) > 0
+            );
+            Ok(())
+        };
+        tokio::select! {
+            result = crate::host::run(*options) => { result?; anyhow::bail!("host exited early") },
+            result = tokio::time::timeout(Duration::from_secs(30), client) => result?,
+        }
     }
 
     /// High refresh rates: a 2560x1440 (`TELEPORT_BENCH_SIZE`) DMA-BUF source

@@ -42,6 +42,16 @@ fn test_pattern(monitor: usize) -> String {
         .unwrap_or_else(|| if monitor == 0 { "ball" } else { "smpte" }.into())
 }
 
+/// Supplied only by the isolated GPU loopback benchmark.
+#[cfg(test)]
+pub struct TestGpuSource {
+    pub pipeline: String,
+    pub size: (u32, u32),
+}
+
+#[cfg(test)]
+pub static TEST_GPU_SOURCE: std::sync::Mutex<Option<TestGpuSource>> = std::sync::Mutex::new(None);
+
 pub struct Capture {
     /// Active monitor's input coordinate space, in portal logical units.
     pub width: u32,
@@ -707,7 +717,15 @@ impl Capture {
             value => value,
         };
         match source {
-            "test" => ensure!(!privacy, "privacy mode needs a desktop portal"),
+            "test" => {
+                ensure!(!privacy, "privacy mode needs a desktop portal");
+                #[cfg(test)]
+                if let Some(source) = TEST_GPU_SOURCE.lock().unwrap().as_ref() {
+                    let (width, height) = source.size;
+                    (result.width, result.height) = (width, height);
+                    (result.monitors[0].width, result.monitors[0].height) = (width, height);
+                }
+            }
             "portal" => {
                 register_portal_app().await;
                 let virtual_available = Screencast::new()
@@ -871,6 +889,12 @@ impl Capture {
     }
 
     pub fn pipeline_source(&self) -> String {
+        #[cfg(test)]
+        if matches!(self.backend, Backend::Test)
+            && let Some(source) = TEST_GPU_SOURCE.lock().unwrap().as_ref()
+        {
+            return source.pipeline.clone();
+        }
         match &self.backend {
             Backend::Test => format!(
                 "videotestsrc is-live=true pattern={}",

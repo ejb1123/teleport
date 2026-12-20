@@ -1297,9 +1297,20 @@ fn window_title(options: &Options) -> String {
 
 fn session_window(options: &Options) -> Result<SessionWindow> {
     let (sdl, video) = crate::windowing::init()?;
+    // Offscreen benchmarks must draw the entire stream at native size.
+    let (width, height) = if video.current_video_driver() == "offscreen"
+        && let Ok(size) = std::env::var("TELEPORT_BENCH_SIZE")
+    {
+        let display =
+            stream_settings::parse_display(&format!("{size}@60000")).map_err(anyhow::Error::msg)?;
+        protocol::validate_video_size(display.width, display.height)?;
+        (display.width, display.height + TOOLBAR_HEIGHT)
+    } else {
+        (1280, 720)
+    };
     let make_window = || -> Result<sdl2::video::Window> {
         let mut window = video
-            .window(&window_title(options), 1280, 720)
+            .window(&window_title(options), width, height)
             .position_centered()
             .resizable()
             .allow_highdpi()
@@ -2517,6 +2528,7 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
     let mut texture = None;
     // Newest GPU-resident frame (zero-copy path), redrawn until replaced.
     let mut gpu_frame: Option<crate::ffmpeg::GpuFrame> = None;
+    let mut gpu_presented = 0_u64;
     let mut size = (0, 0);
     let mut event_pump = sdl.event_pump().map_err(anyhow::Error::msg)?;
     let mut last_frame = Instant::now();
@@ -3545,6 +3557,23 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                     continue;
                 }
             }
+            // SDL backends that poll for user events can leave a decoded
+            // frame waiting for a millisecond (a quarter of a 240 Hz frame).
+            // Wake directly while streaming. Pump native input at least once
+            // per millisecond and return to SDL's idle wait on a static screen.
+            #[cfg(target_os = "linux")]
+            if woken
+                && desktop.fps >= 120
+                && last_video_present.is_some_and(|at| at.elapsed() < Duration::from_millis(20))
+            {
+                let guard = FRAME_LOCK.lock().unwrap();
+                let _wake = FRAME_READY
+                    .wait_timeout_while(guard, wait.min(Duration::from_millis(1)), |_| {
+                        !WAKE_QUEUED.load(Ordering::Acquire)
+                    })
+                    .unwrap();
+                continue;
+            }
             let wait_ms = wait.as_micros().div_ceil(1000).clamp(1, 1000) as i32;
             unsafe {
                 sdl2::sys::SDL_WaitEventTimeout(std::ptr::null_mut(), wait_ms);
@@ -3565,11 +3594,12 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
         }
         #[cfg(target_os = "linux")]
         if let Some(frame) = gpu_frame.as_ref() {
+            let destination = chrome.rect(window_size, size);
             if !ZeroCopy::draw_or_download(
                 &mut zero_copy,
                 &mut canvas,
                 frame,
-                chrome.rect(window_size, size),
+                destination,
                 &pipeline,
             )? {
                 gpu_frame = None;
@@ -3579,6 +3609,13 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                 continue;
             }
             if new_frame {
+                if total_frames == 0 {
+                    tracing::info!(
+                        width = destination.width(),
+                        height = destination.height(),
+                        "GPU video viewport"
+                    );
+                }
                 last_frame = Instant::now();
                 if switch_ack && size == (desktop.width, desktop.height) {
                     switching = false;
@@ -4435,6 +4472,7 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
             canvas.present();
         }
         if !hdr_frame_pending && let Some(decoded_at) = frame_decoded_at.take() {
+            gpu_presented += u64::from(gpu_frame.is_some());
             present_timer.presented(decoded_at);
             let now = Instant::now();
             let stages = frame_latency.and_then(|frame| e2e_latency.presented(&frame, now, &clock));
@@ -4483,6 +4521,7 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
     let (held_p50_us, held_p95_us) = pace.held_us();
     tracing::info!(
         pacing = ?pacer.mode(),
+        gpu_presented,
         frame_time_mean_us,
         frame_time_sd_us,
         frame_time_p95_us,
@@ -4515,10 +4554,22 @@ static WAKE_EVENT: AtomicU32 = AtomicU32::new(0);
 /// new work, so a frame stored after that always queues another wake.
 static WAKE_QUEUED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(target_os = "linux")]
+static FRAME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(target_os = "linux")]
+static FRAME_READY: std::sync::Condvar = std::sync::Condvar::new();
+
 fn wake_render_loop() {
     let kind = WAKE_EVENT.load(Ordering::Acquire);
     if kind == 0 || WAKE_QUEUED.swap(true, Ordering::AcqRel) {
         return;
+    }
+    // Pair with the predicate check under the lock so notification cannot
+    // fall between that check and the render thread going to sleep.
+    #[cfg(target_os = "linux")]
+    {
+        let _guard = FRAME_LOCK.lock().unwrap();
+        FRAME_READY.notify_one();
     }
     // SAFETY: an all-zero SDL_Event is valid; only its type is set.
     let mut event: sdl2::sys::SDL_Event = unsafe { std::mem::zeroed() };

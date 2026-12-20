@@ -171,6 +171,48 @@ timestamps; the decoder probe verifies that metadata survives conversion. Old cl
 their existing SDR path; old hosts do not support the new quality controls or
 host telemetry. Re-pairing is not required when retaining host identity.
 
+### High-refresh GPU loopback
+
+On Linux, an active stream at 120 FPS or above wakes the render thread
+directly when a decoded frame arrives. This avoids waiting for the next SDL
+event poll. The thread waits at most 1 ms between input checks and switches
+back to SDL's idle wait after 20 ms without a video presentation.
+
+To measure the whole software path on an NVIDIA Linux machine with NVENC,
+CUDA and offscreen OpenGL, run this test alone inside `nix develop`.
+
+```sh
+cargo build --locked --bin teleport
+TELEPORT_TEST_BINARY="$PWD/target/debug/teleport" \
+  TELEPORT_BENCH_SIZE=1920x1080 TELEPORT_BENCH_FPS=240 \
+  TELEPORT_BENCH_MIN_FPS=235 TELEPORT_BENCH_MAX_P95_US=8000 \
+  cargo test --locked --bin teleport gpu_loopback_latency -- --ignored --nocapture
+```
+
+The last two variables set optional pass thresholds. Omit them to measure other
+configurations such as 2560×1440 at 240 FPS or 3840×2160 at 120 FPS.
+The test pans a crop across four colored quadrants on a GPU texture. It feeds
+a DMA-BUF to the host, streams H.264 over loopback QUIC and presents six
+seconds' worth of frames in a separate client. It checks the viewport size
+and counts GPU presentations to catch fallback. The `LOOPBACK` line reports
+the rate derived from presentation intervals and the median and 95th
+percentile from capture timestamp to SDL swap return.
+
+One debug-build run on a GeForce RTX 3080 with native-size offscreen
+viewports gave these results. Short runs can measure slightly above the
+requested cadence as the client catches up at startup.
+
+| Video size | Target FPS | GPU presentations | Capture to swap p50 / p95 |
+| --- | ---: | ---: | ---: |
+| 1920×1080 | 240 | 1,440 | 3.87 / 4.59 ms |
+| 2560×1440 | 240 | 1,440 | 5.41 / 6.36 ms |
+| 3840×2160 | 120 | 720 | 10.96 / 12.61 ms |
+
+The pattern has simple motion. Complex games and scrolling text can cost
+more to encode. Both processes share a GPU, and the test excludes physical
+network transit, display scanout and input hardware. Use a separate host,
+client and high-speed camera for a physical latency comparison.
+
 ## When a fast connection still looks blurry
 
 Check the stream width, FPS and bitrate in F8 while moving a window. A
