@@ -7,16 +7,22 @@ fn mesa_runtime_fixture(
 ) -> Vec<String> {
     let temp = tempfile::tempdir().unwrap();
     let system_path = temp.path().join("system-driver");
+    let vendors = system_path.join("share/glvnd/egl_vendor.d");
     let nvidia_path = temp.path().join("nvidia-module");
     if system_driver {
-        std::fs::create_dir(&system_path).unwrap();
+        std::fs::create_dir_all(system_path.join("lib")).unwrap();
+        std::fs::create_dir_all(&vendors).unwrap();
+        std::fs::write(vendors.join("50_mesa.json"), "{}").unwrap();
+        if nvidia {
+            std::fs::write(vendors.join("10_nvidia.json"), "{}").unwrap();
+        }
     }
     if nvidia {
         std::fs::create_dir(&nvidia_path).unwrap();
     }
     // Exercise the exact shipped shell logic without modifying /run or /sys.
     let script = include_str!("../nix/mesa-runtime.sh")
-        .replace("/run/opengl-driver/lib", system_path.to_str().unwrap())
+        .replace("/run/opengl-driver", system_path.to_str().unwrap())
         .replace("/sys/module/nvidia", nvidia_path.to_str().unwrap())
         .replace("@mesa@", "/nix/store/teleport-test-mesa");
     let mut command = std::process::Command::new("bash");
@@ -44,6 +50,7 @@ printf '%s\n' "${{LD_LIBRARY_PATH-<unset>}}" "${{LD_PRELOAD-<unset>}}" "${{LIBGL
     );
     String::from_utf8(output.stdout)
         .unwrap()
+        .replace(system_path.to_str().unwrap(), "/run/opengl-driver")
         .lines()
         .map(str::to_owned)
         .collect()
@@ -65,13 +72,16 @@ fn mesa_runtime_supplies_only_pinned_drivers_on_non_nixos() {
 }
 
 #[test]
-fn mesa_runtime_leaves_nixos_and_nvidia_stacks_unchanged() {
-    for (system_driver, nvidia) in [(true, false), (false, true), (true, true)] {
-        assert_eq!(
-            mesa_runtime_fixture(system_driver, nvidia, &[]),
-            ["<unset>"; 6]
-        );
-    }
+fn mesa_runtime_keeps_system_nvidia_and_replaces_nixos_mesa() {
+    let pinned = mesa_runtime_fixture(false, false, &[]);
+    assert_eq!(mesa_runtime_fixture(true, false, &[]), pinned);
+    let mut hybrid = pinned;
+    hybrid[3] = format!(
+        "/run/opengl-driver/share/glvnd/egl_vendor.d/10_nvidia.json:{}",
+        hybrid[3]
+    );
+    assert_eq!(mesa_runtime_fixture(true, true, &[]), hybrid);
+    assert_eq!(mesa_runtime_fixture(false, true, &[]), ["<unset>"; 6]);
 }
 
 #[test]
@@ -83,8 +93,8 @@ fn mesa_runtime_preserves_explicit_dri_and_egl_overrides() {
         // An explicitly empty override also must not be replaced.
         for value in ["/custom/vendor", ""] {
             let output = mesa_runtime_fixture(
-                false,
-                false,
+                true,
+                true,
                 &[("LIBGL_DRIVERS_PATH", "/custom/dri"), (egl_variable, value)],
             );
             assert_eq!(output[0], "/nix/store/teleport-test-mesa/lib");

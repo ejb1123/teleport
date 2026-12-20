@@ -15,6 +15,7 @@
       ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
       environment = pkgs: {
+        mesaRuntime = pkgs.replaceVars ./nix/mesa-runtime.sh { mesa = pkgs.mesa; };
         # winit and softbuffer load these at runtime, so the linker cannot
         # infer the full search path from the binary's dependencies.
         launcherLibPath = pkgs.lib.makeLibraryPath [
@@ -170,7 +171,7 @@
               wrapProgram $out/bin/teleport \
                 ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
                   --unset LD_LIBRARY_PATH --unset LD_PRELOAD \
-                  --run '. ${pkgs.replaceVars ./nix/mesa-runtime.sh { mesa = pkgs.mesa; }}' \
+                  --run '. ${deps.mesaRuntime}' \
                   --unset SDL_DYNAMIC_API --unset SDL3_DYNAMIC_API \
                   --set FONTCONFIG_FILE "${import ./nix/fontconfig.nix { inherit pkgs; }}" \
                   --set FONTCONFIG_PATH "${pkgs.fontconfig.out}/etc/fonts" \
@@ -263,6 +264,8 @@
               ++ deps.media
               ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
                 pkgs.xorg-server
+                # tools/check-gpu.sh reads Cargo's test executable path.
+                pkgs.jq
                 # tests/network.rs: netem link shaping in a user namespace
                 pkgs.iproute2
                 pkgs.util-linux
@@ -272,6 +275,7 @@
             TELEPORT_FONT = "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf";
             TELEPORT_LIBFIDO2 = "${pkgs.lib.getLib pkgs.libfido2}/lib/libfido2${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}";
             shellHook = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+              . ${deps.mesaRuntime}
               export LD_LIBRARY_PATH="${deps.launcherLibPath}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
               export LIBVA_DRIVERS_PATH="''${LIBVA_DRIVERS_PATH:-${deps.vaDrivers}/lib/dri}"
               ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isx86_64 ''export ONEVPL_PRIORITY_PATH="''${ONEVPL_PRIORITY_PATH:-${pkgs.vpl-gpu-rt}/lib}"''}
