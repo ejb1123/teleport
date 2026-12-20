@@ -17,9 +17,10 @@ that probe.
 Backend names in logs and Stats start with `ffmpeg:`. Software uses libx264 /
 libx265 / SVT-AV1 encoding and FFmpeg H.264 / HEVC / dav1d decoding. The Nix
 flake links these libraries on Linux/macOS and enables oneVPL for Quick Sync
-on x86-64 Linux. Decoders are probed at 64x48 (H.264) and 160x160 (H.265,
-AV1): NVDEC decodes no H.265 below 144x144, and before 2026-10-17 its probe
-failed, so H.265 fell back to VA-API or software on NVIDIA.
+on x86-64 Linux. Decoder probes use 160×160 frames except for H.264
+4:4:4, which uses 64×48. The old 64×48 H.264 4:2:0 probe failed on M1 Pro
+VideoToolbox and caused a software fallback. NVDEC also requires larger
+frames for H.265 and AV1.
 
 The client's default `--codec auto` uses these probes: the host advertises
 the codecs its hardware encoders produce (probed once per process at 720p,

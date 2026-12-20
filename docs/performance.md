@@ -328,3 +328,29 @@ sessions and tags each line with its
 `session`; read it before attaching it. Submitting recordings is by hand,
 through a GitHub issue, which is also where to say what the session felt
 like at the times the file shows.
+
+## A low-latency Mac shortcut for a paired LAN desktop
+
+Compare the same scene with H.264 and H.265 at the same resolution, frame
+rate and bitrate cap. Check capture-to-present p50 and p95, displayed FPS
+and image quality. On some Macs H.264 decodes faster, though fine detail in
+motion can suffer at the same bitrate. If the host is reachable on its LAN
+address, test that route separately from a VPN using the same pairing.
+
+If LAN and H.264 win, create a separate Finder shortcut on the Mac with
+Python 3.9+ and the Xcode command line tools. Supply the installed app's
+existing pairing file and a stable LAN address for that host.
+
+```sh
+python3 tools/macos-game-shortcut.py 192.168.1.20:4443 \
+  "$HOME/Library/Application Support/Teleport/pairing-EXAMPLE.json" \
+  "$HOME/Applications/Desktop Gaming.app" --fps 120 --record-metrics
+```
+
+The shortcut opens the installed Teleport app with SDR H.264, automatic
+bitrate, window-matched width, lowest-latency encoding and pacing, relative
+mouse capture, Xbox forwarding and reconnect. The FPS cap defaults to 120.
+Omit `--record-metrics` to skip local recording. The shortcut stores the
+pairing file path and leaves the saved desktop unchanged. Use the original
+desktop entry away from home. If the LAN address changes, recreate the
+shortcut with the new address.

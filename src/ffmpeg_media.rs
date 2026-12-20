@@ -212,11 +212,11 @@ impl State {
     }
 }
 
-/// Probe frame size: NVDEC decodes no H.265 smaller than 144x144 (and no
-/// AV1 smaller than 128x128); at 64x48 its probe failed and H.265 sessions
-/// on NVIDIA fell back to VA-API or software.
+/// Match the embedded probe packets. VideoToolbox on M1 Pro rejected the
+/// 64x48 H.264 4:2:0 fixture. NVDEC also needs larger HEVC and AV1 frames.
+/// Only the separate H.264 4:4:4 fixture still uses the original dimensions.
 fn probe_size(format: VideoFormat) -> (u32, u32) {
-    if format.codec == VideoCodec::H264 {
+    if format.codec == VideoCodec::H264 && format.chroma444 {
         (64, 48)
     } else {
         (160, 160)
@@ -1768,6 +1768,13 @@ fn decoder_label(config: &Config) -> String {
 fn videotoolbox_preserves_the_pixel_buffer_through_decoder_teardown() -> Result<()> {
     for codec in [VideoCodec::H264, VideoCodec::H265] {
         let format = VideoFormat::from(codec);
+        // The selection probe runs before native presentation is considered.
+        probe_decoder(
+            "videotoolbox",
+            format,
+            &probe_packets(format)?,
+            output_format(format, false),
+        )?;
         let mut decoder = Codec::new(config("videotoolbox", format, 3))?;
         let mut held = None;
         for (i, packet) in probe_packets(format)?.into_iter().enumerate() {
