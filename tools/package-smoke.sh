@@ -70,6 +70,7 @@ tarball)
     teleport=$1
     bundle=${teleport%/AppRun}
     for file in usr/share/doc/teleport/wake-and-unattended.md usr/libexec/teleport/teleport-pam \
+        usr/share/applications/dev.teleport.Open.desktop \
         usr/share/teleport/system/teleport-lock-on-login.service \
         usr/share/teleport/examples/sddm-autologin.conf; do
         [ -e "$bundle/$file" ] || { echo "missing $file in the tarball" >&2; exit 1; }
@@ -92,6 +93,9 @@ deb | rpm | arch)
         /usr/share/icons/hicolor/256x256/apps/dev.teleport.Teleport.png; do
         [ -e "$file" ] || { echo "missing $file" >&2; exit 1; }
     done
+    handler=/usr/share/applications/dev.teleport.Open.desktop
+    grep -Fx 'Exec=teleport open %u' "$handler"
+    grep -Fx 'MimeType=x-scheme-handler/teleport;' "$handler"
     echo "== system files installed"
     # The .deb/.rpm create it in post-install, the Arch package through
     # pacman's systemd-sysusers hook.

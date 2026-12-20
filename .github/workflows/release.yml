@@ -184,6 +184,9 @@ jobs:
         run: |
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           flatpak install --user -y --noninteractive "$BUNDLE"
+          handler=$(flatpak info --user --show-location dev.teleport.Teleport)/export/share/applications/dev.teleport.Teleport.Open.desktop
+          grep -Fx 'MimeType=x-scheme-handler/teleport;' "$handler"
+          grep -E '^Exec=.* open .*%u' "$handler"
           # No session bus in the container: give flatpak run its own.
           run() { dbus-run-session -- flatpak run --user dev.teleport.Teleport "$@"; }
           run --version
