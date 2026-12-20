@@ -302,14 +302,33 @@ fi
 rm -f "$zip"
 ditto -c -k --keepParent "$app" "$zip"
 
-if [ "$make_dmg" = 1 ]; then
-    dmg=$out/Teleport-$version-$arch.dmg
+create_dmg() (
     staging=$(mktemp -d)
+    trap 'rm -rf "$staging"' EXIT
     cp -R "$app" "$staging/"
     ln -s /Applications "$staging/Applications"
-    rm -f "$dmg"
-    hdiutil create -volname Teleport -srcfolder "$staging" -fs HFS+ -format UDZO "$dmg" >/dev/null
-    rm -rf "$staging"
+    # Hosted runners can briefly hold the image open. Retry only EBUSY.
+    for delay in 2 4 8 0; do
+        rm -f "$dmg"
+        if message=$(LC_ALL=C hdiutil create -volname Teleport -srcfolder "$staging" \
+            -fs HFS+ -format UDZO "$dmg" 2>&1); then
+            exit 0
+        else
+            status=$?
+        fi
+        printf '%s\n' "$message" >&2
+        if [[ $delay == 0 || $message != *"Resource busy"* ]]; then
+            rm -f "$dmg"
+            exit "$status"
+        fi
+        echo "Retrying DMG creation in $delay seconds" >&2
+        sleep "$delay"
+    done
+)
+
+if [ "$make_dmg" = 1 ]; then
+    dmg=$out/Teleport-$version-$arch.dmg
+    create_dmg
     if [ "$identity" != - ]; then
         sign_dmg=(codesign --force --sign "$identity" --timestamp)
         if [ -n "$keychain" ]; then
