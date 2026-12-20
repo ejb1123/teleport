@@ -10,6 +10,8 @@ mod client;
 mod clipboard;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod congestion;
+#[cfg(any(windows, target_os = "macos", all(test, target_os = "linux")))]
+mod direct_host;
 mod discovery;
 mod docs;
 mod e2e;
@@ -31,6 +33,10 @@ mod host_admin;
 mod host_command;
 #[cfg(target_os = "linux")]
 mod host_ui;
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+mod mac_host;
+#[cfg(windows)]
+mod windows_host;
 // All clients use private files for session credentials and ticket keys.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod identity;
@@ -206,6 +212,9 @@ enum Command {
     /// Share a Linux desktop (or a synthetic test screen).
     #[cfg(target_os = "linux")]
     Host(Box<host::Options>),
+    /// Share the main screen with one direct, view-only client (preview).
+    #[cfg(any(windows, target_os = "macos"))]
+    Host(direct_host::Options),
     /// Open a native remote desktop window.
     Client(Box<client::Options>),
     /// Run a minimal MoQ relay (self-hosted alternative to a provider relay).
@@ -538,6 +547,8 @@ fn run(command: Option<Command>) -> Result<()> {
         Some(Command::Metrics { command }) => metrics::run(command),
         #[cfg(target_os = "linux")]
         Some(Command::Host(options)) => runtime.block_on(host::run(*options)),
+        #[cfg(any(windows, target_os = "macos"))]
+        Some(Command::Host(options)) => runtime.block_on(direct_host::run(options)),
         #[cfg(target_os = "linux")]
         Some(Command::HostManager) => host_ui::run(),
         // Handled before media initialisation.

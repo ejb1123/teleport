@@ -354,7 +354,7 @@ impl Pairing {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct Desktop {
     /// Independent monitor tracks within this authenticated session.
     #[serde(default)]
@@ -1673,7 +1673,6 @@ pub async fn read_frame(
 /// an AV1 temporal unit with a sequence header and a shown key frame.
 /// Encoders with intra refresh also flag refresh starts as key frames; those
 /// are not.
-#[cfg(any(test, target_os = "linux"))]
 pub fn keyframe(codec: VideoCodec, data: &[u8]) -> bool {
     if codec == VideoCodec::Av1 {
         return av1_keyframe(data);
@@ -1709,7 +1708,6 @@ pub fn keyframe(codec: VideoCodec, data: &[u8]) -> bool {
 /// encoder here repeats the sequence header in front of key frames; a unit
 /// without one cannot start a decoder. Frame headers are read without
 /// `reduced_still_picture_header`, which video streams never set.
-#[cfg(any(test, target_os = "linux"))]
 fn av1_keyframe(data: &[u8]) -> bool {
     let mut index = 0;
     let mut sequence_header = false;

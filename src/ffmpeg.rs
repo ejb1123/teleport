@@ -742,7 +742,7 @@ mod tests {
         }
     }
     #[test]
-    #[cfg_attr(windows, ignore = "Windows client FFmpeg omits software encoders")]
+    #[cfg_attr(windows, ignore = "Windows bundle omits HEVC and AV1 encoders")]
     fn direct_library_roundtrip_and_flush_both_codecs() -> Result<()> {
         for hevc in [false, true] {
             let config = software_config(hevc);
@@ -776,7 +776,7 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[cfg_attr(windows, ignore = "Windows client FFmpeg omits software encoders")]
+    #[cfg_attr(windows, ignore = "Windows bundle omits HEVC and AV1 encoders")]
     fn forced_keyframe_starts_new_gop_mid_interval() -> Result<()> {
         for hevc in [false, true] {
             // 30 fps gives a 7-frame GOP; frame 3 is mid-interval.
@@ -805,7 +805,6 @@ mod tests {
     /// the next keyframe. Requested keyframes stay IDRs. NVENC is included
     /// with TELEPORT_TEST_HARDWARE=1.
     #[test]
-    #[cfg_attr(windows, ignore = "Windows client FFmpeg omits software encoders")]
     fn intra_refresh_heals_a_lost_frame_without_an_idr() -> Result<()> {
         // H.264 only: FFmpeg's H.265 decoder drops every picture whose
         // reference is missing ("Could not find ref with POC"), so an H.265
@@ -891,7 +890,7 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[cfg_attr(windows, ignore = "Windows client FFmpeg omits software encoders")]
+    #[cfg_attr(windows, ignore = "Windows bundle omits HEVC and AV1 encoders")]
     fn x264_bitrate_changes_in_place_and_x265_requires_reopen() -> Result<()> {
         let config = Config {
             width: 320,
@@ -1003,7 +1002,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[cfg_attr(windows, ignore = "Windows client FFmpeg omits software encoders")]
     fn invalid_configuration_and_short_input_are_rejected() -> Result<()> {
         let config = software_config(false);
         ensure!(
@@ -1026,7 +1024,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "Windows client FFmpeg omits software encoders")]
+    #[cfg_attr(windows, ignore = "Windows bundle omits HEVC and AV1 encoders")]
     fn hdr_ten_bit_roundtrip_and_sdr_rejection() -> Result<()> {
         let config = Config {
             hdr: true,

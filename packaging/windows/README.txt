@@ -1,23 +1,29 @@
-Teleport for Windows (client)
-=============================
+Teleport for Windows (unsigned preview)
+=======================================
 
-Unzip anywhere and run teleport.exe. With no arguments it opens the
-launcher; from a terminal:
+Extract the entire ZIP and run teleport.exe to open the launcher on
+Windows 10 or 11, x86-64. Keep the accompanying DLLs and font. Run
+teleport.exe doctor in a terminal to check media support.
 
-  teleport.exe doctor
-  teleport.exe pair desktop.local:4443
-  teleport.exe client desktop.local:4443
+To share your primary display with one viewer, replace the example
+address with this computer's LAN IP and run
 
-Experimental client for Windows 10 or 11, x86-64. Hosting is Linux-only. Saved desktops and
-credentials live in %APPDATA%\Teleport, readable only by your account.
+  teleport.exe host --listen 192.168.1.10:4443 --pair
 
-H.264, HEVC and AV1 video use FFmpeg: D3D11VA (any GPU), then NVDEC, then DXVA2,
-then software. Audio plays through SDL (WASAPI). Keyboard capture uses SDL's
-low-level keyboard hook, so Alt+Tab and the Windows key reach the remote
-desktop while the window has focus; Ctrl+Alt+Del always stays local.
+Give the six-digit code privately to the viewer. On the viewing computer
+run the following, then open the launcher and connect to the saved desktop.
 
-The executable and DLLs are not code-signed yet: SmartScreen warns on first
-start ("More info", "Run anyway").
+  teleport.exe pair 192.168.1.10:4443
 
-Licences: Teleport, SDL, SDL_ttf, FreeType, Opus, dav1d, FFmpeg, the MinGW-w64 runtime and DejaVu fonts, each under its own
-licence; see docs/windows.md in the source tree.
+The code works once and expires after five minutes. The paired viewer
+can see your entire primary display until you stop the host with Ctrl+C.
+The host sends H.264 video only. It provides no remote input, audio or
+clipboard. A new host process needs fresh pairing.
+
+The client saves desktops and credentials under %APPDATA%\Teleport.
+It decodes H.264, HEVC and AV1 with FFmpeg, trying D3D11VA, NVDEC and
+DXVA2 before software. SDL handles playback through WASAPI.
+
+See licenses/ for Teleport and native library notices. FFmpeg is built
+under GPL version 2 or later with libx264. This preview ZIP contains
+binaries and notices. Review docs/windows.md before redistribution.

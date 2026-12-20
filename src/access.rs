@@ -166,8 +166,19 @@ async fn read_packet(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result
 }
 
 /// How long a host waits for the device key a capable client announced.
-#[cfg(target_os = "linux")]
 const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Host: the device key a capable client sends before anything is issued
+/// (`crate::e2e::Registration`). Missing, late or forged fails enrollment.
+pub(crate) async fn read_device_key(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+    registration: &crate::e2e::Registration,
+) -> Result<[u8; crate::e2e::DEVICE_PUBLIC_KEY_LEN]> {
+    let packet = tokio::time::timeout(REGISTRATION_TIMEOUT, read_packet(stream))
+        .await
+        .context("device key timed out")??;
+    registration.open_request(&packet)
+}
 
 /// Client half of keyed enrollment (`crate::e2e::Registration`): a fresh
 /// device key, offered before the host issues the credential. Device keys are
@@ -1686,18 +1697,6 @@ mod server {
         }
     }
 
-    /// Host: the device key a capable client sends before anything is issued
-    /// (`crate::e2e::Registration`). Missing, late or forged fails enrollment.
-    pub(crate) async fn read_device_key(
-        stream: &mut (impl tokio::io::AsyncRead + Unpin),
-        registration: &crate::e2e::Registration,
-    ) -> Result<DevicePublicKey> {
-        let packet = tokio::time::timeout(REGISTRATION_TIMEOUT, read_packet(stream))
-            .await
-            .context("device key timed out")??;
-        registration.open_request(&packet)
-    }
-
     /// A newly issued device credential.
     pub struct IssuedDevice {
         /// What the client receives (the host keeps only its hash).
@@ -2722,8 +2721,6 @@ mod server {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) use server::read_device_key;
 #[cfg(target_os = "linux")]
 pub use server::{ServerState, SessionLease, handle};
 

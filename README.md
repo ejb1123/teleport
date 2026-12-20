@@ -1,7 +1,7 @@
 # Teleport
 
 A native, low-latency remote desktop and game-streaming app for **Linux hosts**
-and **macOS / Linux clients**, with a [Windows x64 client preview](docs/windows.md), written in Rust. Video goes straight from the
+and **macOS / Linux clients**, with a [Windows x64 client preview](docs/windows.md), written in Rust. A [view-only host preview](#view-only-host-preview) also runs on macOS and Windows. On supported Linux hosts, video goes straight from the
 GPU (DMA-BUF capture into NVENC or VA-API) over [Media over QUIC](https://moq.dev/),
 end-to-end encrypted, with no cloud account, browser or hosted service in the
 middle. A self-hosted or public MoQ relay (including Cloudflare's) is optional,
@@ -41,6 +41,7 @@ for hosts you can't reach directly.
 |---|---|---|---|
 | Linux host (KDE Wayland, NVIDIA RTX 3080, Intel UHD 630) | ✅ daily use | | AMD, GNOME, wlroots |
 | Linux client | ✅ | | |
+| macOS and Windows view-only hosting | | Synthetic video over QUIC, Windows capture under Wine | Physical capture, permissions and hardware encoding |
 | Windows x64 client preview | | Wine tests | Physical Windows, GPU drivers and display latency |
 | macOS client | ✅ connects and streams | scrolling feel, Metal paths | Apple AV1, 4:4:4 |
 | Zero-copy capture / NVENC / Intel VA-API | ✅ | | AMD |
@@ -467,8 +468,38 @@ nix run . -- doctor
 nix run .
 ```
 
-Host mode is Linux-only. macOS builds include the native client. Nixpkgs 26.05
-is pinned to retain Intel Mac support; later upgrades must revisit that target.
+Nixpkgs 26.05 is pinned to retain Intel Mac support.
+
+## View-only host preview
+
+On a Mac or Windows PC, start Teleport in a terminal with the LAN or VPN
+address of the computer whose main display you want to share. For example,
+
+```sh
+teleport host --pair --listen 192.168.1.10:4443
+```
+
+The default address is loopback. Allow TCP for pairing and UDP for the
+stream on that port. Give the viewer the displayed six-digit code privately.
+On the viewing computer, run `teleport pair 192.168.1.10:4443`, enter the code
+at the prompt, then open Teleport and connect to the saved desktop. The code
+expires after five minutes, five attempts or one successful use. The paired
+viewer can reconnect until you stop the host with Ctrl+C. Restarting creates
+a new host certificate. After confirming the restart with the host owner,
+remove the expired desktop from the launcher before entering the new code.
+Teleport refuses to overwrite an existing certificate pin.
+
+The preview shares the entire main screen, including the cursor, with one
+viewer at a time. It supports direct H.264 SDR video only. Input control,
+audio, clipboard, extra monitors, relay and persistent accounts require the
+Linux host. Set `--fps` (1–60) and `--bitrate` (1000–100000 kbit/s) on the
+host. Defaults are 60 fps and 30000 kbit/s.
+
+On macOS, approve Screen Recording in **Privacy & Security** when prompted.
+If macOS requires a restart, relaunch Teleport and pair again. Capture uses
+AVFoundation and attempts hardware VideoToolbox encoding before falling back
+to x264. See [Windows capture and encoding](docs/windows.md#share-your-main-display)
+for details of the Windows path.
 
 ## Synthetic test
 
@@ -542,7 +573,7 @@ desktop capture and portal permissions.
 - Without a relay: direct LAN/VPN connections only. A bitrate above available bandwidth
   causes skipped video groups. Severe control loss/reordering disconnects the
   session instead of silently dropping keyboard/button events.
-- The [Windows client preview](docs/windows.md) is unsigned and needs physical Windows testing. Windows and macOS hosting are unavailable.
+- The [Windows client preview](docs/windows.md) is unsigned and needs physical Windows testing. Windows and macOS hosting is limited to the [view-only preview](#view-only-host-preview).
 - Installers without Nix (AppImage, .deb/.rpm, client Flatpak, signed and
   notarised Mac `.app`) are built from the flake but not published yet, and
   the Mac app has not been built on a Mac; see

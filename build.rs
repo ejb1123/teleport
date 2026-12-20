@@ -13,7 +13,14 @@ fn main() {
         println!("cargo:rerun-if-changed={file}");
     }
     let linux = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux");
+    let windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
     let mut build = cc::Build::new();
+    if windows {
+        println!("cargo:rerun-if-changed=src/windows_capture.c");
+        build.file("src/windows_capture.c");
+        println!("cargo:rustc-link-lib=gdi32");
+        println!("cargo:rustc-link-lib=user32");
+    }
     build
         .file("src/ffmpeg_codec.c")
         .opt_level(2)
@@ -66,7 +73,7 @@ fn main() {
             .expect("FFmpeg library disappeared");
     }
     // Windows: libopus for audio, which GStreamer decodes elsewhere.
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+    if windows {
         pkg_config::Config::new()
             .probe("opus")
             .expect("libopus is required on Windows");

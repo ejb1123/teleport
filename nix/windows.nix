@@ -1,11 +1,11 @@
 { pkgs }:
-# Windows client (x86_64-pc-windows-gnu), cross-compiled with MinGW-w64
+# Windows preview (x86_64-pc-windows-gnu), cross-compiled with MinGW-w64
 # (docs/windows.md). No GStreamer: video is the direct FFmpeg path and
-# audio is libopus played through SDL. Hosting stays Linux-only.
+# audio is libopus played through SDL. View-only hosting uses H.264.
 let
   inherit (pkgs) lib;
   w = pkgs.pkgsCross.mingwW64;
-  # Nixpkgs' FFmpeg is marked broken for MinGW; this is a client-only build:
+  # Nixpkgs' FFmpeg is marked broken for MinGW; limit the build to the codecs used here:
   # H.264/HEVC/AV1 decoders with D3D11VA, DXVA2 and NVDEC (loaded at run time,
   # like the drivers). Decoder probes use embedded samples.
   ffmpeg = w.stdenv.mkDerivation {
@@ -18,6 +18,7 @@ let
     buildInputs = [
       w.nv-codec-headers-12
       w.dav1d
+      w.x264
     ];
     depsBuildBuild = [ pkgs.buildPackages.stdenv.cc ];
     configurePlatforms = [ ];
@@ -40,6 +41,10 @@ let
       "--disable-swresample"
       "--disable-everything"
       "--enable-libdav1d"
+      "--enable-gpl"
+      "--enable-libx264"
+      "--enable-nvenc"
+      "--enable-encoder=libx264,h264_nvenc"
       "--enable-decoder=h264,hevc,av1,libdav1d"
       "--enable-parser=h264,hevc,av1"
       "--enable-w32threads"
@@ -84,6 +89,7 @@ let
   # runtime (libgcc, mcfgthread).
   dllPaths = libraries ++ [
     w.dav1d
+    w.x264
     w.windows.mcfgthreads
   ];
   setEnv = {
@@ -125,6 +131,27 @@ let
     }
     // removeAttrs setEnv [ "PKG_CONFIG_ALLOW_CROSS" ] # already set by buildRustPackage
   );
+  # Take the notices from the exact sources used for the shipped native DLLs.
+  notices = pkgs.runCommand "teleport-windows-native-notices" { } ''
+    mkdir -p "$out"
+    cp ${../LICENSE} "$out/Teleport-MIT.txt"
+    cp ${ffmpeg.src}/COPYING.GPLv2 "$out/FFmpeg-GPLv2.txt"
+    cp ${ffmpeg.src}/LICENSE.md "$out/FFmpeg-LICENSE.md"
+    cp ${w.x264.src}/COPYING "$out/x264.txt"
+    cp ${w.dav1d.src}/COPYING "$out/dav1d.txt"
+    cp ${w.SDL2.src}/LICENSE.txt "$out/sdl2-compat.txt"
+    cp ${sdl3.src}/LICENSE.txt "$out/SDL3.txt"
+    mkdir "$out/HIDAPI"
+    cp ${sdl3.src}/src/hidapi/LICENSE*.txt "$out/HIDAPI/"
+    cp ${pkgs.dejavu_fonts.full-ttf.src}/LICENSE "$out/DejaVu.txt"
+    cp ${w.windows.mcfgthreads.src}/LICENSE.TXT "$out/MCF-Gthread.txt"
+    cp ${w.windows.mcfgthreads.src}/licenses/*.txt "$out/"
+    tar xOf ${sdl2Ttf.src} --wildcards 'SDL2_ttf-*/LICENSE.txt' > "$out/SDL2_ttf.txt"
+    tar xOf ${sdl2Ttf.src} --wildcards '*/external/freetype/docs/FTL.TXT' > "$out/FreeType.txt"
+    tar xOf ${opus.src} --wildcards 'opus-*/COPYING' > "$out/Opus.txt"
+    tar xOf ${w.windows.pthreads.src} --wildcards '*/COPYING.MinGW-w64-runtime/*.txt' '*/COPYING.MinGW-w64/*.txt' '*/winpthreads/COPYING' > "$out/MinGW-w64.txt"
+    for notice in "$out"/* "$out"/HIDAPI/*; do test -s "$notice"; done
+  '';
   dlls = lib.concatMapStringsSep " " (p: "${lib.getLib p}/bin ${p}/bin ${lib.getDev p}/bin") dllPaths;
 in
 {
@@ -134,6 +161,7 @@ in
     opus
     sdl3
     libraries
+    notices
     teleport
     setEnv
     w
@@ -179,9 +207,10 @@ in
           queue="$next"
         done
         install -m644 ${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf $root/DejaVuSans.ttf
+        cp -r ${notices} "$root/licenses"
         install -m644 ${../packaging/windows/README.txt} $root/README.txt
         # Missing non-system dependencies otherwise look like Windows DLLs.
-        for required in SDL2.dll SDL2_ttf.dll SDL3.dll libdav1d.dll libopus-*.dll avcodec-*.dll avutil-*.dll swscale-*.dll libmcfgthread-*.dll; do
+        for required in SDL2.dll SDL2_ttf.dll SDL3.dll libdav1d.dll libx264-*.dll libopus-*.dll avcodec-*.dll avutil-*.dll swscale-*.dll libmcfgthread-*.dll; do
           test -s "$root"/$required || { echo "Missing Windows dependency $required" >&2; exit 1; }
         done
         ${w.stdenv.cc.targetPrefix}strip $root/*.exe $root/*.dll
