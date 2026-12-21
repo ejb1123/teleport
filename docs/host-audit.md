@@ -16,8 +16,10 @@ teleport host-admin --identity-dir /run/teleport/host status |
   python3 tools/host-audit.py --status
 ```
 
-Check whether pairing is open, Linux login is available and the Teleport
-password requires U2F. A missing flag displays as **Unknown**. Review the
+Check whether a code is open, Linux system login is available and the
+Teleport account requires U2F. Review **Host settings → Quick Support**
+for the permissions selected when issuing a support code. A support guest
+needs live approval even when another guest device is trusted. A missing flag displays as **Unknown**. Review the
 number of pending approvals, active sessions and trusted guest devices.
 The control holder is shown by role. The grants table counts how many live
 guests, enrolled guest devices and open invites allow each capability.
@@ -102,7 +104,7 @@ only when the issuer obtains the machine owner's consent.
 The issuer must handle identity verification, group mapping, deprovisioning
 and identity audit records. The dashboard cannot verify an SSO identity from
 a session name or determine which issuer keys the host trusts. It adds no
-OIDC, SAML or SCIM endpoints. Review pairing, password and Linux login paths
-separately since enabling tickets leaves those paths available.
+OIDC, SAML or SCIM endpoints. Review remembered devices, Quick Support, legacy CLI codes and Linux
+system login separately. Enabling tickets leaves those paths available.
 
 Run the offline fixture tests with `python3 tools/test_host_audit.py`.

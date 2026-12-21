@@ -29,6 +29,8 @@ pub const HANDOVER: Duration = Duration::from_secs(3);
 /// Session policy (host options, NixOS module).
 #[derive(Clone, Debug)]
 pub struct Policy {
+    /// Channels that can be granted for this host's Quick Support codes.
+    pub support_channels: crate::access::SupportPermissions,
     pub max_sessions: usize,
     /// When the last owner session leaves, disconnect the guests.
     pub kick_guests_with_owner: bool,
@@ -46,6 +48,7 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
+            support_channels: Default::default(),
             max_sessions: MAX_SESSIONS,
             kick_guests_with_owner: true,
             lock_on_last_disconnect: false,
@@ -305,6 +308,8 @@ impl Arbiter {
 /// A connected session as the host's settings window and `host-admin` list it.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SessionSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support: Option<crate::access::SupportPermissions>,
     pub id: SessionId,
     pub name: String,
     /// Managed device id (revoke or change it); none for the host pairing
@@ -323,6 +328,8 @@ pub struct SessionSummary {
 /// A guest waiting for approval.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ApprovalSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support: Option<crate::access::SupportPermissions>,
     pub id: SessionId,
     pub name: String,
     pub device: Option<String>,
@@ -413,6 +420,7 @@ impl Hub {
         id: SessionId,
         name: &str,
         device: Option<String>,
+        support: Option<crate::access::SupportPermissions>,
     ) -> Option<oneshot::Receiver<bool>> {
         let (sender, receiver) = oneshot::channel();
         let mut state = self.lock();
@@ -428,6 +436,7 @@ impl Hub {
             id,
             Pending {
                 summary: ApprovalSummary {
+                    support,
                     id,
                     name: name.into(),
                     device,
@@ -550,9 +559,10 @@ pub async fn await_approval(
     id: SessionId,
     name: &str,
     device: Option<String>,
+    support: Option<crate::access::SupportPermissions>,
     gone: impl std::future::Future<Output = ()>,
 ) -> Approval {
-    let Some(receiver) = hub.request(id, name, device) else {
+    let Some(receiver) = hub.request(id, name, device, support) else {
         tracing::warn!(
             session = id,
             "too many guests waiting for approval; refused"
@@ -862,7 +872,7 @@ mod tests {
         let waiting = {
             let hub = hub.clone();
             tokio::spawn(async move {
-                await_approval(&hub, id, "Guest", None, std::future::pending()).await
+                await_approval(&hub, id, "Guest", None, None, std::future::pending()).await
             })
         };
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -877,7 +887,7 @@ mod tests {
         let waiting = {
             let hub = hub.clone();
             tokio::spawn(async move {
-                await_approval(&hub, id, "Guest", None, std::future::pending()).await
+                await_approval(&hub, id, "Guest", None, None, std::future::pending()).await
             })
         };
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -886,7 +896,7 @@ mod tests {
         // Timed out: denied and withdrawn.
         let id = hub.next_id();
         assert_eq!(
-            await_approval(&hub, id, "Guest", None, std::future::pending()).await,
+            await_approval(&hub, id, "Guest", None, None, std::future::pending()).await,
             Approval::TimedOut
         );
         assert!(hub.approvals().is_empty());
@@ -894,7 +904,7 @@ mod tests {
         // The guest left while waiting.
         let id = hub.next_id();
         assert_eq!(
-            await_approval(&hub, id, "Guest", None, async {}).await,
+            await_approval(&hub, id, "Guest", None, None, async {}).await,
             Approval::Gone
         );
         assert!(hub.approvals().is_empty());
@@ -904,17 +914,24 @@ mod tests {
     async fn guests_cannot_flood_the_approval_prompt() {
         let hub = Hub::new(Policy::default());
         // One pending request per device: the newer replaces (denies) the older.
-        let first = hub.request(1, "Mallory", Some("device".into())).unwrap();
-        let second = hub.request(2, "Mallory", Some("device".into())).unwrap();
+        let first = hub
+            .request(1, "Mallory", Some("device".into()), None)
+            .unwrap();
+        let second = hub
+            .request(2, "Mallory", Some("device".into()), None)
+            .unwrap();
         assert!(first.await.is_err());
         assert_eq!(hub.approvals().len(), 1);
         // A cap on everyone waiting.
         let mut held = vec![second];
         for id in 3..(2 + MAX_PENDING as u64) {
-            held.push(hub.request(id, "Guest", Some(format!("d{id}"))).unwrap());
+            held.push(
+                hub.request(id, "Guest", Some(format!("d{id}")), None)
+                    .unwrap(),
+            );
         }
         assert_eq!(hub.approvals().len(), MAX_PENDING);
-        assert!(hub.request(99, "Guest", Some("d99".into())).is_none());
+        assert!(hub.request(99, "Guest", Some("d99".into()), None).is_none());
         // Blocks expire.
         hub.block("device", Duration::from_millis(50));
         assert!(hub.blocked("device") && !hub.blocked("other"));

@@ -37,7 +37,7 @@ fn events_follow_the_session_and_the_host_exits_after_it() {
     let mut host = teleport()
         .args(["host", "--source", "test", "--encoder", "software"])
         .args(["--listen", &address, "--width", "640"])
-        .arg("--identity-dir")
+        .args(["--export-legacy-pairing", "--identity-dir"])
         .arg(temp.path().join("identity"))
         .arg("--events-file")
         .arg(&events_file)

@@ -338,6 +338,7 @@ impl Launcher {
     }
     fn choose(&mut self, index: usize) {
         self.mode = AuthMode::Teleport;
+        self.remember_device = true;
         self.username.clear();
         self.secret.zeroize();
         let profile = &self.profiles[index];
@@ -798,38 +799,54 @@ impl Launcher {
             }
             Page::Auth => {
                 let mut reset = focus;
-                let more = matches!(self.mode, AuthMode::Linux | AuthMode::Code);
-                let modes = if more {
-                    [
-                        (AuthMode::Linux, "Linux login"),
-                        (AuthMode::Code, "Pair device"),
-                        (AuthMode::Teleport, "Back"),
-                    ]
+                let advanced = self.mode == AuthMode::System;
+                let mut next = None;
+                if advanced {
+                    text(ui, 24., y + 98., "System login", 18., ink);
                 } else {
-                    [
+                    let step = (w - 174.) / 2.;
+                    for (i, (mode, label)) in [
                         (AuthMode::Teleport, "Teleport account"),
                         (AuthMode::Support, "Quick Support"),
-                        (AuthMode::Linux, "More options"),
                     ]
-                };
-                for (i, (mode, label)) in modes.iter().enumerate() {
-                    let step = (w - 40.) / 3.;
-                    if button(
-                        ui,
-                        rect(24. + i as f32 * step, y + 80., step - 8., 36.),
-                        label,
-                        self.mode == *mode,
-                    )
-                    .clicked()
-                        && !busy
+                    .into_iter()
+                    .enumerate()
                     {
-                        self.mode = *mode;
-                        self.secret.zeroize();
-                        reset = true;
-                        self.status.clear();
+                        if button(
+                            ui,
+                            rect(24. + i as f32 * step, y + 80., step - 8., 36.),
+                            label,
+                            self.mode == mode,
+                        )
+                        .clicked()
+                        {
+                            next = Some(mode);
+                        }
                     }
                 }
-                let account = matches!(self.mode, AuthMode::Linux | AuthMode::Teleport);
+                if ui
+                    .place(
+                        rect(w - 150., y + 80., 126., 36.),
+                        Button::new(if advanced { "Back" } else { "Advanced" }).frame(false),
+                    )
+                    .clicked()
+                {
+                    next = Some(if advanced {
+                        AuthMode::Teleport
+                    } else {
+                        AuthMode::System
+                    });
+                }
+                if let Some(mode) = next {
+                    if self.mode != mode {
+                        self.secret.zeroize();
+                        self.username.clear();
+                    }
+                    self.mode = mode;
+                    reset = true;
+                    self.status.clear();
+                }
+                let account = self.mode != AuthMode::Support;
                 if account {
                     field(
                         ui,
@@ -845,18 +862,13 @@ impl Launcher {
                         ui,
                         24.,
                         y + 176.,
-                        if self.mode == AuthMode::Support {
-                            "Enter the host’s one-time code. The host must approve access."
-                        } else {
-                            "Enter the six-digit code shown by the host."
-                        },
+                        "Enter the host’s one-time code. The host must approve access.",
                         15.,
                         muted(ui),
                     );
                 }
                 let label = match self.mode {
                     AuthMode::Support => "Quick Support code",
-                    AuthMode::Code => "Pairing code",
                     _ => "Password",
                 };
                 field(
@@ -868,19 +880,27 @@ impl Launcher {
                     account,
                     reset && !account,
                 );
+                if self.mode == AuthMode::Teleport {
+                    ui.place(
+                        rect(w - 216., y + 200., 192., 32.),
+                        egui::Checkbox::new(&mut self.remember_device, "Remember this device"),
+                    );
+                }
                 (
                     if busy { "Please wait…" } else { "Continue" },
                     295.,
                     match self.mode {
                         AuthMode::Support => {
-                            "One guest session with keyboard and mouse. No saved access."
+                            "The host chooses view-only or remote control for this session. No access is saved."
                         }
-                        AuthMode::Code => "Only pair your own devices. This saves owner access.",
+                        AuthMode::Teleport if self.remember_device => {
+                            "Next time, connect without signing in. Your password is never saved."
+                        }
                         AuthMode::Teleport => {
-                            "Use this host’s Teleport account. Saves device access, never your password."
+                            "Sign in for this session only. No new device access is saved."
                         }
-                        AuthMode::Linux => {
-                            "One session using the host’s Linux account. No saved access."
+                        AuthMode::System => {
+                            "Use the host’s Linux username and password for one session."
                         }
                     },
                 )
@@ -908,7 +928,7 @@ impl Launcher {
                     Err(e) => self.status = format!("Could not add desktop: {e}"),
                 },
                 Page::Auth => {
-                    if matches!(self.mode, AuthMode::Code | AuthMode::Support) {
+                    if self.mode == AuthMode::Support {
                         let mut code = String::new();
                         append_code(&mut code, &self.secret);
                         self.secret.zeroize();
@@ -1220,13 +1240,19 @@ mod tests {
         app.submit().unwrap();
         assert!(app.page == Page::Auth);
         assert!(app.mode == AuthMode::Teleport);
+        assert!(app.remember_device);
+        click(&ctx, &mut app, 500., 216.);
+        assert!(!app.remember_device);
         click(&ctx, &mut app, 320., 98.);
         assert!(app.mode == AuthMode::Support);
-        click(&ctx, &mut app, 540., 98.);
-        click(&ctx, &mut app, 320., 98.);
-        assert!(app.mode == AuthMode::Code);
         frame(&ctx, &mut app, vec![egui::Event::Text("123456".into())]);
         assert_eq!(app.secret.as_str(), "123456");
+        click(&ctx, &mut app, 540., 98.);
+        assert!(app.mode == AuthMode::System);
+        assert!(app.secret.is_empty());
+        click(&ctx, &mut app, 540., 98.);
+        assert!(app.mode == AuthMode::Teleport);
+        assert!(!app.remember_device);
         click(&ctx, &mut app, 552., 313.);
         assert!(app.secret.is_empty());
         click(&ctx, &mut app, 600., 97.);

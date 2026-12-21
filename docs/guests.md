@@ -4,18 +4,20 @@ Several clients can watch and play on one host at once, for example friends
 joining a game with their own controllers (parsec-comparison G15 and G16).
 Each session is an **owner** or a **guest**:
 
-- **Owners** are the host's own devices: paired with a code, logged in with
-  the Teleport password or the Linux account, or holding the host's
-  `pairing.json`. They have full control and never wait for approval. A host
-  with one owner connected behaves as before.
-- **Guests** are devices enrolled through an **invite**. They get only what
-  the owner granted, need a live approval each time they connect, and can be
-  changed or revoked at any time.
+- **Owners** sign in with the host's Teleport account or use
+  **Advanced → System login** on a PAM-enabled Linux host. Existing owner
+  credentials and legacy Linux owner codes also work. Owners never wait
+  for guest approval.
+- **Quick Support** gives a helper one approved guest session. Choose
+  keyboard and mouse, text clipboard and host audio permissions before
+  creating the code. See [Quick Support](access.md#quick-support).
+- **Invited guests** enroll a device with the permissions the owner selected.
+  The owner can change or revoke those permissions later. By default the
+  guest waits for approval each time.
 
-There is no account and no "connect without approval" mode. The owner may
-mark a single guest device **trusted**; a trusted guest then skips approval,
-but only while an owner session is connected (unless the host keeps guests
-without an owner, see [policy](#session-policy)).
+A guest needs no Teleport account. An owner can mark an invited device
+**trusted** to skip approval while an owner is connected. For exceptions,
+see [session policy](#session-policy). Quick Support always needs live approval.
 
 ## Share one window on Linux
 
@@ -58,8 +60,9 @@ teleport pair HOST:4443 --relay moqt://relay.example:4444 \
   --relay-fingerprint <relay fp> --relay-key <key>   # through the relay
 ```
 
-and then connects like any client (`teleport client`, or the launcher). The
-client logs "waiting for the host" until it is approved.
+After enrollment, choose the saved desktop in the launcher or run
+`teleport client HOST:4443`. For a relay connection, include the same relay
+options. The client logs "waiting for the host" until it is approved.
 
 ### What an invite exchange proves
 
@@ -88,9 +91,12 @@ several uses), so prompts never show text a guest chose.
 
 ## Permissions
 
+These permissions apply to invited devices. Quick Support has separate
+per-session controls and never grants gamepad or microphone access.
+
 | Permission | What it allows |
 | --- | --- |
-| view | Watch video and hear audio (always) |
+| view | Watch video and hear the host audio stream when available |
 | gamepad | Its own virtual pads: a block of four host pad slots, separate from everyone else's |
 | keyboard-mouse | Keyboard and mouse, while it holds control (one session at a time) |
 | clipboard | Explicit clipboard transfer, on hosts started with `--clipboard` |
@@ -260,9 +266,9 @@ request. Revoking a device while it waits keeps it out.
 - A new connection with the credential of a running session is that
   device reconnecting (the old connection may not have timed out yet): it
   replaces the old session, and when that was the only one the stream
-  starts afresh for it. Devices that share one credential (copies of the
-  host's `pairing.json`) therefore cannot be connected at the same time;
-  give each device its own (pairing code or password login).
+  starts afresh for it. Devices sharing one legacy host credential cannot
+  connect at the same time. Sign in separately on each device using **Teleport account** with
+  **Remember this device** checked.
 - Clients from before shared sessions can join as viewers but get no
   access updates; clients that cannot strip frame-timing headers are
   refused from a stream that has them.

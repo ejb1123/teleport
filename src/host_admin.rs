@@ -1,4 +1,5 @@
 //! Private, same-user host control. Never exposed over TCP.
+use crate::access::SupportPermissions;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -25,8 +26,22 @@ pub struct Options {
 #[derive(Subcommand)]
 pub enum AdminCommand {
     Status,
+    #[command(hide = true)]
     OpenPairing,
-    OpenSupport,
+    /// Create a one-session guest code requiring live approval.
+    OpenSupport {
+        /// Disable keyboard and mouse control.
+        #[arg(long)]
+        view_only: bool,
+        /// Allow explicit text transfers on a host started with --clipboard.
+        #[arg(long)]
+        clipboard: bool,
+        /// Share desktop sound from the configured --audio-source.
+        #[arg(long)]
+        audio: bool,
+    },
+    /// Close the active Quick Support code.
+    #[command(name = "close-support", alias = "close-pairing")]
     ClosePairing,
     SetPassword {
         username: String,
@@ -94,6 +109,11 @@ pub enum Request {
     Status,
     OpenPairing,
     OpenSupport,
+    OpenSupportWith {
+        keyboard_mouse: bool,
+        clipboard: bool,
+        audio: bool,
+    },
     ClosePairing,
     SetPassword {
         username: String,
@@ -152,6 +172,12 @@ pub struct Response {
     #[serde(default)]
     pub system_login: bool,
     pub devices: Vec<Device>,
+    #[serde(default)]
+    pub input_available: bool,
+    #[serde(default)]
+    pub clipboard_available: bool,
+    #[serde(default)]
+    pub audio_available: bool,
     pub pairing_open: bool,
     pub code: Option<String>,
     /// With a relay: the pairing link (rendezvous and code; as secret as the code).
@@ -193,7 +219,20 @@ pub fn default_directory() -> Result<PathBuf> {
 pub fn run(options: Options) -> Result<()> {
     let mut request = match options.command {
         AdminCommand::Status => Request::Status,
-        AdminCommand::OpenSupport => Request::OpenSupport,
+        AdminCommand::OpenSupport {
+            view_only: false,
+            clipboard: false,
+            audio: false,
+        } => Request::OpenSupport,
+        AdminCommand::OpenSupport {
+            view_only,
+            clipboard,
+            audio,
+        } => Request::OpenSupportWith {
+            keyboard_mouse: !view_only,
+            clipboard,
+            audio,
+        },
         AdminCommand::OpenPairing => Request::OpenPairing,
         AdminCommand::ClosePairing => Request::ClosePairing,
         AdminCommand::SetPassword { username } => {
@@ -338,7 +377,7 @@ pub fn call(directory: &Path, request: &Request) -> Result<Response> {
 
 #[derive(Clone)]
 struct Code {
-    support: bool,
+    support: Option<SupportPermissions>,
     value: String,
     deadline: tokio::time::Instant,
     attempts: u8,
@@ -441,9 +480,12 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Rewind<S> {
 
 impl Control {
     pub async fn open_pairing(self: &Arc<Self>) -> Result<OpenedPairing> {
-        self.open_code(false).await
+        self.open_code(None).await
     }
-    async fn open_code(self: &Arc<Self>, support: bool) -> Result<OpenedPairing> {
+    async fn open_code(
+        self: &Arc<Self>,
+        support: Option<SupportPermissions>,
+    ) -> Result<OpenedPairing> {
         let mut network = self.network.lock().await;
         self.bind(&mut network).await?;
         let value = format!("{:06}", rand::random_range(0..1_000_000u32));
@@ -452,7 +494,9 @@ impl Control {
         let generation = self.epoch.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         // A new code always replaces the previous rendezvous.
         network.rendezvous = None;
-        let relay_link = if !support && let Some(endpoint) = &self.relay {
+        let relay_link = if support.is_none()
+            && let Some(endpoint) = &self.relay
+        {
             let invite = crate::relay_enroll::Invite::new(&value)?;
             let task = tokio::spawn(self.clone().rendezvous(
                 endpoint.clone(),
@@ -599,7 +643,7 @@ impl Control {
             inner: stream,
         };
         match &magic {
-            b"TPAUTH01" if !pairing_only => {
+            b"TPAUTH01" | b"TPAUTH02" if !pairing_only => {
                 crate::access::handle(stream, source, self.access.clone()).await
             }
             b"TPSYS001" if !pairing_only => {
@@ -627,7 +671,10 @@ impl Control {
                         code.attempts > 0 && code.deadline > tokio::time::Instant::now(),
                         "pairing expired"
                     );
-                    ensure!(code.support == (&magic == b"TPHELP01"), "wrong code type");
+                    ensure!(
+                        code.support.is_some() == (&magic == b"TPHELP01"),
+                        "wrong code type"
+                    );
                     code.attempts -= 1;
                     code.clone()
                 };
@@ -710,16 +757,46 @@ impl Control {
             Request::TakeControl => self.hub.command(Command::TakeControl)?,
             Request::ReleaseControl => self.hub.command(Command::ReleaseControl)?,
             Request::Status => (),
-            Request::OpenPairing | Request::OpenSupport => {
+            Request::OpenPairing | Request::OpenSupport | Request::OpenSupportWith { .. } => {
                 // A pairing code enrolls an owner device; guests watch the
                 // screen it would be shown on.
                 ensure!(
                     !self.hub.guest_connected(),
                     "a guest is connected and could read the pairing code off the screen; disconnect guests before pairing"
                 );
-                let opened = self
-                    .open_code(matches!(request, Request::OpenSupport))
-                    .await?;
+                let available = self.hub.policy.support_channels;
+                let grant = match request {
+                    Request::OpenPairing => None,
+                    Request::OpenSupport => Some(SupportPermissions {
+                        keyboard_mouse: available.keyboard_mouse,
+                        ..Default::default()
+                    }),
+                    Request::OpenSupportWith {
+                        keyboard_mouse,
+                        clipboard,
+                        audio,
+                    } => {
+                        ensure!(
+                            !keyboard_mouse || available.keyboard_mouse,
+                            "host is view-only"
+                        );
+                        ensure!(
+                            !clipboard || available.clipboard,
+                            "start host with --clipboard to allow text transfers"
+                        );
+                        ensure!(
+                            !audio || available.audio,
+                            "start host with --audio-source to allow desktop audio"
+                        );
+                        Some(SupportPermissions {
+                            keyboard_mouse,
+                            clipboard,
+                            audio,
+                        })
+                    }
+                    _ => unreachable!(),
+                };
+                let opened = self.open_code(grant).await?;
                 code = Some(opened.code);
                 relay_pairing = opened.relay_link;
             }
@@ -784,6 +861,9 @@ impl Control {
                     guest: d.guest,
                 })
                 .collect(),
+            input_available: self.hub.policy.support_channels.keyboard_mouse,
+            clipboard_available: self.hub.policy.support_channels.clipboard,
+            audio_available: self.hub.policy.support_channels.audio,
             pairing_open: self.network.lock().await.code.as_ref().is_some_and(|c| {
                 c.deadline > tokio::time::Instant::now()
                     && c.attempts > 0
@@ -973,6 +1053,42 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+    #[test]
+    fn quick_support_admin_help_and_legacy_aliases() {
+        use clap::{CommandFactory, Parser};
+        let mut command = crate::Cli::command();
+        let help = command
+            .find_subcommand_mut("host-admin")
+            .unwrap()
+            .render_help()
+            .to_string();
+        assert!(help.contains("open-support") && help.contains("close-support"));
+        assert!(!help.contains("open-pairing") && !help.contains("close-pairing"));
+        for action in ["close-support", "close-pairing", "open-pairing"] {
+            crate::Cli::try_parse_from(["teleport", "host-admin", action]).unwrap();
+        }
+        let cli = crate::Cli::try_parse_from([
+            "teleport",
+            "host-admin",
+            "open-support",
+            "--view-only",
+            "--clipboard",
+            "--audio",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(crate::Command::HostAdmin(Options {
+                command: AdminCommand::OpenSupport {
+                    view_only: true,
+                    clipboard: true,
+                    audio: true
+                },
+                ..
+            }))
+        ));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn quick_support_is_one_guest_lease_and_never_pairs_an_owner() -> Result<()> {
         let directory = tempfile::tempdir()?;
@@ -989,6 +1105,18 @@ mod tests {
         drop(reservation);
         let (_service, control) = start(directory.path(), address, pairing, access.clone()).await?;
         let address = address.to_string();
+        for (clipboard, audio) in [(true, false), (false, true)] {
+            assert!(
+                control
+                    .request(Request::OpenSupportWith {
+                        keyboard_mouse: false,
+                        clipboard,
+                        audio
+                    })
+                    .await
+                    .is_err()
+            );
+        }
         let code = control.request(Request::OpenSupport).await?.code.unwrap();
         assert!(crate::pairing::pair(&address, &code).await.is_err());
         let guest = crate::pairing::quick_support(&address, &code).await?;
@@ -1000,6 +1128,8 @@ mod tests {
         let lease = access.begin_session(&guest.token)?;
         let role = lease.access().unwrap();
         assert!(!role.is_owner() && !role.preapproved && !role.trusted);
+        assert_eq!(role.support, Some(SupportPermissions::default()));
+        assert!(!role.desktop_audio());
         assert!(role.permissions.keyboard_mouse);
         assert!(
             !role.permissions.clipboard
@@ -1016,6 +1146,80 @@ mod tests {
                 .await
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quick_support_grants_stay_with_their_code() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
+        let pairing = crate::protocol::Pairing {
+            token: "a".repeat(64),
+            fingerprint: "b".repeat(64),
+            device_key: None,
+        };
+        let access = crate::access::ServerState::open(directory.path(), pairing.clone())?;
+        access.set_ticket_issuers(vec![], true)?;
+        let address = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
+        let hub = crate::guests::Hub::new(crate::guests::Policy {
+            support_channels: SupportPermissions {
+                keyboard_mouse: true,
+                clipboard: true,
+                audio: true,
+            },
+            ..Default::default()
+        });
+        let (_service, control) = start_with_system(
+            directory.path(),
+            address,
+            pairing,
+            access.clone(),
+            None,
+            None,
+            hub,
+        )
+        .await?;
+        let address = address.to_string();
+        let mut guests = Vec::new();
+        for (keyboard_mouse, clipboard, audio) in [
+            (false, true, false),
+            (true, false, true),
+            (false, false, false),
+        ] {
+            let response = control
+                .request(Request::OpenSupportWith {
+                    keyboard_mouse,
+                    clipboard,
+                    audio,
+                })
+                .await?;
+            assert!(
+                response.input_available
+                    && response.clipboard_available
+                    && response.audio_available
+            );
+            let guest = crate::pairing::quick_support(&address, &response.code.unwrap()).await?;
+            guests.push((
+                guest,
+                SupportPermissions {
+                    keyboard_mouse,
+                    clipboard,
+                    audio,
+                },
+            ));
+        }
+        // Redeem after several other codes have replaced the active code.
+        for (guest, grant) in guests {
+            let lease = access.begin_session(&guest.token)?;
+            let role = lease.access().unwrap();
+            assert_eq!(role.support, Some(grant));
+            assert!(!role.is_owner() && !role.trusted && !role.preapproved);
+            assert_eq!(role.desktop_audio(), grant.audio);
+            assert_eq!(role.permissions.keyboard_mouse, grant.keyboard_mouse);
+            assert_eq!(role.permissions.clipboard, grant.clipboard);
+            assert!(!role.permissions.gamepad && !role.permissions.microphone);
+        }
+        assert!(access.status().devices.is_empty());
         Ok(())
     }
 

@@ -73,6 +73,7 @@ impl Drop for Access {
 }
 
 impl Access {
+    /// Check once at admission. Single-use credentials are consumed here.
     pub fn authorized(&self, path: &str) -> bool {
         let Some(value) = path.strip_prefix("/teleport/") else {
             return false;
@@ -81,7 +82,7 @@ impl Access {
             Gate::Code { token, .. } => {
                 !token.is_empty() && bool::from(value.as_bytes().ct_eq(token.as_bytes()))
             }
-            Gate::Password { state, .. } => state.password_device(value),
+            Gate::Password { state, .. } => state.accept_password_login(value),
         }
     }
 }
@@ -254,10 +255,10 @@ mod tests {
         let saved = login?;
         drop(state);
         let state = access::ServerState::open(&dir, pairing.clone())?;
-        assert!(state.password_device(&saved.token));
-        assert!(!state.password_device(&pairing.token));
+        assert!(state.accept_password_login(&saved.token));
+        assert!(!state.accept_password_login(&pairing.token));
         state.disable_password()?;
-        assert!(!state.password_device(&saved.token));
+        assert!(!state.accept_password_login(&saved.token));
         identity::private_file(&dir.join("access.json"))?;
         Ok(())
     }
@@ -308,6 +309,10 @@ mod tests {
                 .await
                 .is_err()
         );
+        let once = access::login_once(&address, "studio", &password, "client").await?;
+        let once_path = format!("/teleport/{}", once.token);
+        assert!(access.authorized(&once_path));
+        assert!(!access.authorized(&once_path));
         let saved = access::login(&address, "studio", &password, "client").await?;
         assert_eq!(saved.fingerprint, paired.fingerprint);
         assert!(saved.device_key.is_some());

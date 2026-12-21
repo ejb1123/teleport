@@ -129,7 +129,8 @@ until grep -q "RELAY FINGERPRINT" "$DIR/relay.log"; do
 done
 FP=$(sed -n 's/^RELAY FINGERPRINT //p' "$DIR/relay.log")
 nsenter -t $HOST -n env TELEPORT_TEST_PATTERN=ball "$TELEPORT" host --source test --encoder software \
-    --listen 0.0.0.0:4443 --width 640 --fps 30 --bitrate 2000 --identity-dir "$DIR/identity" \
+    --listen 0.0.0.0:4443 --width 640 --fps 30 --bitrate 2000 \
+    --export-legacy-pairing --identity-dir "$DIR/identity" \
     --relay moqt://192.0.2.10:4444 --relay-fingerprint "$FP" --relay-key {key} {host_args} \
     >"$DIR/host.log" 2>&1 &
 pids="$pids $!"

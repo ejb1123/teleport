@@ -346,11 +346,11 @@ fn wait_authentication_form(connection: &RustConnection, window: u32) {
     }
 }
 
-/// Exercise the actual launcher fields and pairing button without a copied file.
+/// A one-session account sign-in must leave no reusable device on either end.
 #[test]
 #[ignore = "requires Xvfb, TCP/UDP and GStreamer runtime plugins"]
-fn native_launcher_pairs_with_code_and_connects_saved_host() {
-    launcher_authentication(LauncherAuthentication::Pairing);
+fn native_launcher_unchecked_remember_device_signs_in_once() {
+    launcher_authentication(LauncherAuthentication::Once);
 }
 
 #[test]
@@ -362,13 +362,19 @@ fn native_launcher_password_login_and_saved_identity_alias() {
 #[test]
 #[ignore = "requires Xvfb, TCP/UDP and GStreamer runtime plugins"]
 fn native_launcher_quick_support_requires_approval_and_leaves_no_credentials() {
-    launcher_authentication(LauncherAuthentication::Support);
+    launcher_authentication(LauncherAuthentication::Support { view_only: false });
+}
+
+#[test]
+#[ignore = "requires Xvfb, TCP/UDP and GStreamer runtime plugins"]
+fn native_launcher_quick_support_respects_view_only() {
+    launcher_authentication(LauncherAuthentication::Support { view_only: true });
 }
 
 enum LauncherAuthentication {
-    Pairing,
+    Once,
     Password,
-    Support,
+    Support { view_only: bool },
 }
 
 /// No user SDL flags: a Wayland session with XWayland must have a CPU-only
@@ -438,8 +444,9 @@ fn local_windows_start_without_gpu_or_sdl_workarounds() {
 
 fn launcher_authentication(mode: LauncherAuthentication) {
     use std::os::unix::fs::PermissionsExt;
-    let password_mode = matches!(mode, LauncherAuthentication::Password);
-    let support_mode = matches!(mode, LauncherAuthentication::Support);
+    let remember = matches!(mode, LauncherAuthentication::Password);
+    let support_mode = matches!(mode, LauncherAuthentication::Support { .. });
+    let view_only = matches!(mode, LauncherAuthentication::Support { view_only: true });
     // A pathname Unix socket must fit sockaddr_un even inside a deeply nested
     // Nix development shell's TMPDIR.
     let temp = tempfile::tempdir_in("/tmp").unwrap();
@@ -482,31 +489,20 @@ fn launcher_authentication(mode: LauncherAuthentication) {
                 "640",
                 "--fps",
                 "30",
-                "--pair",
                 "--listen",
                 &address,
                 "--identity-dir",
             ])
             .arg(&identity)
-            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    let stdout = host.0.stdout.take().unwrap();
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-        {
-            if let Some(rest) = line.strip_prefix("Pairing code: ") {
-                let _ = sender.send(rest.split_whitespace().next().unwrap().to_owned());
-            }
-        }
-    });
-    let code = receiver
-        .recv_timeout(Duration::from_secs(15))
-        .expect("host did not display a code");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !identity.join("admin.sock").exists() {
+        assert!(host.0.try_wait().unwrap().is_none(), "test host exited");
+        assert!(Instant::now() < deadline, "host admin socket unavailable");
+        std::thread::sleep(Duration::from_millis(30));
+    }
     const PASSWORD: &str = "Work test passphrase 2468";
     let admin = |request: serde_json::Value| {
         use std::io::{Read, Write};
@@ -530,18 +526,19 @@ fn launcher_authentication(mode: LauncherAuthentication) {
         assert!(response["error"].is_null(), "host admin request failed");
         response
     };
-    if password_mode {
+    if !support_mode {
         admin(serde_json::json!({"SetPassword": {"username": "work", "password": PASSWORD}}));
     }
     let sessions = || admin(serde_json::json!("Sessions"));
     let code = if support_mode {
-        // Replace the startup owner code with a one-time guest code.
-        admin(serde_json::json!("OpenSupport"))["code"]
-            .as_str()
-            .unwrap()
-            .to_owned()
+        let request = if view_only {
+            serde_json::json!({"OpenSupportWith": {"keyboard_mouse": false, "clipboard": false, "audio": false}})
+        } else {
+            serde_json::json!("OpenSupport")
+        };
+        admin(request)["code"].as_str().unwrap().to_owned()
     } else {
-        code
+        String::new()
     };
     let mut launcher = Process(
         teleport(&display_name)
@@ -614,26 +611,10 @@ fn launcher_authentication(mode: LauncherAuthentication) {
         wait_blue(&connection, window, x, 86, "selected sign-in mode");
     };
     let sign_in = || {
-        if password_mode {
-            select_mode(110);
-        } else if support_mode {
+        if support_mode {
             select_mode(320);
         } else {
-            // Teleport account and Linux login both highlight the left tab.
-            // Start from Quick Support so a blue left tab proves that More
-            // options has painted before we click the new middle button.
-            select_mode(320);
-            click(&connection, root, window, 540, 98);
-            wait_blue(
-                &connection,
-                window,
-                110,
-                86,
-                "Linux login under More options",
-            );
-            select_mode(320);
-        }
-        if password_mode {
+            select_mode(110);
             wait_field_focus(&connection, window, 175);
             type_ascii(&connection, root, window, "work");
             click(&connection, root, window, 300, 250);
@@ -643,8 +624,21 @@ fn launcher_authentication(mode: LauncherAuthentication) {
             &connection,
             root,
             window,
-            if password_mode { PASSWORD } else { &code },
+            if support_mode { &code } else { PASSWORD },
         );
+        if !support_mode && !remember {
+            click(&connection, root, window, 500, 216);
+            // Let egui process the checkbox click before moving the pointer
+            // to Continue. The password field loses its blue focus border.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while rendered_pixel(&connection, window, 24, 250, 0x2463e8) {
+                assert!(
+                    Instant::now() < deadline,
+                    "checkbox click did not take focus"
+                );
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
         click(&connection, root, window, 220, 315);
     };
     sign_in();
@@ -664,7 +658,7 @@ fn launcher_authentication(mode: LauncherAuthentication) {
         assert_eq!(status["approvals"], serde_json::json!([]));
         assert_eq!(status["pairing_open"], false);
     }
-    if password_mode {
+    if remember {
         // Rejecting first contact never writes a pin or returned credential.
         click(&connection, root, window, 550, 375);
         std::thread::sleep(Duration::from_millis(100));
@@ -691,12 +685,15 @@ fn launcher_authentication(mode: LauncherAuthentication) {
             if !approvals.is_empty() {
                 assert_eq!(approvals.len(), 1);
                 assert_eq!(approvals[0]["name"], "Quick Support");
+                assert_eq!(approvals[0]["support"]["keyboard_mouse"], !view_only);
                 break approvals[0]["id"].as_u64().unwrap();
             }
             assert!(Instant::now() < deadline, "no guest approval request");
             std::thread::sleep(Duration::from_millis(30));
         };
         admin(serde_json::json!({"AnswerGuest": {"id": approval, "allow": true}}));
+        serde_json::Value::Null
+    } else if !remember {
         serde_json::Value::Null
     } else {
         let profiles: serde_json::Value = loop {
@@ -725,11 +722,10 @@ fn launcher_authentication(mode: LauncherAuthentication) {
         }
         let saved_pairing: serde_json::Value =
             serde_json::from_slice(&std::fs::read(saved).unwrap()).unwrap();
-        let legacy: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(identity.join("pairing.json")).unwrap()).unwrap();
-        assert_eq!(saved_pairing["fingerprint"], legacy["fingerprint"]);
-        // Persistent hosts issue separately revocable credentials after code proof.
-        assert_ne!(saved_pairing["token"], legacy["token"]);
+        let status = sessions();
+        assert_eq!(saved_pairing["fingerprint"], status["fingerprint"]);
+        assert!(!identity.join("pairing.json").exists());
+        assert!(!status["devices"].as_array().unwrap().is_empty());
         saved_pairing
     };
     let window = desktop_window(&connection, root, &mut launcher, "Teleport", None);
@@ -761,7 +757,7 @@ fn launcher_authentication(mode: LauncherAuthentication) {
             .filter(|path| path.is_file())
             .collect::<Vec<_>>()
     };
-    let check_support_profile = |status: &serde_json::Value| {
+    let check_session_profile = |status: &serde_json::Value| {
         let profiles: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
         assert_eq!(profiles[0]["fingerprint"], status["fingerprint"]);
@@ -769,9 +765,9 @@ fn launcher_authentication(mode: LauncherAuthentication) {
         assert_eq!(status["devices"], serde_json::json!([]));
         assert_eq!(status["approvals"], serde_json::json!([]));
     };
-    if support_mode {
+    if !remember {
         let status = sessions();
-        check_support_profile(&status);
+        check_session_profile(&status);
         let tickets = session_tickets();
         assert_eq!(tickets.len(), 1);
         assert_eq!(
@@ -780,11 +776,19 @@ fn launcher_authentication(mode: LauncherAuthentication) {
         );
         let active = status["sessions"].as_array().unwrap();
         assert_eq!(active.len(), 1);
-        assert_eq!(active[0]["role"], "guest");
-        assert!(active[0]["device"].as_str().unwrap().starts_with("ticket:"));
-        assert_eq!(active[0]["permissions"]["keyboard_mouse"], true);
-        for permission in ["gamepad", "clipboard", "microphone"] {
-            assert_eq!(active[0]["permissions"][permission], false);
+        assert_eq!(
+            active[0]["role"],
+            if support_mode { "guest" } else { "owner" }
+        );
+        assert_eq!(active[0]["permissions"]["keyboard_mouse"], !view_only);
+        if support_mode {
+            assert!(active[0]["device"].as_str().unwrap().starts_with("ticket:"));
+            for permission in ["gamepad", "clipboard", "microphone"] {
+                assert_eq!(active[0]["permissions"][permission], false);
+            }
+        } else {
+            assert!(active[0]["device"].is_null());
+            assert_eq!(active[0]["name"], "Teleport account login");
         }
     }
     // The launcher's disconnect control owns and reaps the streaming child.
@@ -812,26 +816,32 @@ fn launcher_authentication(mode: LauncherAuthentication) {
         );
         std::thread::sleep(Duration::from_millis(30));
     }
-    if support_mode {
+    if !remember {
         loop {
             let status = sessions();
             if status["sessions"].as_array().unwrap().is_empty() {
-                check_support_profile(&status);
+                check_session_profile(&status);
                 break;
             }
-            assert!(Instant::now() < deadline, "guest remained connected");
+            assert!(Instant::now() < deadline, "session remained connected");
             std::thread::sleep(Duration::from_millis(30));
         }
-        // The saved identity pin alone cannot reconnect the guest.
-        wait_blue(&connection, window, 485, 95, "Connect after Quick Support");
+        // The saved identity pin alone cannot reconnect a session.
+        wait_blue(
+            &connection,
+            window,
+            485,
+            95,
+            "Connect after a one-time session",
+        );
         assert!(
             session_tickets().is_empty(),
-            "guest ticket was left on disk"
+            "one-time ticket was left on disk"
         );
         click(&connection, root, window, 520, 97);
         wait_authentication_form(&connection, window);
     }
-    if password_mode {
+    if remember {
         // The child window can disappear before the launcher reaps it
         // and makes Add desktop available again.
         wait_blue(
@@ -1492,6 +1502,7 @@ fn native_launcher_shows_relay_presence() {
         teleport(&display_name)
             .args(["host", "--source", "test", "--encoder", "software"])
             .args(["--listen", &free_udp(), "--width", "640"])
+            .arg("--export-legacy-pairing")
             .arg("--identity-dir")
             .arg(&identity)
             .args([

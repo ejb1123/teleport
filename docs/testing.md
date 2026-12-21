@@ -9,9 +9,12 @@ with development GStreamer discovery paths removed. The GUI pairing test waits
 for rendered controls before injecting text, and passed repeated parallel runs.
 Physical macOS code-pairing acceptance remains pending.
 
-Use a LAN or VPN with UDP 4443 reachable. Start the host from its graphical
-session and securely copy the newly generated pairing file. The README has
-the full commands. Keep host and client on the same revision.
+## Prepare a current test host
+
+Use a LAN or VPN with TCP and UDP 4443 reachable. Start the Linux host from
+its graphical session with a persistent identity and create a Teleport
+account in **Host settings**. Follow the [setup guide](../README.md).
+Keep host and client on the same revision.
 
 ## macOS client
 
@@ -41,13 +44,29 @@ network namespaces), `audio_latency` (PipeWire), `virtual_display` (nested
 KWin), `mac_surface` (a Mac), and `relay` and `guests`, which are not yet
 reliable on a loaded machine.
 
-For code pairing, start the host with `--pair` and its persistent identity
-directory; allow TCP 4443 for enrollment and UDP 4443 for desktop streaming.
-Enter the address/code in the launcher, click **Pair & save host**, then connect.
-Close/reopen the launcher and confirm saved-host connections need no code.
-Wrong or used codes must fail without replacing saved credentials. Never disable
-certificate verification to work around an identity mismatch; re-pair explicitly
-after verifying the real host. File import remains available through **Use file**.
+## Sign-in checks
+
+1. On a fresh desktop, choose **Connect → Teleport account**. Verify that
+   **Remember this device** starts checked. Clear it, sign in and verify the
+   host fingerprint. Disconnect and confirm another connection asks you to
+   sign in. The saved desktop and verified fingerprint can remain.
+2. Repeat with **Remember this device** checked. Reopen the launcher and
+   confirm **Connect** works without entering the passphrase again. For the
+   CLI, run `teleport login HOST:4443 --username work` followed by
+   `teleport client HOST:4443`. Verify neither command requires a file path.
+3. Open **••• → Sign in again**. On a PAM-enabled Linux host, verify
+   **Advanced → System login** gives one session without replacing the
+   remembered device. Wrong credentials and changed fingerprints must fail.
+4. Create a Quick Support code with **Keyboard and mouse** disabled. Approve
+   the helper and verify screen viewing works while input is blocked.
+   Repeat with input enabled and test clipboard and host audio separately.
+   Denied, expired and used codes must fail. Disconnect and verify that the
+   helper cannot reconnect without another code and fresh approval.
+5. Upgrade a client with an existing saved desktop. Confirm the previous
+   credential still works and a new host setup does not automatically
+   export `pairing.json`. Never disable certificate verification.
+
+## Native client checks
 
 1. Run `nix develop`, `cargo build --release --locked`, and `teleport doctor`
    (use `./target/release/teleport` when running a Cargo build).
@@ -68,7 +87,8 @@ after verifying the real host. File import remains available through **Use file*
 6. Hold a modifier, switch focus away from the client, then return. The host
    must not have a stuck modifier. Repeat by closing the client while holding
    a key, and by interrupting connectivity. Heartbeat timeout is three seconds.
-7. Reconnect without restarting the host. Expect the same pairing file to work.
+7. Reconnect without restarting the host. A remembered device should connect
+   without another password prompt.
 8. Check Ctrl+Alt+Q exits locally. Some system-reserved Mac shortcuts are not
    forwarded; keyboard layout and IME parity are not implemented.
 
@@ -130,8 +150,9 @@ changed by these tests.
 
 ### Still-required real-device acceptance
 
-1. Build the same revision on both machines. Open the new Mac launcher and
-   import pairing; check all toolbar buttons, resize and fullscreen on Retina.
+1. Build the same revision on both machines. Open the Mac launcher, add
+   the desktop and sign in with **Teleport account**. Check every toolbar
+   button, resizing and fullscreen on Retina.
 2. Leave a static Wayland desktop connected for 30 minutes: damage-only capture
    must not be treated as a stalled connection. Type, drag, scroll and switch focus.
 3. Sleep/wake the Mac, interrupt Wi-Fi, restore it, and confirm reconnect plus
@@ -144,7 +165,7 @@ changed by these tests.
 6. Enable clipboard on both ends. Explicitly send/get Unicode multiline text,
    then disable sharing and confirm no clipboard transfer occurs.
 7. Test `--identity-dir` plus `--restore-token`: approve locally once, stop and
-   restart the host, confirm stored pairing remains valid, and record whether
+   restart the host, confirm remembered access still works, and record whether
    the compositor restores permission or prompts. Repeat after logout/login;
    do not infer login-screen capture or reboot recovery from a successful restart.
 

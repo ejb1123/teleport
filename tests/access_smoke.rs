@@ -125,6 +125,54 @@ fn assert_connects(address: &str, credential: &Path) {
         "trusted test client failed: {stdout} {stderr}"
     );
 }
+
+fn login_and_connect_by_address(address: &str, config: &Path, password: &str) {
+    // login reads /dev/tty. Give it a private terminal with echo disabled.
+    let mut login = Process(
+        Command::new("script")
+            .args(["-qe", "-E", "never", "-c"])
+            .arg(r#"exec "$TELEPORT_BIN" login "$ADDRESS" --username access_test"#)
+            .arg("/dev/null")
+            .env("TELEPORT_BIN", teleport().get_program())
+            .env("ADDRESS", address)
+            .env("XDG_CONFIG_HOME", config)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    writeln!(login.0.stdin.take().unwrap(), "{password}").unwrap();
+    let (status, stdout, stderr) = finish(&mut login, Duration::from_secs(30));
+    assert!(status.success(), "CLI login failed: {stdout} {stderr}");
+    let profiles: Value =
+        serde_json::from_slice(&std::fs::read(config.join("teleport/profiles.json")).unwrap())
+            .unwrap();
+    let credential = profiles[0]["pairing_file"].as_str().unwrap();
+    for output in [stdout, stderr] {
+        assert!(
+            !output.contains(credential),
+            "login printed a credential path"
+        );
+        assert!(!output.contains(password), "login echoed the password");
+    }
+
+    let mut client = Process(
+        teleport()
+            .args(["client", address, "--headless-frames", "12"])
+            .env("XDG_CONFIG_HOME", config)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let (status, stdout, stderr) = finish(&mut client, Duration::from_secs(20));
+    assert!(
+        status.success() && stdout.contains("SMOKE PASS"),
+        "connection by saved address failed: {stdout} {stderr}"
+    );
+}
+
 fn expect_log(receiver: &mpsc::Receiver<String>, message: &str) {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
@@ -161,6 +209,7 @@ fn managed_active_session_revokes_while_legacy_trust_survives() {
                 "30",
                 "--listen",
                 &address,
+                "--export-legacy-pairing",
                 "--identity-dir",
             ])
             .arg(&directory)
@@ -250,12 +299,13 @@ fn managed_active_session_revokes_while_legacy_trust_survives() {
     assert_connects(&address, &legacy);
 
     // Account configuration must not rotate already trusted code-enrolled
-    // devices or legacy credentials. Password-issued behavior has separate
-    // access backend tests; this exercises the live admin/host interaction.
+    // devices or legacy credentials.
+    let password = "public integration test password 123";
     admin(
         &directory,
-        json!({"SetPassword": {"username": "access_test", "password": "public integration test password 123"}}),
+        json!({"SetPassword": {"username": "access_test", "password": password}}),
     );
+    login_and_connect_by_address(&address, &temporary.path().join("login-client"), password);
     assert_connects(&address, &second);
     admin(
         &directory,

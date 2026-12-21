@@ -323,8 +323,7 @@ pub struct Endpoint {
 /// `login-system`), matching `teleport client`'s.
 #[derive(Args, Clone, Default)]
 pub struct RelayArgs {
-    /// Enroll through this MoQ relay instead of TCP to the host (the host must
-    /// run with the same --relay). The address is then only the profile name.
+    /// Reach the host through this MoQ relay. The host must use the same --relay.
     #[arg(long)]
     pub relay: Option<url::Url>,
     /// Pin a self-hosted relay's certificate (printed by `teleport relay`).

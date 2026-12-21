@@ -31,9 +31,9 @@ for hosts you can't reach directly.
 - **Desktop:** multiple monitors, virtual displays and privacy mode (KDE),
   clipboard, desktop audio (Opus or PCM), microphone passthrough,
   Wake-on-LAN and opt-in unattended start.
-- **Access** includes a local Teleport account per host, revocable device
-  credentials, one-session Quick Support, optional Linux login and owner
-  pairing. Guest invitations support per-guest permissions and live approval.
+- **Access** includes a local Teleport account per host, optional remembered
+  devices, one-session Quick Support and optional Linux system login. Guest
+  invitations support per-guest permissions and live approval.
 
 ## What has been verified where
 
@@ -84,8 +84,9 @@ if already configured.
 
 In the client's launcher, **Add desktop** with the host's `address:4443`,
 then choose **Connect**. **Teleport account** is the default. Enter the host's
-Teleport username and passphrase, then verify the first-contact fingerprint
-against **Host settings**. For one-time help, see [Quick Support](docs/access.md#quick-support).
+Teleport username and passphrase. **Remember this device** is checked by
+default. Clear it on a shared computer to sign in for one session. Verify the
+first-contact fingerprint against **Host settings**. For one-time help, see [Quick Support](docs/access.md#quick-support).
 
 Open **•••** on the desktop row for relay settings, sign-in and available power controls. **Stream settings** at the bottom applies to the next connection. The native egui launcher uses software rendering on macOS and Linux. It reads the system appearance on startup and focus, with an optional `TELEPORT_THEME=light` or `dark` override.
 
@@ -99,7 +100,7 @@ Detailed walkthroughs follow below.
 | Topic | Docs |
 |---|---|
 | Install and packages | [distribution](docs/distribution.md) |
-| Pairing, accounts, Linux login | [pairing](docs/pairing.md), [access](docs/access.md), [system login](docs/system-login.md) |
+| Sign-in and support | [accounts and Quick Support](docs/access.md), [system login](docs/system-login.md), [legacy CLI codes](docs/pairing.md) |
 | Guests and shared sessions | [guests](docs/guests.md) |
 | Session tickets and optional OIDC sign-in | [tickets](docs/tickets.md), [group policies](docs/issuer.md), [audit dashboard](docs/host-audit.md) |
 | Android and browser access | [Installable web app and touch controls](web/client/README.md) |
@@ -186,7 +187,7 @@ networking.firewall.allowedTCPPorts = [ 4443 ]; # password / code enrollment
 ```
 
 On the **Linux host**, open **Host settings**, enter a Teleport username and
-a unique passphrase of at least 12 characters twice, then choose **Save password**.
+a unique passphrase of at least 12 characters twice, then choose **Save account**.
 For a new host, the equivalent command in a second terminal is
 `nix run . -- host-admin set-password work`. Keep the host running. If an
 account already exists, use it. Changing the password revokes devices enrolled
@@ -201,24 +202,22 @@ nix run .
 Choose **Add desktop**, enter a name and `LINUX_IP:4443`, then save it.
 Choose **Connect**, enter the host's **Teleport account** credentials, then
 **Continue**. Compare the full SHA-256 fingerprint with **Host settings** on
-Linux before accepting. The client saves a device credential and the verified
-fingerprint. It never saves the passphrase. Choose **Connect** next time.
-A changed host certificate blocks connection. Investigate before removing
-existing trust. Media and input travel over TLS-protected QUIC.
+Linux before accepting. Leave **Remember this device** checked to save
+revocable access and use **Connect** next time. Clear it to sign in for one
+session. The launcher can retain the verified fingerprint in either case.
+It never saves the passphrase. Investigate any certificate change before
+removing existing trust.
 
-Other sign-in choices are available from **Connect** or **••• → Sign in again**.
+The other sign-in choices are under **Connect** or **••• → Sign in again**.
 
-- **Quick Support** gives a helper one approved guest session. On the host,
-  choose **Host settings → Quick Support** or run `teleport host-admin open-support`.
-  Give the helper the six digits privately and approve the expected request.
-  The guest can use the keyboard and mouse for up to an hour. No reusable
-  credential is saved. See [limits and permissions](docs/access.md#quick-support).
-- **More options → Linux login** uses the running desktop user's Linux
-  credentials for one session on a [PAM-enabled host](docs/system-login.md).
-- **More options → Pair device** saves owner access. For your own devices,
-  start the host with `--pair` or run `teleport host-admin open-pairing`.
-  Enter that code on the client. See [owner pairing](docs/pairing.md) for
-  CLI and relay instructions.
+- **Quick Support** gives a helper one approved guest session of up to an hour.
+  Open **Host settings → Quick Support**, choose permissions and select
+  **Create support code**. For screen viewing without remote control, run
+  `teleport host-admin open-support --view-only` on the host instead.
+  Share the six digits privately and approve the expected request.
+  See [permissions and limits](docs/access.md#quick-support).
+- **Advanced → System login** uses the running desktop user's Linux credentials
+  for one session on a [PAM-enabled host](docs/system-login.md).
 
 Click inside the native window to control the remote desktop. Keyboard events
 use physical key positions; the host keyboard layout determines the characters.
@@ -242,17 +241,13 @@ window, the viewer shrinks it to keep the entire desktop accessible. Select
 the actual video size in display pixels. This setting changes only local
 presentation and cannot restore detail already lost during encoding.
 
-Stop the host with Ctrl+C. With `--identity-dir`, the certificate and pairing
-token survive host restarts, so your saved client pairing keeps working. Keep
-this directory private (0700); its credentials are 0600. Do not copy `key.pem`
-to clients. Updated persistent hosts issue separate credentials for new password
-and code enrollments; revoke these in **Host settings**. Existing copies of the
-legacy host `pairing.json` still share access and are not covered by managed-device
-revocation. Invalidating those requires rotating the entire host identity and
-re-enrolling trusted clients. See [revocation details](docs/access.md#pairing-and-revocation).
+Stop the host with Ctrl+C. Keep the same private `--identity-dir` across
+restarts to preserve the certificate and remembered access. Teleport does
+not automatically export a shared login file. Existing credentials still work.
+Use **Host settings** to revoke individual devices. Existing copies of the
+legacy shared host credential require rotating the entire host identity to
+invalidate them. See [revocation details](docs/access.md#pairing-and-revocation).
 
-Without `--identity-dir`, use `--pairing-file NEW_FILENAME` for ephemeral
-credentials. This mode rotates credentials each start and refuses overwrites.
 `--restore-token` requests remembered Wayland permission, **not** a bypass:
 your compositor may prompt again. Only already-authorized monitors can be
 switched. Monitor hotplug needs a host restart. The host attaches to a
@@ -290,11 +285,12 @@ it (GLX), otherwise no vsync wait, so a variable-refresh (FreeSync/G-Sync)
 display follows the stream when the compositor enables VRR for the fullscreen
 window. `--vsync` (launcher: **VSync on**) waits for every refresh instead, for
 fixed-refresh displays that tear.
-For explicit CLI settings, set `DEVICE_FILE` to the local device credential
-path printed by `teleport login` or `teleport pair` on this client.
+For explicit CLI settings, sign in once on this computer, then use the same
+address to connect. Skip the login command if the desktop is already remembered.
 
 ```sh
-nix run . -- client LINUX_IP:4443 --pairing-file "$DEVICE_FILE" \
+nix run . -- login LINUX_IP:4443 --username work
+nix run . -- client LINUX_IP:4443 \
   --width 0 --fps 60 --bitrate 20000 --codec h265 --stats
 ```
 
@@ -482,22 +478,10 @@ Nixpkgs 26.05 is pinned to retain Intel Mac support.
 
 ## Direct host preview
 
-On a Mac or Windows PC, start Teleport in a terminal with the LAN or VPN
-address of the computer whose main display you want to share. For example,
-
-```sh
-teleport host --pair --listen 192.168.1.10:4443
-```
-
-The default address is loopback. Allow TCP for pairing and UDP for the
-stream on that port. Give the viewer the displayed six-digit code privately.
-On the viewing computer, run `teleport pair 192.168.1.10:4443`, enter the code
-at the prompt, then open Teleport and connect to the saved desktop. The code
-expires after five minutes, five attempts or one successful use. The paired
-viewer can reconnect until you stop the host with Ctrl+C. Without `--identity-dir`, restarting creates
-a new host certificate. After confirming the restart with the host owner,
-remove the expired desktop from the launcher before entering the new code.
-Teleport refuses to overwrite an existing certificate pin.
+On a Mac or Windows PC, [set up a Teleport account](#keep-a-mac-or-windows-host-identity)
+for a desktop you use regularly. Run the host in a terminal and specify its
+LAN or VPN address. The default address is loopback. Allow TCP for sign-in
+and UDP for streaming on the selected port.
 
 The default session shares the entire main screen and cursor with one
 viewer. Add only the permissions you want to grant when starting the host.
@@ -505,7 +489,7 @@ For example, to allow remote control and sound while keeping the clipboard
 private, run
 
 ```sh
-teleport host --pair --listen 192.168.1.10:4443 --input --audio
+teleport host --listen 192.168.1.10:4443 --identity-dir "$HOST_DIR" --password-login --input --audio
 ```
 
 - `--input` enables keyboard, pointer, buttons and scrolling. This gives
@@ -522,7 +506,7 @@ Additional monitors, adaptive stream settings and relay hosting require
 the Linux host.
 
 On macOS, approve Screen Recording in **Privacy & Security** when prompted.
-If macOS requires a restart, relaunch Teleport and pair again. Capture uses
+If macOS requires a restart, relaunch Teleport and reconnect. Capture uses
 AVFoundation and attempts hardware VideoToolbox encoding before falling back
 to x264. See [Windows capture and encoding](docs/windows.md#share-your-main-display)
 for details of the Windows path.
@@ -552,7 +536,7 @@ teleport host --listen 192.168.1.10:4443 --identity-dir "$HOST_DIR" --set-passwo
 
 On the client, add the desktop and choose **Connect → Teleport account**.
 Enter `studio` and the Teleport passphrase. Verify the fingerprint against
-the host terminal. The client saves a device credential. This host-local
+the host terminal. Leave **Remember this device** checked for repeat access. This host-local
 account is independent of your macOS or Windows login.
 
 On later starts, use the same directory and enable the existing account.
@@ -568,10 +552,17 @@ host and repeat `--set-password`. This preview has no individual device
 management UI. Keep the identity directory private and use one host process
 per directory.
 
-For a temporary viewer, use `--pair` in place of `--password-login`. With
-`--identity-dir`, the certificate stays the same and the pairing credential
-expires when the host exits. Password devices cannot connect in this mode.
-Without `--identity-dir`, pairing also generates a fresh certificate.
+### Legacy CLI code for a direct host
+
+For an integration that still uses a code, start the Mac or Windows host with
+`--pair` instead of `--password-login`. This mode excludes password devices.
+On the viewer, run `teleport pair 192.168.1.10:4443`, enter the code privately
+at the prompt, then run `teleport client 192.168.1.10:4443`. This code is
+separate from Linux Quick Support. It expires after five minutes, five attempts
+or one successful exchange. The viewer can reconnect until the host exits.
+With `--identity-dir`, the certificate stays the same. Without it, each start
+uses a new certificate. Confirm any change with the host owner before removing
+the obsolete desktop and enrolling again.
 
 ## Synthetic test
 
@@ -581,14 +572,21 @@ from the test client.
 
 ```sh
 nix run . -- host --source test --listen 0.0.0.0:4444 \
-  --identity-dir "$HOME/.local/state/teleport/test-host" --pair
+  --identity-dir "$HOME/.local/state/teleport/test-host"
 ```
 
-On the Mac, add `LINUX_IP:4444`, choose **Connect → More options → Pair device**
-and enter the test host's code. Verify its fingerprint against the output of
-`teleport host-admin --identity-dir "$HOME/.local/state/teleport/test-host" status`
-on the Linux host. This separates networking and decoding problems from
-desktop capture and portal permissions.
+In another terminal on the Linux host, create a test account if needed and
+check the host fingerprint.
+
+```sh
+teleport host-admin --identity-dir "$HOME/.local/state/teleport/test-host" set-password test
+teleport host-admin --identity-dir "$HOME/.local/state/teleport/test-host" status
+```
+
+On the Mac, add `LINUX_IP:4444`, choose **Connect → Teleport account** and
+sign in as `test`. Verify the fingerprint against the status output before
+accepting. This separates networking and decoding problems from desktop
+capture and portal permissions.
 
 ## Current scope and limitations
 
