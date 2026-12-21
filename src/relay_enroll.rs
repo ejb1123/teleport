@@ -941,6 +941,7 @@ pub(crate) mod tests {
                     &mut used,
                     tokio::time::Instant::now() + Duration::from_secs(10),
                     Some(pairing::DeviceEnrollment {
+                        support: false,
                         access: &access,
                         epoch: &epoch,
                         generation: 0,

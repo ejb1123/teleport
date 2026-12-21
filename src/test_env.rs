@@ -16,3 +16,11 @@ pub fn skip_unless(test: &str, available: bool, needs: &str) -> bool {
     }
     panic!("{test} needs {needs}; set TELEPORT_TEST_SKIP_UNAVAILABLE=1 to skip it");
 }
+
+/// SDL permits only one initializing thread at a time. Keep this guard
+/// until all SDL handles owned by the test have been dropped.
+pub fn lock_sdl() -> std::sync::MutexGuard<'static, ()> {
+    static SDL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SDL.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}

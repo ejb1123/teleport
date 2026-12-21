@@ -252,7 +252,6 @@ impl Registration {
     }
 
     /// Host: the public key a request carries.
-    #[cfg(target_os = "linux")]
     pub fn open_request(&self, packet: &[u8]) -> Result<[u8; DEVICE_PUBLIC_KEY_LEN]> {
         self.open(&self.to_host, packet)?
             .try_into()
@@ -261,7 +260,6 @@ impl Registration {
 
     /// Host: the issued credential, bound to the public key stored with it
     /// (`None`: the host's own pairing token, which has no device record).
-    #[cfg(target_os = "linux")]
     pub fn seal_credential(
         &self,
         stored: Option<&[u8; DEVICE_PUBLIC_KEY_LEN]>,

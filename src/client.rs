@@ -18,12 +18,31 @@ use std::{
 };
 use tokio::{runtime::Runtime, sync::mpsc};
 
+// SDL reports Option as Alt on macOS. Label the physical client keys.
+macro_rules! shortcut {
+    ($action:literal, $key:literal) => {
+        if cfg!(target_os = "macos") {
+            concat!($action, " (Control+Option+", $key, ")")
+        } else {
+            concat!($action, " (Ctrl+Alt+", $key, ")")
+        }
+    };
+}
+use shortcut;
+
+#[path = "client_toolbar.rs"]
+mod toolbar;
+use crate::fullscreen::reveal_rect;
+use toolbar::Control;
 #[path = "controllers.rs"]
 mod controllers;
 #[path = "multi_display.rs"]
 mod multi_display;
 #[path = "stream_settings.rs"]
 pub mod stream_settings;
+#[cfg(target_os = "macos")]
+#[path = "xow.rs"]
+mod xow;
 
 #[derive(Args, Clone)]
 pub struct Options {
@@ -105,10 +124,10 @@ pub struct Options {
     #[arg(long)]
     pub embedded_cursor: bool,
     /// Relative mouse (pointer lock) for games: `auto` locks while the host
-    /// hides its pointer (needs a local cursor; Ctrl+Alt+M releases until
-    /// the pointer reappears), `always` whenever a session window has focus,
-    /// `never` only by Ctrl+Alt+M.
-    #[arg(long, value_enum, default_value_t = RelativeMouse::Auto)]
+    /// hides its pointer (needs a local cursor), `always` whenever a session window has focus,
+    /// `never` only by the toolbar or shortcut.
+    #[arg(long, value_enum, default_value_t = RelativeMouse::Auto,
+        long_help = format!("Auto locks when the host hides its cursor. Always locks on focus. In never mode, lock manually. Use the toolbar or {}.", shortcut!("toggle mouse lock", "M")))]
     pub relative_mouse: RelativeMouse,
     /// Trackpad scrolling speed (0.1-10): host pixels per local scroll unit
     /// are ten times this. Mouse wheels always scroll whole notches.
@@ -119,6 +138,9 @@ pub struct Options {
     /// `traditional` force one convention (scrolling.md).
     #[arg(long, value_enum, default_value_t = crate::scroll::Direction::Auto)]
     pub scroll_direction: crate::scroll::Direction,
+    /// Interpret ambiguous scroll events as wheel detents or trackpad movement.
+    #[arg(long, value_enum, default_value_t = crate::scroll::DeviceMode::Auto)]
+    pub scroll_device: crate::scroll::DeviceMode,
     /// Encoder speed/quality trade-off for this session: `latency`,
     /// `balanced` or `quality`. Default: the host's `--encoder-preset`.
     #[arg(long, value_enum)]
@@ -174,15 +196,18 @@ pub struct Options {
     /// becomes Ctrl+C on a Linux host, and the other way around.
     #[arg(long)]
     pub swap_ctrl_cmd: bool,
-    /// Desktop audio encoding: `opus`, or `pcm` (uncompressed 48 kHz
-    /// stereo, ~1.5 Mbit/s, for fast, unconstrained links). Default: the
-    /// host's `--audio-format`.
+    /// Desktop audio encoding: `opus`, or `pcm` (48 kHz S16, 1.5 Mbps
+    /// stereo to 6.1 Mbps 7.1). Defaults to the host's `--audio-format`.
     #[arg(long, value_enum)]
     pub audio_format: Option<protocol::AudioFormat>,
     /// Opus bitrate in kbit/s: 64, 96, 128, 192, 256 or 510. Default: the
     /// host's `--audio-bitrate` (128).
     #[arg(long, value_parser = protocol::parse_audio_bitrate)]
     pub audio_bitrate: Option<u32>,
+    /// Desktop speaker layout: 2 (stereo), 6 (5.1), or 8 (7.1).
+    /// Uses the host's default when omitted. Older hosts send stereo.
+    #[arg(long, value_parser = protocol::parse_audio_channels)]
+    pub audio_channels: Option<u8>,
     /// Send this computer's microphone to the host, where applications can
     /// record it as "Teleport Microphone" (hosts started with --microphone).
     /// Ctrl+Alt+V mutes and unmutes it.
@@ -204,6 +229,10 @@ pub struct Options {
     /// Select this monitor on connection (zero-based).
     #[arg(long)]
     pub monitor: Option<usize>,
+    /// Center decoded video at one physical pixel per source pixel. Larger
+    /// frames shrink to fit so every edge of the desktop stays accessible.
+    #[arg(long)]
+    pub pixel_perfect: bool,
     /// Requested stream width; 0 uses the monitor's native resolution,
     /// `match` the size of this window (renegotiated as it changes).
     #[arg(long, value_parser = stream_settings::parse_width)]
@@ -212,8 +241,8 @@ pub struct Options {
     /// Hosts that know their monitor's refresh rate never exceed it.
     #[arg(long, value_parser = stream_settings::parse_fps)]
     pub fps: Option<stream_settings::Setting>,
-    /// Requested video bitrate in kbit/s; `auto` sizes it for the stream
-    /// (20000 up to 60 fps, more above).
+    /// Requested video bitrate in kbit/s. `auto` scales with resolution
+    /// and frame rate, from 20,000 to 100,000.
     #[arg(long, value_parser = stream_settings::parse_bitrate)]
     pub bitrate: Option<stream_settings::Setting>,
     /// Wait for vertical sync before showing each frame (no tearing on
@@ -258,7 +287,7 @@ pub struct Options {
     pub metrics_dir: Option<PathBuf>,
     /// Which pad the host emulates for each local controller: `auto` (a
     /// DualShock 4 or DualSense for PlayStation controllers, otherwise an
-    /// Xbox 360 pad), `xbox`, `ds4` or `dualsense`. Hosts without
+    /// Xbox 360 pad), `xbox`, `ds4`, `dualsense`, or `off`. Hosts without
     /// PlayStation pads create Xbox pads.
     #[arg(long, value_enum, default_value = "auto")]
     pub gamepad_type: controllers::GamepadChoice,
@@ -397,6 +426,7 @@ impl Options {
 }
 
 struct Link {
+    host_fingerprint: String,
     path: SessionPath,
     /// Relay handshake and bridges; dropping it ends a relayed session.
     _relay: Option<crate::relay::ClientSession>,
@@ -732,11 +762,17 @@ async fn connect_via(
     let audio_options = desktop.audio_options && desktop.codec_selection;
     let mut audio_notice = None;
     let audio_settings = if desktop.shared_stream && desktop.audio_options {
-        let shared = desktop.audio_settings;
+        let mut shared = desktop.audio_settings;
+        if options.audio_channels == Some(2) || !desktop.audio_surround {
+            shared.channels = 2;
+        }
         let wanted_format = options.audio_format.unwrap_or(shared.format);
         let wanted_bitrate = options.audio_bitrate.unwrap_or(shared.bitrate);
         if desktop.audio
-            && (wanted_format != shared.format
+            && (options
+                .audio_channels
+                .is_some_and(|channels| channels != shared.channels)
+                || wanted_format != shared.format
                 || (shared.format == protocol::AudioFormat::Opus
                     && wanted_bitrate != shared.bitrate))
         {
@@ -749,7 +785,18 @@ async fn connect_via(
         }
         shared
     } else if audio_options {
+        let channels = if desktop.audio_surround {
+            options
+                .audio_channels
+                .unwrap_or(desktop.audio_settings.channels)
+        } else {
+            if desktop.audio && options.audio_channels.is_some_and(|c| c > 2) {
+                audio_notice = Some("This host supports stereo audio only".into());
+            }
+            2
+        };
         protocol::AudioSettings {
+            channels,
             format: options
                 .audio_format
                 .unwrap_or(desktop.audio_settings.format),
@@ -758,11 +805,16 @@ async fn connect_via(
                 .unwrap_or(desktop.audio_settings.bitrate),
         }
     } else {
-        if desktop.audio && (options.audio_format.is_some() || options.audio_bitrate.is_some()) {
+        if desktop.audio
+            && (options.audio_format.is_some()
+                || options.audio_bitrate.is_some()
+                || options.audio_channels.is_some())
+        {
             tracing::warn!("this host does not offer audio options; playing Opus at 128 kbit/s");
         }
         protocol::AudioSettings::default()
     };
+    audio_settings.validate()?;
     ensure!(
         !desktop.shared_stream || decision.codec == desktop.codec,
         "the host is already streaming {} to another session; reconnect with --codec auto or --codec {}",
@@ -860,7 +912,7 @@ async fn connect_via(
     let audio = if desktop.audio {
         Some(
             remote
-                .track(audio_settings.format.track())?
+                .track(audio_settings.track())?
                 .subscribe(media::audio_subscription())
                 .await?,
         )
@@ -868,6 +920,7 @@ async fn connect_via(
         None
     };
     Ok(Link {
+        host_fingerprint: pairing.fingerprint.to_ascii_lowercase(),
         path,
         _relay: relay,
         _p2p: p2p,
@@ -902,6 +955,7 @@ async fn send_input(
     let mut group = track.append_group()?;
     let mut heartbeat = tokio::time::interval(Duration::from_millis(500));
     let mut motion_id = 0u64;
+    let mut after_input = 0;
     // Latest datagram motion not yet repeated on the ordered track.
     let mut unconfirmed: Option<(u64, Event)> = None;
     let mut write = |group: &mut moq_net::group::Producer,
@@ -942,6 +996,7 @@ async fn send_input(
                     moq_net::Timestamp::now(),
                     serde_json::to_vec(&protocol::PointerInput {
                         motion: motion_id,
+                        after_input,
                         event: event.clone(),
                     })?,
                 )?;
@@ -957,6 +1012,7 @@ async fn send_input(
                     write(&mut group, &mut sequence, motion, Some(id))?;
                 }
                 write(&mut group, &mut sequence, event, None)?;
+                after_input = sequence;
             }
             event => write(&mut group, &mut sequence, event, None)?,
         }
@@ -1037,6 +1093,7 @@ pub fn run(options: Options, runtime: &Runtime) -> Result<()> {
     )?;
     client_decoders(&options);
     let mut last_error = None;
+    let mut layout = multi_display::Layout::default();
     loop {
         let link = if options.headless_frames.is_some() {
             Some(
@@ -1052,7 +1109,14 @@ pub fn run(options: Options, runtime: &Runtime) -> Result<()> {
         let Some(link) = link else {
             return Ok(());
         };
-        match run_session(&options, runtime, link) {
+        let mut session_options = options.clone();
+        if options.headless_frames.is_none() {
+            layout.connect(&link.host_fingerprint, options.ticket_file.is_none());
+            if options.monitor.is_none() && !options.privacy {
+                session_options.monitor = layout.primary(&link.desktop);
+            }
+        }
+        match run_session(&session_options, runtime, link, &mut layout) {
             Ok(false) => return Ok(()),
             Ok(true) if options.forward_ssh_agent => anyhow::bail!(
                 "SSH forwarding was revoked; start a new client with --forward-ssh-agent to explicitly enable it again"
@@ -1291,9 +1355,20 @@ fn window_title(options: &Options) -> String {
 
 fn session_window(options: &Options) -> Result<SessionWindow> {
     let (sdl, video) = crate::windowing::init()?;
+    // Offscreen benchmarks must draw the entire stream at native size.
+    let (width, height) = if video.current_video_driver() == "offscreen"
+        && let Ok(size) = std::env::var("TELEPORT_BENCH_SIZE")
+    {
+        let display =
+            stream_settings::parse_display(&format!("{size}@60000")).map_err(anyhow::Error::msg)?;
+        protocol::validate_video_size(display.width, display.height)?;
+        (display.width, display.height)
+    } else {
+        (1280, 720)
+    };
     let make_window = || -> Result<sdl2::video::Window> {
         let mut window = video
-            .window(&window_title(options), 1280, 720)
+            .window(&window_title(options), width, height)
             .position_centered()
             .resizable()
             .allow_highdpi()
@@ -1431,7 +1506,7 @@ fn supports_nv12(canvas: &sdl2::render::Canvas<sdl2::video::Window>) -> bool {
     }
 }
 
-fn set_nv12_conversion() {
+pub(crate) fn set_nv12_conversion() {
     // SDL2-compat can attach colorspace at texture creation, so set this before
     // creating the texture as well as before uploading it.
     unsafe {
@@ -1513,7 +1588,97 @@ fn remember_wake(options: &Options, desktop: &Desktop) {
     }
 }
 
-fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool> {
+fn metal_candidate(setting: Option<&str>, direct: bool, format: media::VideoFormat) -> bool {
+    // The legacy backend cannot switch a running decoder to CPU frames.
+    // Keep it and unverified codecs opt-in. Unknown overrides fail closed.
+    let requested = match setting {
+        None => {
+            direct
+                && matches!(
+                    format.codec,
+                    protocol::VideoCodec::H264 | protocol::VideoCodec::H265
+                )
+        }
+        Some("1") => true,
+        Some(_) => false,
+    };
+    requested
+        && format.dynamic_range == protocol::DynamicRange::Sdr
+        && !format.ten_bit
+        && !format.chroma444
+}
+
+#[test]
+fn metal_default_requires_a_recoverable_sdr_path() {
+    let mut format = media::VideoFormat::default();
+    assert!(metal_candidate(None, true, format));
+    assert!(!metal_candidate(Some("0"), true, format));
+    assert!(!metal_candidate(None, false, format));
+    assert!(metal_candidate(Some("1"), false, format));
+    format.codec = protocol::VideoCodec::H265;
+    assert!(metal_candidate(None, true, format));
+    format.ten_bit = true;
+    assert!(!metal_candidate(Some("1"), true, format));
+    format.ten_bit = false;
+    format.chroma444 = true;
+    assert!(!metal_candidate(None, true, format));
+    format.chroma444 = false;
+    format.dynamic_range = protocol::DynamicRange::Hdr10;
+    assert!(!metal_candidate(Some("1"), true, format));
+    format.dynamic_range = protocol::DynamicRange::Sdr;
+    format.codec = protocol::VideoCodec::Av1;
+    assert!(!metal_candidate(None, true, format));
+}
+
+fn native_surface_enabled(options: &Options, format: media::VideoFormat) -> Result<bool> {
+    if !cfg!(target_os = "macos")
+        || options.software_decoder
+        || options.software_renderer
+        || !metal_candidate(
+            std::env::var("TELEPORT_MAC_GPU_VIDEO").ok().as_deref(),
+            crate::ffmpeg::enabled()?,
+            format,
+        )
+    {
+        return Ok(false);
+    }
+    if !matches!(
+        media::hardware_decoder(format)?.as_deref(),
+        Some("videotoolbox" | "vtdec_hw")
+    ) {
+        tracing::warn!("VideoToolbox unavailable; using SDL upload");
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn fallback_from_metal(pipeline: &media::Pipeline, error: anyhow::Error) -> Result<()> {
+    if !crate::ffmpeg::enabled()? {
+        return Err(error);
+    }
+    tracing::warn!(error = %error, "Metal surface unavailable; switching this window to SDL upload");
+    pipeline.download_gpu_frames()
+}
+
+fn sdr_presenter(
+    window: &sdl2::video::Window,
+    pipeline: &media::Pipeline,
+) -> Result<Option<crate::hdr_present::HdrPresenter>> {
+    match crate::hdr_present::HdrPresenter::new_sdr(window) {
+        Ok(presenter) => Ok(Some(presenter)),
+        Err(error) => {
+            fallback_from_metal(pipeline, error)?;
+            Ok(None)
+        }
+    }
+}
+
+fn run_session(
+    options: &Options,
+    runtime: &Runtime,
+    link: Link,
+    layout: &mut multi_display::Layout,
+) -> Result<bool> {
     let session_path = link.path;
     tracing::info!(path = session_path.as_str(), width = link.desktop.width, height = link.desktop.height, source = %link.desktop.source, "desktop connected; Ctrl+Alt+Q quits locally");
     if options.headless_frames.is_none() {
@@ -1556,52 +1721,47 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
         ten_bit: link.desktop.ten_bit,
     };
     #[cfg(target_os = "linux")]
-    let mut zero_copy = match window_state.as_mut() {
-        Some((_, _, canvas))
-            if prefer_nv12
-                && !options.software_decoder
-                && canvas.info().name == "opengl"
-                && !ZERO_COPY_FAILED.load(std::sync::atomic::Ordering::Relaxed)
-                && std::env::var("TELEPORT_ZERO_COPY").as_deref() != Ok("0") =>
-        {
-            ZeroCopy::new(canvas)
-        }
-        _ => None,
-    };
-    #[cfg(not(target_os = "linux"))]
-    let zero_copy: Option<()> = None;
+    let zero_copy = window_state
+        .as_mut()
+        .and_then(|(_, _, canvas)| ZeroCopy::new(canvas, options, prefer_nv12));
+    #[cfg(target_os = "linux")]
+    let gpu_decoder = zero_copy.as_ref().map(ZeroCopy::decoder_name);
     #[cfg(target_os = "linux")]
     tracing::info!(
-        zero_copy = zero_copy.is_some(),
+        presenter_available = zero_copy.is_some(),
         decoder = zero_copy.as_ref().map(ZeroCopy::decoder_name),
-        "GPU-resident video presentation"
+        "GPU presentation probe"
     );
-    #[cfg(not(target_os = "linux"))]
-    tracing::info!(
-        zero_copy = zero_copy.is_some(),
-        "GPU-resident video presentation"
-    );
-    let native_surface = cfg!(target_os = "macos")
-        && std::env::var("TELEPORT_MAC_GPU_VIDEO").as_deref() == Ok("1")
-        && window_state.is_some()
-        && !options.software_decoder
-        && !options.software_renderer
-        && format.dynamic_range == protocol::DynamicRange::Sdr;
-    let (pipeline, source, image) = if native_surface {
-        tracing::info!("experimental GPU-resident VideoToolbox / Metal video enabled");
-        media::decoder_with_stats_presentation(false, stream_stats.clone(), format, false, true)?
-    } else if zero_copy.is_some() {
-        #[cfg(target_os = "linux")]
+    #[cfg(windows)]
+    let d3d11 = window_state.as_ref().and_then(|(_, _, canvas)| {
+        if !prefer_nv12
+            || options.software_decoder
+            || options.software_renderer
+            || format.ten_bit
+            || format.chroma444
+            || format.dynamic_range != protocol::DynamicRange::Sdr
+            || std::env::var("TELEPORT_ZERO_COPY").as_deref() == Ok("0")
         {
-            let decoder = zero_copy.as_ref().map(ZeroCopy::decoder_name);
-            media::decoder_with_gpu_frames(
-                stream_stats.clone(),
-                format,
-                decoder.as_deref().unwrap_or("cuda"),
-            )?
+            return None;
         }
-        #[cfg(not(target_os = "linux"))]
-        unreachable!()
+        crate::ffmpeg::d3d11::Presenter::new(canvas)
+    });
+    #[cfg(windows)]
+    let gpu_decoder = d3d11.as_ref().map(|_| "d3d11va".to_owned());
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let gpu_decoder: Option<String> = None;
+    let native_surface = window_state.is_some() && native_surface_enabled(options, format)?;
+    let (pipeline, source, image) = if native_surface {
+        tracing::info!("requesting GPU-resident VideoToolbox / Metal video");
+        media::decoder_with_stats_presentation(
+            false,
+            stream_stats.clone(),
+            format,
+            prefer_nv12,
+            true,
+        )?
+    } else if let Some(decoder) = gpu_decoder {
+        media::decoder_with_gpu_frames(stream_stats.clone(), format, &decoder)?
     } else if prefer_nv12 {
         media::decoder_with_stats_output(
             options.software_decoder,
@@ -1627,14 +1787,11 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
     let mut audio = if link.audio.is_some() {
         if options.headless_frames.is_some() {
             let (pipeline, source, counter) =
-                crate::audio::decoder_for_headless(link.audio_settings.format)?;
+                crate::audio::decoder_for_headless(link.audio_settings)?;
             decoded_audio = Some(counter);
             Some((pipeline, source))
         } else {
-            Some(crate::audio::decoder(
-                echo_cancel,
-                link.audio_settings.format,
-            )?)
+            Some(crate::audio::decoder(echo_cancel, link.audio_settings)?)
         }
     } else {
         None
@@ -1692,7 +1849,6 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
         let _ = updates_sender.try_send(Update::Notice { text });
     }
     let audio_settings = link.audio_settings;
-    let audio_format = audio_settings.format;
     let audio_notices = updates_sender.clone();
     let local_notices = updates_sender.clone();
     let network_stats = stream_stats.clone();
@@ -1728,7 +1884,7 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
             result = receive_updates(link.updates, updates_sender, update_pongs) => result,
             result = async {
                 if let (Some(track), Some(source)) = (link.audio, audio_source)
-                    && let Err(error) = crate::audio::receive(track, source, audio_format).await {
+                    && let Err(error) = crate::audio::receive(track, source, audio_settings).await {
                         tracing::warn!(%error, "remote audio stopped; desktop remains connected");
                         let _ = audio_notices.send(Update::Notice { text: "Audio stopped; reconnect to retry audio".into() }).await;
                         media::wake_presenter();
@@ -2215,7 +2371,8 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                             desktop.smooth_scroll,
                             options.scroll_speed,
                             options.scroll_direction,
-                        );
+                        )
+                        .with_device(options.scroll_device);
                         let start = Instant::now();
                         let at = |ms| start + Duration::from_millis(ms);
                         let centre = Target::Desktop(0.5, 0.5);
@@ -2469,10 +2626,21 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
         return Ok(false);
     }
     let (sdl, video, mut canvas) = window_state.take().context("session window missing")?;
+    // Rebind after moving the canvas so the presenter always drops first,
+    // while its SDL window and renderer-owned GL context are still alive.
+    #[cfg(target_os = "linux")]
+    let mut zero_copy = zero_copy;
+    #[cfg(windows)]
+    let mut d3d11 = d3d11;
     let presentation = configure_presentation(&video, &canvas, options.vsync);
     tracing::info!(presentation, "session presentation sync");
     // Dropped with the session: the host removes its pads when it ends.
     let mut controllers = controllers::Controllers::new(&sdl, options.gamepad_type);
+    #[cfg(target_os = "macos")]
+    let mut receiver = controllers
+        .available()
+        .then(xow::Bridge::installed)
+        .flatten();
     let mut graphics_name =
         graphics_renderer(&video).unwrap_or_else(|| "Not exposed by this backend".into());
     tracing::info!(graphics = %graphics_name, "local graphics device");
@@ -2489,23 +2657,33 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
     };
     let creator = canvas.texture_creator();
     let mut hdr_presenter = if native_surface {
-        Some(crate::hdr_present::HdrPresenter::new_sdr(canvas.window())?)
+        sdr_presenter(canvas.window(), &pipeline)?
     } else if desktop.dynamic_range == protocol::DynamicRange::Hdr10 {
         Some(crate::hdr_present::HdrPresenter::new(canvas.window())?)
     } else {
         None
     };
     if let Some(presenter) = &hdr_presenter {
+        #[cfg(target_os = "macos")]
+        presenter.set_vsync(options.vsync);
         graphics_name = presenter.device_name();
         tracing::info!(graphics = %graphics_name, "native Metal presentation device");
     }
     let mut hdr_frame: Option<media::Image> = None;
     let mut hdr_frame_pending = false;
     let mut hdr_headroom: Option<f64> = None;
+    let mut metal_chrome = None;
+    let mut metal_notices = None;
+    let mut metal_stats = None;
+    let mut metal_cursor_visible = false;
+    let mut cursor_dirty = false;
+    let mut page_key = None;
+    let mut page_lines = Vec::new();
     let mut text_cache = std::collections::HashMap::new();
     let mut texture = None;
     // Newest GPU-resident frame (zero-copy path), redrawn until replaced.
     let mut gpu_frame: Option<crate::ffmpeg::GpuFrame> = None;
+    let mut gpu_presented = 0_u64;
     let mut size = (0, 0);
     let mut event_pump = sdl.event_pump().map_err(anyhow::Error::msg)?;
     let mut last_frame = Instant::now();
@@ -2539,8 +2717,6 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
         .and_then(|frames| frames.parse().ok());
     // Overlay layers drawn in the last presented frame (F8 diagnostics).
     let mut last_layers = String::new();
-    let mut fps = 0.0;
-    let mut mbps = 0.0;
     let mut previous_bytes = 0;
     let mut previous_received = 0_u64;
     let mut previous_decoded = 0_u64;
@@ -2548,9 +2724,12 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
         desktop.smooth_scroll,
         options.scroll_speed,
         options.scroll_direction,
-    );
+    )
+    .with_device(options.scroll_device);
     // macOS trackpad phases (momentum, touch); none elsewhere.
     let _scroll_phases = crate::scroll::platform::Monitor::install();
+    let mut scroll_window = canvas.window().id();
+    let mut scroll_queue = ScrollQueue::default();
     let mut probe_id = 0_u64;
     let mut pending_probe: Option<(u64, Instant)> = None;
     let mut last_probe = Instant::now() - Duration::from_secs(1);
@@ -2560,12 +2739,17 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
     let mut host_encode_us = 0;
     let mut host_bitrate = desktop.bitrate;
     let mut host_encoder = "Waiting / unavailable".to_owned();
-    let mut displays = multi_display::Displays::new(remote, options, &desktop, events.clone());
+    let mut displays =
+        multi_display::Displays::new(remote, options, &desktop, events.clone(), layout);
+    let mut requested_primary = None;
     let mut keyboard_capture = crate::keyboard_capture::Capture::default();
     // Pointer lock for games; the guard releases it on every exit path.
     let mut pointer_lock = PointerLock::default();
     // Host cursor shapes (X11 hosts); dropped before the video subsystem.
     let mut remote_cursor = RemoteCursor::default();
+    // Relative mode hides the OS cursor. Composite the host pointer instead.
+    let mut cursor_image = None;
+    let mut cursor_texture = None;
     // Automatic pointer lock (`--relative-mouse`) and where the host pointer
     // is (`Update::CursorPosition`), to put the local one there on release.
     let mut auto_lock = AutoLock::new(options.relative_mouse);
@@ -2573,8 +2757,27 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
     let mut shortcuts = crate::keyboard_capture::Shortcuts::default();
     let mut key_options =
         crate::key_options::KeyOptions::new(options.swap_ctrl_cmd, options.keep_local.clone());
+    let mut theme = crate::appearance::Theme::system();
+    let mut theme_refresh = None;
+    let mut local_buttons = Vec::new();
+    let session_name = window_title(options);
+    let session_name = session_name.trim_end_matches(" - Teleport - Remote Desktop");
     let mut chrome = crate::fullscreen::Chrome::new();
+    chrome.pixel_perfect = options.pixel_perfect;
     let mut placement: Option<crate::fullscreen::Placement> = None;
+    if displays.wanted() && desktop.multimonitor {
+        placement = Some(crate::fullscreen::Placement::capture(canvas.window()));
+        let restore = displays.reconnect(&video, canvas.window_mut());
+        if let Err(error) = restore {
+            displays.stop();
+            if let Some(saved) = placement.take() {
+                saved.restore(canvas.window_mut())?;
+            }
+            notice = format!("Could not restore fullscreen displays: {error}");
+        } else {
+            chrome.set_fullscreen(true);
+        }
+    }
     // Input-only redraws (pointer motion, hover) are capped so a 1000 Hz mouse
     // cannot drive a full present per event; new video frames never wait.
     let mut deferred_redraw = false;
@@ -2614,6 +2817,7 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
         let was_bound = keyboard_capture.active();
         keyboard_capture.follow(displays.focused_window(canvas.window()));
         if was_bound && !keyboard_capture.active() {
+            controllers.release_all();
             send(&events, Event::ReleaseAll)?;
             notice = "Keyboard released after leaving session focus".into();
             redraw = true;
@@ -2623,8 +2827,27 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
         // necessarily this primary display in a multi-window session.
         let mouse_focus = unsafe { sdl2::sys::SDL_GetMouseFocus() };
         let pointer_here = mouse_focus == canvas.window().raw();
+        if let Some(refresh) = &theme_refresh {
+            let refresh: &std::sync::mpsc::Receiver<crate::appearance::Theme> = refresh;
+            if let Ok(next) = refresh.try_recv() {
+                theme = next;
+                theme_refresh = None;
+                redraw = true;
+            }
+        }
+        let toolbar_pointer = if pointer_lock.active() {
+            locked_point(
+                cursor_image.as_ref(),
+                host_pointer,
+                desktop.active_monitor,
+                chrome.rect(canvas.window().size(), size),
+            )
+        } else {
+            pointer_here.then_some((mouse.x(), mouse.y()))
+        };
         redraw |= chrome.update(
-            pointer_here.then_some((mouse.x(), mouse.y())),
+            canvas.window().size().0,
+            toolbar_pointer,
             pointer_here && (mouse.left() || mouse.middle() || mouse.right()),
         );
         // Auxiliary monitor windows are all video; the primary has a toolbar.
@@ -2658,12 +2881,7 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                 }
                 notice = "Mouse released: the host pointer is back".into();
             } else if pointer_lock.set(true) {
-                notice = if options.relative_mouse == RelativeMouse::Always {
-                    "Relative mouse \u{2014} Ctrl+Alt+M releases"
-                } else {
-                    "Mouse locked: the host hid its pointer \u{2014} Ctrl+Alt+M releases"
-                }
-                .into();
+                notice = lock_notice(options.relative_mouse == RelativeMouse::Auto);
             } else {
                 // Do not retry every frame on a display without relative mode.
                 auto_lock.released_by_user();
@@ -2671,7 +2889,13 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
             }
         }
         remote_cursor.apply(over_video, pointer_lock.active());
-        displays.draw(runtime, &mut session_fonts)?;
+        if !switching
+            && let Err(error) = displays.rebuild_if_due(&video, canvas.window(), &desktop, runtime)
+        {
+            displays.stop();
+            notice = format!("Could not restore additional displays: {error}");
+        }
+        displays.draw(runtime, &mut session_fonts, theme)?;
         first_draw = false;
         pipeline.error()?;
         if let Some((pipeline, _)) = &audio
@@ -2775,6 +2999,22 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                     if next.access.is_some() {
                         access = next.access;
                     }
+                    displays.remote_change(&desktop, &next);
+                    if requested_primary == Some(next.active_monitor) {
+                        displays.remember_primary(&next);
+                        requested_primary = None;
+                    }
+                    if desktop.active_monitor != next.active_monitor
+                        || desktop.smooth_scroll != next.smooth_scroll
+                    {
+                        scroll_queue.send(&events, wheel.reset())?;
+                        wheel = crate::scroll::Scroller::new(
+                            next.smooth_scroll,
+                            options.scroll_speed,
+                            options.scroll_direction,
+                        )
+                        .with_device(options.scroll_device);
+                    }
                     desktop = next;
                     stream_stats
                         .stream_fps
@@ -2788,11 +3028,12 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                         fps = desktop.fps,
                         "host acknowledged video configuration"
                     );
-                    send_all(&events, wheel.reset())?;
                     *image.lock().unwrap() = None;
                     pacer.clear();
                     hdr_frame = None;
                     hdr_frame_pending = false;
+                    frame_decoded_at = None;
+                    frame_latency = None;
                     initial_updates = initial_updates.saturating_sub(1);
                     switch_ack = !awaiting_initial
                         || (initial_updates == 0
@@ -2802,7 +3043,9 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                                 .is_none_or(|index| index == desktop.active_monitor));
                     notice = format!("Monitor {}", desktop.active_monitor + 1);
                 }
-                Update::Clipboard { text } if options.clipboard && clipboard_requested => {
+                Update::Clipboard { text }
+                    if clipboard_enabled(options, &desktop, access) && clipboard_requested =>
+                {
                     Event::Clipboard { text: text.clone() }.validate()?;
                     video
                         .clipboard()
@@ -2818,8 +3061,17 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                 Update::Cursor { cursor } => {
                     auto_lock.host_cursor(cursor.is_none());
                     remote_cursor.set_shape(cursor.as_ref());
+                    cursor_dirty = true;
+                    cursor_image = cursor.filter(|image| image.validate().is_ok());
+                    cursor_texture = None;
                 }
-                Update::CursorPosition { monitor, x, y } => host_pointer = Some((monitor, x, y)),
+                Update::CursorPosition { monitor, x, y } => {
+                    host_pointer = Some((monitor, x, y));
+                    // KWin can send positions before the first bitmap.
+                    if cursor_image.is_none() && !auto_lock.host_hidden {
+                        cursor_image = Some(fallback_pointer());
+                    }
+                }
                 Update::Rumble {
                     pad,
                     low,
@@ -2853,8 +3105,19 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                 _ => (),
             }
         }
+        let permitted = access.is_none_or(|a| a.permissions.gamepad);
+        let gamepads = if permitted {
+            desktop.gamepad_offer()
+        } else {
+            protocol::GamepadOffer::default()
+        };
+        let can_forward = controllers.available() && gamepads.any();
         let mut motion = None;
         let mut relative = (0_i32, 0_i32);
+        #[cfg(target_os = "macos")]
+        if let Some(receiver) = &mut receiver {
+            receiver.poll();
+        }
         for mut event in event_pump.poll_iter() {
             if matches!(event, SdlEvent::User { type_, .. } if type_ == WAKE_EVENT.load(Ordering::Relaxed))
             {
@@ -2863,6 +3126,46 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
             redraw = true;
             keyboard_capture.follow(displays.focused_window(canvas.window()));
             displays.route_pointer(&mut event, canvas.window());
+            // Consume the matching macOS record even when this wheel event is
+            // ignored (e.g. while switching monitors or waiting for a frame).
+            let device = if matches!(event, SdlEvent::MouseWheel { .. }) {
+                let (markers, device) = crate::scroll::platform::take(true);
+                for marker in markers {
+                    if scroll_window == canvas.window().id() {
+                        scroll_queue.send(&events, wheel.marker(marker, Instant::now()))?;
+                    } else {
+                        displays.scroll_marker(scroll_window, marker, Instant::now())?;
+                    }
+                }
+                device
+            } else {
+                None
+            };
+            if matches!(
+                event,
+                SdlEvent::MouseMotion { .. }
+                    | SdlEvent::MouseButtonDown { .. }
+                    | SdlEvent::MouseButtonUp { .. }
+                    | SdlEvent::MouseWheel { .. }
+            ) && let Some(id) = event.get_window_id()
+                && scroll_window != id
+            {
+                // Scrolling follows one host pointer across all windows. End
+                // the previous gesture before moving it to a different monitor.
+                if scroll_window == canvas.window().id() {
+                    scroll_queue.send(&events, wheel.reset())?;
+                } else {
+                    displays.reset_scroll(scroll_window)?;
+                }
+                scroll_window = id;
+            }
+            if matches!(event, SdlEvent::KeyDown { .. } | SdlEvent::KeyUp { .. }) {
+                // A queued Ctrl+wheel delta must precede Ctrl-up, including
+                // when a local shortcut consumes the key or releases all keys.
+                let now = Instant::now();
+                scroll_queue.send(&events, wheel.before_key(now))?;
+                displays.flush_scroll(now)?;
+            }
             // Moving focus between session windows must not release a remote
             // drag or held modifier. Leaving the entire session still must.
             if matches!(
@@ -2874,18 +3177,22 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
             ) && !displays.owns_keyboard_focus(canvas.window())
             {
                 motion = None;
+                scroll_queue.send(&events, wheel.reset())?;
+                displays.reset_scroll(scroll_window)?;
                 if pointer_lock.set(false) {
                     notice = "Mouse released after leaving the session window".into();
                 }
+                local_buttons.clear();
                 auto_lock.focus_lost();
                 shortcuts = crate::keyboard_capture::Shortcuts::default();
                 key_options.reset();
                 // Also centres and releases every host gamepad.
+                controllers.release_all();
                 send(&events, Event::ReleaseAll)?;
             }
             // SDL delivers controller input only while a session window has
             // focus (SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS is off by default).
-            if controllers.event(&event, &events, desktop.gamepad_offer())? {
+            if controllers.event(&event, &events, gamepads)? {
                 continue;
             }
             if let Some(action) = shortcuts.event(&event, keyboard_capture.active()) {
@@ -2893,6 +3200,7 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                 match action {
                     Action::Toggle => {
                         motion = None;
+                        controllers.release_all();
                         send(&events, Event::ReleaseAll)?;
                         notice = toggle_keyboard_capture(
                             &mut keyboard_capture,
@@ -2901,17 +3209,8 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                     }
                     Action::PointerLock => {
                         motion = None;
-                        notice = if pointer_lock.active() {
-                            pointer_lock.set(false);
-                            auto_lock.released_by_user();
-                            "Mouse released".into()
-                        } else if !desktop.relative_pointer {
-                            "Host does not support mouse lock; update the host".into()
-                        } else if pointer_lock.set(true) {
-                            "Mouse locked for games \u{2014} Ctrl+Alt+M releases".into()
-                        } else {
-                            "Mouse lock unavailable on this display".into()
-                        };
+                        relative = (0, 0);
+                        notice = pointer_lock.toggle(&mut auto_lock, desktop.relative_pointer);
                     }
                     Action::Microphone => {
                         notice = match &microphone {
@@ -3007,7 +3306,7 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
             {
                 send(&events, pending)?;
             }
-            if displays.event(&event, &desktop, runtime)? {
+            if displays.event(&event, &desktop, runtime, device)? {
                 continue;
             }
             if let Some(id) = event.get_window_id()
@@ -3018,35 +3317,71 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
             if let SdlEvent::MouseMotion {
                 x, y, mousestate, ..
             } = event
+                && !pointer_lock.active()
             {
                 redraw |= chrome.update(
+                    canvas.window().size().0,
                     Some((x, y)),
                     mousestate.left() || mousestate.right() || mousestate.middle(),
                 );
             }
-            // Toolbar is local UI. Never forward its clicks or held modifier keys.
-            if let SdlEvent::MouseButtonDown {
-                mouse_btn: MouseButton::Left,
-                x,
-                y,
-                ..
-            } = event
-                && !pointer_lock.active()
-                && chrome.visible()
-                && chrome.blocks_pointer(y)
+            // Keep both halves of every local gesture here, even if hiding
+            // the toolbar or changing fullscreen geometry moves its target.
+            if !local_buttons.is_empty() && matches!(event, SdlEvent::MouseMotion { .. }) {
+                continue;
+            }
+            if let SdlEvent::MouseButtonUp { mouse_btn, .. } = event
+                && let Some(i) = local_buttons.iter().position(|&b| b == mouse_btn)
             {
+                local_buttons.swap_remove(i);
+                continue;
+            }
+            if let SdlEvent::MouseButtonDown {
+                mouse_btn, x, y, ..
+            } = event
+                && let Some((x, y)) = (if pointer_lock.active() {
+                    // Never act on SDL's frozen pre-lock position.
+                    locked_point(
+                        cursor_image.as_ref(),
+                        host_pointer,
+                        desktop.active_monitor,
+                        chrome.rect(canvas.window().size(), size),
+                    )
+                } else {
+                    Some((x, y))
+                })
+                && chrome.blocks_pointer(x, y, canvas.window().size().0)
+            {
+                if !local_buttons.contains(&mouse_btn) {
+                    local_buttons.push(mouse_btn);
+                }
+                let control = toolbar::hit(x, y, canvas.window().size().0, can_forward);
+                if !(mouse_btn == MouseButton::Left
+                    || (mouse_btn == MouseButton::Right && control == Some(Control::Gamepad)))
+                    || !chrome.visible()
+                    || !crate::fullscreen::toolbar(canvas.window().size().0).contains_point((x, y))
+                {
+                    continue;
+                }
+                // Do not forward a toolbar click or disconnect on a delayed position.
+                if pointer_lock.active() && control != Some(Control::Mouse) {
+                    notice = shortcut!("Release mouse to use controls", "M").into();
+                    continue;
+                }
+                // Toolbar is local UI. Release held modifiers before actions.
                 motion = None;
-                send_all(&events, wheel.reset())?;
+                scroll_queue.send(&events, wheel.reset())?;
+                controllers.release_all();
                 send(&events, Event::ReleaseAll)?;
-                if keyboard_capture_rect().contains_point((x, y)) {
+                if control == Some(Control::Keyboard) {
                     notice = toggle_keyboard_capture(
                         &mut keyboard_capture,
                         Some(canvas.window().clone()),
                     );
                     continue;
                 }
-                if display_mode_rect().contains_point((x, y)) {
-                    if chrome.fullscreen() && displays.active() {
+                if control == Some(Control::Displays) {
+                    if chrome.fullscreen() && displays.wanted() {
                         displays.stop();
                         notice = "Using this local display only".into();
                     } else if desktop.multimonitor
@@ -3077,15 +3412,16 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                     }
                     continue;
                 }
-                match toolbar_hit(x, y, canvas.window().size().0) {
-                    Some(0) if !switching && desktop.monitors.len() > 1 => {
+                match control {
+                    Some(Control::Monitor) if !switching && desktop.monitors.len() > 1 => {
                         let index = (desktop.active_monitor + 1) % desktop.monitors.len();
                         send(&events, Event::SelectMonitor { index })?;
+                        requested_primary = Some(index);
                         switching = true;
                         switch_ack = false;
                         notice = "Switching monitor…".into();
                     }
-                    Some(1) => {
+                    Some(Control::Audio) => {
                         muted = !muted;
                         if let Some((pipeline, _)) = &audio {
                             pipeline.set_audio_muted(muted)?;
@@ -3099,7 +3435,7 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                         }
                         .into();
                     }
-                    Some(2) if options.clipboard && desktop.clipboard => {
+                    Some(Control::Send) if clipboard_enabled(options, &desktop, access) => {
                         match video.clipboard().clipboard_text() {
                             Ok(text) => {
                                 let event = Event::Clipboard { text };
@@ -3114,15 +3450,16 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                             Err(error) => notice = error,
                         }
                     }
-                    Some(3) if options.clipboard && desktop.clipboard => {
+                    Some(Control::Get) if clipboard_enabled(options, &desktop, access) => {
                         send(&events, Event::ClipboardRequest)?;
                         clipboard_requested = true;
                         notice = "Fetching clipboard…".into();
                     }
-                    Some(2 | 3) => {
-                        notice = "Clipboard requires --clipboard on both host and client".into()
+                    Some(Control::Send | Control::Get) => {
+                        notice =
+                            "Clipboard requires permission and --clipboard on both sides".into()
                     }
-                    Some(4) => {
+                    Some(Control::Fullscreen) => {
                         if chrome.fullscreen() {
                             displays.stop();
                             if let Some(saved) = placement.take() {
@@ -3146,12 +3483,35 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                             }
                         }
                     }
-                    Some(5) => {
+                    Some(Control::ActualSize) => {
+                        chrome.pixel_perfect = !chrome.pixel_perfect;
+                        displays.set_pixel_perfect(chrome.pixel_perfect);
+                        let output = canvas.output_size().map_err(anyhow::Error::msg)?;
+                        notice = if !chrome.pixel_perfect {
+                            "Fitting video to the window"
+                        } else if size.0 > output.0 || size.1 > output.1 {
+                            "1:1 selected. Video is larger than the window, so it is scaled down to fit."
+                        } else {
+                            "Showing video at 1:1 physical pixels"
+                        }.into();
+                    }
+                    Some(Control::Reconnect) => {
                         reconnect = true;
                         break 'running;
                     }
-                    Some(6) => break 'running,
-                    Some(7) => stats_page = (stats_page + 1) % (crate::overlay::STATS_PAGES + 1),
+                    Some(Control::Disconnect) => break 'running,
+                    Some(Control::Stats) => {
+                        stats_page = (stats_page + 1) % (crate::overlay::STATS_PAGES + 1)
+                    }
+                    Some(Control::Gamepad) => {
+                        controllers.toggle(&events, gamepads, mouse_btn == MouseButton::Right)?;
+                        notice = controllers.status();
+                    }
+                    Some(Control::Mouse) => {
+                        relative = (0, 0);
+                        notice = pointer_lock.toggle(&mut auto_lock, desktop.relative_pointer);
+                    }
+                    Some(Control::Hide) => chrome.hide(),
                     _ => (),
                 }
                 continue;
@@ -3190,18 +3550,19 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                     ..
                 } => protocol::evdev(code).map(|code| Event::Key { code, down: false }),
                 SdlEvent::MouseMotion { xrel, yrel, .. } if pointer_lock.active() => {
+                    scroll_queue.send(&events, wheel.flush(Instant::now()))?;
                     relative.0 = relative.0.saturating_add(xrel);
                     relative.1 = relative.1.saturating_add(yrel);
                     None
                 }
                 SdlEvent::MouseButtonDown { mouse_btn, .. } if pointer_lock.active() => {
-                    send_all(&events, wheel.flush(Instant::now()))?;
+                    scroll_queue.send(&events, wheel.flush(Instant::now()))?;
                     flush_relative(&events, &mut relative)?;
                     button(mouse_btn, desktop.extra_mouse_buttons)
                         .map(|button| Event::Button { button, down: true })
                 }
                 SdlEvent::MouseButtonUp { mouse_btn, .. } if pointer_lock.active() => {
-                    send_all(&events, wheel.flush(Instant::now()))?;
+                    scroll_queue.send(&events, wheel.flush(Instant::now()))?;
                     flush_relative(&events, &mut relative)?;
                     button(mouse_btn, desktop.extra_mouse_buttons).map(|button| Event::Button {
                         button,
@@ -3209,6 +3570,7 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                     })
                 }
                 SdlEvent::MouseMotion { x, y, .. } => {
+                    scroll_queue.send(&events, wheel.flush(Instant::now()))?;
                     motion = chrome
                         .pointer(x, y, canvas.window().size(), size)
                         .map(|(x, y)| Event::Motion { x, y });
@@ -3218,9 +3580,9 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                     mouse_btn, x, y, ..
                 } => {
                     motion = None;
-                    send_all(&events, wheel.flush(Instant::now()))?;
+                    scroll_queue.send(&events, wheel.flush(Instant::now()))?;
                     if let Some((x, y)) = chrome.pointer(x, y, canvas.window().size(), size) {
-                        send(&events, Event::Motion { x, y })?;
+                        send_pointer_input(&events, Event::Motion { x, y })?;
                         button(mouse_btn, desktop.extra_mouse_buttons)
                             .map(|button| Event::Button { button, down: true })
                     } else {
@@ -3231,9 +3593,9 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                     mouse_btn, x, y, ..
                 } => {
                     motion = None;
-                    send_all(&events, wheel.flush(Instant::now()))?;
+                    scroll_queue.send(&events, wheel.flush(Instant::now()))?;
                     if let Some((x, y)) = chrome.pointer(x, y, canvas.window().size(), size) {
-                        send(&events, Event::Motion { x, y })?;
+                        send_pointer_input(&events, Event::Motion { x, y })?;
                     }
                     button(mouse_btn, desktop.extra_mouse_buttons).map(|button| Event::Button {
                         button,
@@ -3254,11 +3616,8 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                     // mouse state. Never let a coalesced motion follow a wheel
                     // event and rewind the remote pointer after scrolling.
                     let now = Instant::now();
-                    let (markers, device) = crate::scroll::platform::take(true);
-                    for marker in markers {
-                        send_all(&events, wheel.marker(marker, now))?;
-                    }
                     let target = if pointer_lock.active() {
+                        scroll_queue.target = None;
                         flush_relative(&events, &mut relative)?;
                         crate::scroll::Target::Locked
                     } else {
@@ -3269,7 +3628,7 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                                 crate::scroll::Target::Desktop(x, y)
                             })
                     };
-                    send_all(
+                    scroll_queue.send(
                         &events,
                         wheel.wheel(
                             (x, y),
@@ -3283,11 +3642,19 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                     None
                 }
                 SdlEvent::Window {
-                    win_event: WindowEvent::FocusLost | WindowEvent::FocusGained,
+                    win_event: focus @ (WindowEvent::FocusLost | WindowEvent::FocusGained),
                     ..
                 } => {
+                    if focus == WindowEvent::FocusGained && theme_refresh.is_none() {
+                        // Portal and OS appearance queries must not block video.
+                        let (sender, receiver) = std::sync::mpsc::channel();
+                        theme_refresh = Some(receiver);
+                        runtime.spawn_blocking(move || {
+                            let _ = sender.send(crate::appearance::Theme::system());
+                        });
+                    }
                     motion = None;
-                    send_all(&events, wheel.reset())?;
+                    scroll_queue.send(&events, wheel.reset())?;
                     None
                 }
                 SdlEvent::RenderTargetsReset { .. } | SdlEvent::RenderDeviceReset { .. } => {
@@ -3306,24 +3673,22 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                 send(&events, event)?;
             }
         }
-        // Coalesced trackpad deltas and gesture ends. Pointer movement after
-        // the last wheel event in this batch must not overtake its deltas.
-        if motion.is_some() || relative != (0, 0) {
-            send_all(&events, wheel.flush(Instant::now()))?;
-        }
         // Phases after the batch's last wheel event (a lift, a touch that
         // stops coasting, momentum's end).
         for marker in crate::scroll::platform::take(false).0 {
-            send_all(&events, wheel.marker(marker, Instant::now()))?;
-            displays.scroll_marker(marker, Instant::now())?;
+            if scroll_window == canvas.window().id() {
+                scroll_queue.send(&events, wheel.marker(marker, Instant::now()))?;
+            } else {
+                displays.scroll_marker(scroll_window, marker, Instant::now())?;
+            }
         }
-        send_all(&events, wheel.poll(Instant::now()))?;
+        scroll_queue.send(&events, wheel.poll(Instant::now()))?;
         displays.poll_scroll(Instant::now())?;
         flush_relative(&events, &mut relative)?;
         if let Some(event) = motion {
             send(&events, event)?;
         }
-        controllers.flush(&events, desktop.gamepad_offer())?;
+        controllers.flush(&events, gamepads)?;
         if let Some(text) = controllers.take_notice() {
             notice = text;
             redraw = true;
@@ -3340,10 +3705,11 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
             frame
         });
         if let Some(mut frame) = next_frame.filter(|frame| {
-            frame.decoder_recovery
-                == stream_stats
-                    .decoder_recoveries
-                    .load(std::sync::atomic::Ordering::Relaxed)
+            (frame.surface.is_none() || hdr_presenter.is_some())
+                && frame.decoder_recovery
+                    == stream_stats
+                        .decoder_recoveries
+                        .load(std::sync::atomic::Ordering::Relaxed)
                 && video_generation_matches(desktop.video_start_group, frame.video_group)
         }) {
             redraw = true;
@@ -3364,23 +3730,65 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
             }
             'frame: {
                 if let Some(gpu) = frame.gpu.take() {
-                    // Zero-copy: keep the decoded surface; it is drawn on the GPU below.
-                    size = (frame.width, frame.height);
-                    texture = None;
-                    gpu_frame = Some(gpu);
-                    last_frame = Instant::now();
-                    if switch_ack && frame.width == desktop.width && frame.height == desktop.height
+                    #[cfg(windows)]
                     {
-                        switching = false;
-                        awaiting_initial = false;
-                        switch_ack = false;
+                        // A queued surface can still arrive after the fallback.
+                        let Some(presenter) = &mut d3d11 else {
+                            continue 'running;
+                        };
+                        set_nv12_conversion();
+                        let next_size = (frame.width, frame.height);
+                        if let Err(error) =
+                            presenter.transfer(&creator, &mut texture, next_size, &gpu)
+                        {
+                            tracing::warn!(%error, "D3D11 presentation unavailable; switching to SDL upload");
+                            pipeline.download_gpu_frames()?;
+                            d3d11 = None;
+                            texture = None;
+                            gpu_frame = None;
+                            frame_decoded_at = None;
+                            frame_latency = None;
+                            pacer.clear();
+                            continue 'running;
+                        }
+                        if gpu_frame.is_none() {
+                            tracing::info!("D3D11VA GPU-resident NV12 presentation active");
+                        }
                     }
-                    frames += 1;
-                    total_frames += 1;
+                    #[cfg(not(windows))]
+                    {
+                        texture = None;
+                    }
+                    size = (frame.width, frame.height);
+                    gpu_frame = Some(gpu);
                     break 'frame;
                 }
+                #[cfg(windows)]
+                {
+                    d3d11 = None;
+                    // A streaming texture is required even on same-size CPU recovery.
+                    if gpu_frame.is_some() {
+                        texture = None;
+                    }
+                }
                 let native_frame = frame.hdr.is_some() || frame.surface.is_some();
-                if size != (frame.width, frame.height) && !native_frame {
+                if !native_frame && hdr_presenter.is_some() {
+                    // A stale hardware probe or runtime decoder recovery can
+                    // switch VideoToolbox to software before the first draw.
+                    hdr_presenter = None;
+                    hdr_frame = None;
+                    hdr_frame_pending = false;
+                }
+                // Software recovery can switch away from a GPU surface at
+                // the same size. Never draw it over the new SDL texture.
+                #[cfg(target_os = "linux")]
+                if zero_copy.is_some() {
+                    // Release device registrations while the previous
+                    // decoder surface and the renderer are still alive.
+                    zero_copy = None;
+                }
+                gpu_frame = None;
+                if (texture.is_none() || size != (frame.width, frame.height)) && !native_frame {
                     size = (frame.width, frame.height);
                     if frame.nv12.is_some() {
                         set_nv12_conversion();
@@ -3454,9 +3862,16 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
             }
             .min(Duration::from_secs(1).saturating_sub(stats.elapsed()))
             // Coalesced trackpad deltas and the gesture's end are on time.
-            .min(wheel.deadline().map_or(Duration::MAX, |due| {
-                due.saturating_duration_since(Instant::now())
-            }));
+            .min(
+                wheel
+                    .deadline()
+                    .into_iter()
+                    .chain(displays.scroll_deadline())
+                    .min()
+                    .map_or(Duration::MAX, |due| {
+                        due.saturating_duration_since(Instant::now())
+                    }),
+            );
             // A paced frame due within ~2 ms: sleep exactly instead of
             // SDL's millisecond wait, so the cadence stays even.
             if let Some(due) = pacer.next_due() {
@@ -3473,6 +3888,23 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                     continue;
                 }
             }
+            // SDL backends that poll for user events can leave a decoded
+            // frame waiting for a millisecond (a quarter of a 240 Hz frame).
+            // Wake directly while streaming. Pump native input at least once
+            // per millisecond and return to SDL's idle wait on a static screen.
+            #[cfg(target_os = "linux")]
+            if woken
+                && desktop.fps >= 120
+                && last_video_present.is_some_and(|at| at.elapsed() < Duration::from_millis(20))
+            {
+                let guard = FRAME_LOCK.lock().unwrap();
+                let _wake = FRAME_READY
+                    .wait_timeout_while(guard, wait.min(Duration::from_millis(1)), |_| {
+                        !WAKE_QUEUED.load(Ordering::Acquire)
+                    })
+                    .unwrap();
+                continue;
+            }
             let wait_ms = wait.as_micros().div_ceil(1000).clamp(1, 1000) as i32;
             unsafe {
                 sdl2::sys::SDL_WaitEventTimeout(std::ptr::null_mut(), wait_ms);
@@ -3482,45 +3914,73 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
         deferred_redraw = false;
         let mut layers: Vec<&str> = Vec::new();
         let window_size = canvas.window().size();
-        canvas.set_logical_size(window_size.0.max(1), window_size.1.max(TOOLBAR_HEIGHT + 1))?;
-        canvas.set_draw_color(sdl2::pixels::Color::RGB(12, 15, 20));
-        canvas.clear();
-        if let Some(texture) = &texture {
-            canvas
-                .copy(texture, None, chrome.rect(window_size, size))
-                .map_err(anyhow::Error::msg)?;
-            layers.push("video (SDL texture)");
+        // Video is placed in drawable pixels. Logical UI coordinates alone
+        // cannot represent a single physical pixel margin on a Retina panel.
+        let output_size = canvas.output_size().map_err(anyhow::Error::msg)?;
+        let destination = chrome.video_rect(output_size, size);
+        let metal = hdr_presenter.is_some() && hdr_frame.is_some();
+        if !metal {
+            canvas.set_logical_size(0, 0)?;
+            canvas.set_draw_color(sdl2::pixels::Color::RGB(12, 15, 20));
+            canvas.clear();
+            if let Some(texture) = &texture {
+                canvas
+                    .copy(texture, None, destination)
+                    .map_err(anyhow::Error::msg)?;
+                layers.push("video (SDL texture)");
+            }
+            #[cfg(any(target_os = "linux", windows))]
+            if let Some(_frame) = gpu_frame.as_ref() {
+                #[cfg(target_os = "linux")]
+                if !ZeroCopy::draw_or_download(
+                    &mut zero_copy,
+                    &mut canvas,
+                    _frame,
+                    destination,
+                    &pipeline,
+                )? {
+                    canvas.set_logical_size(window_size.0.max(1), window_size.1.max(1))?;
+                    gpu_frame = None;
+                    frame_decoded_at = None;
+                    frame_latency = None;
+                    pacer.clear();
+                    continue;
+                }
+                if new_frame {
+                    if total_frames == 0 {
+                        tracing::info!(
+                            width = destination.width(),
+                            height = destination.height(),
+                            "GPU video viewport"
+                        );
+                    }
+                    last_frame = Instant::now();
+                    if switch_ack && size == (desktop.width, desktop.height) {
+                        switching = false;
+                        awaiting_initial = false;
+                        switch_ack = false;
+                    }
+                    frames += 1;
+                    total_frames += 1;
+                }
+                #[cfg(target_os = "linux")]
+                layers.push("video (zero-copy GL)");
+            }
+            canvas.set_logical_size(window_size.0.max(1), window_size.1.max(1))?;
         }
-        #[cfg(target_os = "linux")]
-        if let (Some(presenter), Some(frame)) = (zero_copy.as_mut(), gpu_frame.as_ref())
-            && let Err(error) = presenter.draw(&mut canvas, frame, chrome.rect(window_size, size))
-        {
-            // Never show a frozen or black picture: switch this process to the
-            // CPU NV12 path and reconnect.
-            tracing::warn!(
-                error = format!("{error:#}"),
-                "zero-copy presentation failed; reconnecting with CPU presentation"
-            );
-            ZERO_COPY_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
-            return Ok(true);
-        }
-        #[cfg(target_os = "linux")]
-        if zero_copy.is_some() && gpu_frame.is_some() {
-            layers.push("video (zero-copy GL)");
-        }
-        if hdr_presenter.is_some() && hdr_frame.is_some() {
+        if metal {
             layers.push("video (Metal layer; UI composited on it)");
         }
         if stats.elapsed() >= Duration::from_secs(1) || stats_lines.is_empty() {
             let snapshot = stream_stats.snapshot();
             let elapsed = stats.elapsed().as_secs_f64().max(0.001);
             // The first HUD paint is not a rate sample: wait for a full interval.
-            fps = if elapsed >= 1.0 {
+            let fps = if elapsed >= 1.0 {
                 frames as f64 / elapsed
             } else {
                 0.0
             };
-            mbps = if elapsed >= 1.0 {
+            let mbps = if elapsed >= 1.0 {
                 snapshot.received_bytes.saturating_sub(previous_bytes) as f64 * 8.0
                     / elapsed
                     / 1_000_000.0
@@ -3635,11 +4095,14 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                     }
                 ),
                 format!(
-                    "Scrolling             {}   |   direction {}",
-                    if desktop.smooth_scroll {
+                    "Scrolling             {:?}   |   {}   |   direction {}",
+                    options.scroll_device,
+                    if desktop.smooth_scroll
+                        && options.scroll_device != crate::scroll::DeviceMode::Wheel
+                    {
                         format!("smooth pixels x{:.1}", options.scroll_speed)
                     } else {
-                        "whole notches (host)".to_owned()
+                        "whole notches".to_owned()
                     },
                     options.scroll_direction.label()
                 ),
@@ -3669,8 +4132,13 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                         format!(
                             "{}{}",
                             audio_settings.label(),
-                            match (options.audio_format, options.audio_bitrate) {
-                                (None, None) if desktop.audio_options => "   |   host default",
+                            match (
+                                options.audio_format,
+                                options.audio_bitrate,
+                                options.audio_channels
+                            ) {
+                                (None, None, None) if desktop.audio_options =>
+                                    "   |   host default",
                                 _ if !desktop.audio_options => "   |   older host: fixed",
                                 _ => "",
                             }
@@ -3713,15 +4181,15 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                 ),
                 match desktop.stepped_down {
                     Some(step) => format!(
-                        "Network step-down     from {} wide at {} fps   |   link ~{:.1} Mbps",
+                        "Quality adjustment     from {} wide at {} fps   |   target {:.1} Mbps",
                         step.width,
                         step.fps,
                         f64::from(step.kbps) / 1000.0
                     ),
                     None if desktop.network_feedback => {
-                        "Network step-down     none (full negotiated stream)".into()
+                        "Quality adjustment     none (full negotiated stream)".into()
                     }
-                    None => "Network step-down     not supported by host".into(),
+                    None => "Quality adjustment     not supported by host".into(),
                 },
                 format!(
                     "Local display         {} x {} px at {}   |   {presentation}",
@@ -3748,6 +4216,18 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                         f64::from(output.0) / f64::from(window.0.max(1))
                     )
                 },
+                format!(
+                    "Video viewport        {}x{} px | {}",
+                    destination.width(),
+                    destination.height(),
+                    if size == (destination.width(), destination.height()) {
+                        "1:1"
+                    } else if chrome.pixel_perfect {
+                        "reduced to fit"
+                    } else {
+                        "fit window"
+                    }
+                ),
                 format!(
                     "Layers (last frame)   {}",
                     if last_layers.is_empty() {
@@ -3810,21 +4290,33 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                 format!("Graphics device       {graphics_name}"),
                 format!(
                     "Pixel path            {}",
-                    if native_surface {
+                    if hdr_frame
+                        .as_ref()
+                        .is_some_and(|frame| frame.surface.is_some())
+                    {
                         "VideoToolbox surface / Metal (no video CPU copy)"
                     } else if gpu_frame.is_some() {
                         #[cfg(target_os = "linux")]
                         {
                             zero_copy.as_ref().map_or("", ZeroCopy::pixel_path)
                         }
-                        #[cfg(not(target_os = "linux"))]
+                        #[cfg(windows)]
+                        {
+                            "D3D11VA / D3D11 NV12 (no video CPU copy)"
+                        }
+                        #[cfg(not(any(windows, target_os = "linux")))]
                         ""
                     } else if desktop.dynamic_range == protocol::DynamicRange::Hdr10 {
                         "P010 CPU copy / Metal upload"
-                    } else if prefer_nv12 {
+                    } else if texture
+                        .as_ref()
+                        .is_some_and(|t| t.query().format == PixelFormatEnum::NV12)
+                    {
                         "NV12 upload / renderer color conversion"
-                    } else {
+                    } else if texture.is_some() {
                         "RGB CPU conversion / upload"
+                    } else {
+                        "Waiting for decoded frame"
                     }
                 ),
                 format!(
@@ -3911,184 +4403,119 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
             frames = 0;
         }
         use sdl2::pixels::Color;
-        // Notices show for five seconds: in the toolbar, or as a toast when
-        // it is hidden (fullscreen).
+        // Hints and notices float below the controls without resizing video.
         if previous_notice != notice {
             previous_notice.clone_from(&notice);
             notice_at = Instant::now();
         }
         let notice_fresh = !notice.is_empty() && notice_at.elapsed() < Duration::from_secs(5);
+        let mut hint = None;
+        let mut toolbar_content = None;
         if chrome.visible() {
             layers.push("toolbar");
-            canvas.set_draw_color(Color::RGB(21, 27, 38));
-            canvas
-                .fill_rect(Rect::new(0, 0, window_size.0, TOOLBAR_HEIGHT))
-                .map_err(anyhow::Error::msg)?;
-            canvas.set_draw_color(Color::RGB(46, 57, 74));
-            canvas
-                .fill_rect(Rect::new(0, TOOLBAR_HEIGHT as i32 - 1, window_size.0, 1))
-                .map_err(anyhow::Error::msg)?;
             let mouse = event_pump.mouse_state();
-            let hover = toolbar_hit(mouse.x(), mouse.y(), window_size.0);
-            let fullscreen = canvas.window().fullscreen_state() != sdl2::video::FullscreenType::Off;
-            let labels = [
-                format!("Display {}", desktop.active_monitor + 1),
-                if audio.is_none() {
-                    "Audio"
-                } else if muted {
-                    "Muted"
+            let state = toolbar::State {
+                hover: if pointer_lock.active() {
+                    locked_point(
+                        cursor_image.as_ref(),
+                        host_pointer,
+                        desktop.active_monitor,
+                        chrome.rect(window_size, size),
+                    )
+                    .and_then(|(x, y)| toolbar::hit(x, y, window_size.0, can_forward))
+                    .filter(|control| *control == Control::Mouse)
+                } else if pointer_here {
+                    toolbar::hit(mouse.x(), mouse.y(), window_size.0, can_forward)
                 } else {
-                    "Audio"
-                }
-                .into(),
-                "Send".into(),
-                "Get".into(),
-                if fullscreen { "Window" } else { "Full" }.into(),
-                "Retry".into(),
-                "Disconnect".into(),
-                "Stats".into(),
-            ];
-            for (index, label) in labels.iter().enumerate() {
-                let rect = toolbar_rect(index, window_size.0);
-                let enabled = match index {
-                    0 => desktop.monitors.len() > 1 && !switching,
-                    1 => audio.is_some(),
-                    2 | 3 => options.clipboard && desktop.clipboard,
-                    _ => true,
-                };
-                let active = (index == 1 && audio.is_some() && !muted)
-                    || (index == 4 && fullscreen)
-                    || (index == 7 && stats_page != 0);
-                canvas.set_draw_color(if hover == Some(index) && enabled {
-                    if index == 6 {
-                        Color::RGB(114, 47, 59)
-                    } else {
-                        Color::RGB(51, 69, 91)
-                    }
-                } else if active {
-                    Color::RGB(27, 68, 75)
-                } else {
-                    Color::RGB(30, 38, 51)
-                });
-                canvas.fill_rect(rect).map_err(anyhow::Error::msg)?;
-                canvas.set_draw_color(if active {
-                    Color::RGB(71, 196, 172)
-                } else {
-                    Color::RGB(48, 61, 79)
-                });
-                canvas.draw_rect(rect).map_err(anyhow::Error::msg)?;
-                session_text(
+                    None
+                },
+                monitor: desktop.active_monitor + 1,
+                pixel_perfect: chrome.pixel_perfect,
+                can_switch: desktop.monitors.len() > 1 && !switching,
+                audio: audio.is_some(),
+                muted,
+                stats: stats_page != 0,
+                keyboard: keyboard_capture.active(),
+                mouse_locked: pointer_lock.active(),
+                can_lock: desktop.relative_pointer,
+                can_forward,
+                gamepad: can_forward && controllers.forwarding(),
+                displays: displays.wanted(),
+                clipboard: clipboard_enabled(options, &desktop, access),
+                fullscreen: chrome.fullscreen(),
+            };
+            hint = if state.hover == Some(Control::Gamepad) {
+                Some(controllers.status())
+            } else {
+                state.hint().map(str::to_owned)
+            };
+            toolbar_content = Some((state, rtt.map(|value| value.as_millis())));
+        } else {
+            layers.push("reveal strip");
+        }
+        let chrome_key = (toolbar_content, window_size, output_size, theme);
+        let chrome_changed = metal && metal_chrome != Some(chrome_key);
+        if !metal || chrome_changed || snapshot_request.window {
+            if metal {
+                canvas.set_logical_size(window_size.0.max(1), window_size.1.max(1))?;
+                canvas.set_draw_color(Color::RGB(12, 15, 20));
+                canvas.clear();
+            }
+            if let Some((state, _)) = toolbar_content {
+                let latency =
+                    rtt.map_or_else(|| "— ms".into(), |v| format!("{} ms", v.as_millis()));
+                state.draw(
                     &mut canvas,
-                    &creator,
-                    &mut session_fonts,
-                    &mut text_cache,
-                    label,
-                    Rect::new(rect.x() + 9, rect.y() + 9, rect.width() - 18, 20),
-                    if !enabled {
-                        Color::RGB(126, 137, 153)
-                    } else if index == 6 {
-                        Color::RGB(255, 161, 166)
-                    } else {
-                        Color::RGB(223, 233, 243)
+                    window_size.0,
+                    theme,
+                    |canvas, label, rect, color| {
+                        session_text(
+                            canvas,
+                            &creator,
+                            &mut session_fonts,
+                            &mut text_cache,
+                            label,
+                            rect,
+                            color,
+                        )
                     },
+                    session_name,
+                    &latency,
+                )?;
+            } else {
+                crate::appearance::rounded(
+                    &mut canvas,
+                    reveal_rect(window_size.0),
+                    theme.accent,
+                    2,
                 )?;
             }
-            let hint = match hover {
-                Some(0) => "Display · switch to the next remote monitor",
-                Some(1) => "Audio · toggle playback (requires host audio)",
-                Some(2) => "Send text · copy your clipboard to the remote desktop",
-                Some(3) => "Get text · copy remote text to your clipboard",
-                Some(4) => "Fullscreen · fill local displays; move to top to reveal controls",
-                Some(5) => "Reconnect · release held keys and start a fresh connection",
-                Some(6) => "Disconnect · end this session safely (Ctrl+Alt+Q)",
-                Some(7) => "Stats for nerds · measured streaming performance (F8)",
-                _ => "",
-            };
-            let status = if !hint.is_empty() {
-                hint.into()
-            } else if notice_fresh {
-                notice.clone()
-            } else {
-                format!(
-                    "CONNECTED   ·   Display {} of {}   ·   {} × {}   ·   {}   ·   {fps:.0} fps   ·   {mbps:.1} Mbps",
-                    desktop.active_monitor + 1,
-                    desktop.monitors.len(),
-                    size.0,
-                    size.1,
-                    desktop.dynamic_range.label()
-                )
-            };
-            let status = if options.forward_ssh_agent {
-                format!("SSH AGENT SHARED | {status}")
-            } else {
-                status
-            };
-            let status = if keyboard_capture.active() {
-                format!("Ctrl+Alt+K releases keys | {status}")
-            } else {
-                status
-            };
-            session_text(
-                &mut canvas,
-                &creator,
-                &mut session_fonts,
-                &mut text_cache,
-                &status,
-                Rect::new(326, 55, window_size.0.saturating_sub(340), 20),
-                Color::RGB(146, 167, 188),
-            )?;
-            let mode = display_mode_rect();
-            let bind = keyboard_capture_rect();
-            canvas.set_draw_color(if keyboard_capture.active() {
-                Color::RGB(27, 68, 75)
-            } else {
-                Color::RGB(30, 48, 62)
-            });
-            canvas.fill_rect(bind).map_err(anyhow::Error::msg)?;
-            session_text(
-                &mut canvas,
-                &creator,
-                &mut session_fonts,
-                &mut text_cache,
-                if keyboard_capture.active() {
-                    "Keys bound"
-                } else {
-                    "Bind keys"
-                },
-                Rect::new(bind.x() + 8, bind.y() + 4, bind.width() - 16, 20),
-                Color::RGB(160, 223, 212),
-            )?;
-            canvas.set_draw_color(Color::RGB(30, 48, 62));
-            canvas.fill_rect(mode).map_err(anyhow::Error::msg)?;
-            session_text(
-                &mut canvas,
-                &creator,
-                &mut session_fonts,
-                &mut text_cache,
-                if displays.active() {
-                    "Use one display"
-                } else {
-                    "Use all displays"
-                },
-                Rect::new(mode.x() + 8, mode.y() + 4, mode.width() - 16, 20),
-                Color::RGB(160, 223, 212),
-            )?;
+        }
+        let mut toast_text = if notice_fresh {
+            notice.clone()
         } else {
-            canvas.set_draw_color(Color::RGB(99, 218, 193));
-            layers.push("reveal strip");
-            canvas
-                .fill_rect(reveal_rect(window_size.0))
-                .map_err(anyhow::Error::msg)?;
+            hint.unwrap_or_default()
+        };
+        if options.forward_ssh_agent {
+            toast_text = format!("SSH AGENT SHARED   {toast_text}");
+        }
+        if keyboard_capture.active() {
+            toast_text = format!("{}   {toast_text}", shortcut!("Release keyboard", "K"));
         }
         // Overlays, laid out so none covers another (src/overlay.rs).
         let shown = warnings.visible(Instant::now());
         let guest_lines = guest_panel.lines(Instant::now());
-        let page_lines = if stats_page == 0 {
-            Vec::new()
-        } else {
-            crate::overlay::stats_page(&stats_lines, stats_page, keyboard_capture.active())
-        };
-        let toast = !chrome.visible() && notice_fresh;
+        let page = (stats_page != 0).then_some((stats, stats_page, keyboard_capture.active()));
+        if page_key != page {
+            page_lines = match page {
+                Some((_, index, captured)) => {
+                    crate::overlay::stats_page(&stats_lines, index, captured)
+                }
+                None => Vec::new(),
+            };
+            page_key = page;
+        }
+        let toast = !toast_text.is_empty();
         let placed = crate::overlay::layout(
             window_size,
             chrome.rect(window_size, size),
@@ -4101,152 +4528,165 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                 warning_lines: shown.len(),
             },
         );
-        let line_height = crate::overlay::PANEL_LINE as i32;
-        let mut text_panel = |canvas: &mut sdl2::render::Canvas<sdl2::video::Window>,
-                              panel: Rect,
-                              fill: Color,
-                              border: Color,
-                              ink: Color,
-                              lines: &[&str]|
-         -> Result<()> {
-            canvas.set_draw_color(fill);
-            canvas.fill_rect(panel).map_err(anyhow::Error::msg)?;
-            canvas.set_draw_color(border);
-            canvas.draw_rect(panel).map_err(anyhow::Error::msg)?;
-            for (index, text) in lines.iter().enumerate() {
-                session_text(
-                    canvas,
-                    &creator,
-                    &mut session_fonts,
-                    &mut text_cache,
-                    text,
-                    Rect::new(
-                        panel.x() + 10,
-                        panel.y() + 6 + index as i32 * line_height,
-                        panel.width().saturating_sub(20),
-                        20,
-                    ),
-                    ink,
-                )?;
-            }
-            Ok(())
-        };
-        // Notices while the toolbar is hidden.
-        if let Some(panel) = placed.toast {
+        use crate::hdr_present::UiLayer;
+        let panels = [placed.warnings, placed.guests, placed.toast];
+        let notices = (metal && panels.iter().any(Option::is_some)).then(|| {
+            (
+                panels,
+                window_size,
+                output_size,
+                theme,
+                shown
+                    .iter()
+                    .map(|line| line.to_string())
+                    .collect::<Vec<_>>(),
+                guest_lines.clone(),
+                toast_text.clone(),
+            )
+        });
+        let notices_changed = metal && metal_notices != notices;
+        let draw_notices =
+            !metal || snapshot_request.window || (notices_changed && notices.is_some());
+        if placed.toast.is_some() {
             layers.push("notice toast");
-            text_panel(
-                &mut canvas,
-                panel,
-                Color::RGB(21, 27, 38),
-                Color::RGB(71, 196, 172),
-                Color::RGB(223, 233, 243),
-                &[notice.as_str()],
-            )?;
         }
-        // G22: concise warnings over the top left of the video.
-        if let Some(panel) = placed.warnings {
+        if placed.warnings.is_some() {
             layers.push("warnings");
-            text_panel(
-                &mut canvas,
-                panel,
-                Color::RGB(48, 26, 18),
-                Color::RGB(214, 128, 60),
-                Color::RGB(255, 196, 120),
-                &shown,
-            )?;
         }
-        // Shared sessions: approval prompts and access changes, top right.
-        if let Some(panel) = placed.guests {
+        if placed.guests.is_some() {
             layers.push("guest/notice panel");
-            let lines: Vec<&str> = guest_lines.iter().map(String::as_str).collect();
-            text_panel(
-                &mut canvas,
-                panel,
-                Color::RGB(16, 30, 50),
-                Color::RGB(88, 160, 232),
-                Color::RGB(196, 224, 255),
-                &lines,
-            )?;
         }
-        if let Some(panel) = placed.stats {
-            layers.push("F8 stats");
-            let panel_width = panel.width();
-            canvas.set_draw_color(Color::RGB(16, 23, 33));
-            canvas.fill_rect(panel).map_err(anyhow::Error::msg)?;
-            canvas.set_draw_color(Color::RGB(67, 103, 114));
-            canvas.draw_rect(panel).map_err(anyhow::Error::msg)?;
-            let graph_height = if stats_page == 1 && placed.stats_graph {
-                // Rolling graph under the title: frame time, latency, bitrate.
-                let series = [
-                    (&graph.frame_ms, 20.0, Color::RGB(99, 218, 193)),
-                    (&graph.latency_ms, 20.0, Color::RGB(240, 190, 90)),
-                    (&graph.mbps, 5.0, Color::RGB(130, 170, 250)),
-                ];
-                for (row, ((values, floor, color), label)) in
-                    series.into_iter().zip(&graph_labels).enumerate()
-                {
-                    let top = panel.y() + 40 + row as i32 * GRAPH_ROW;
+        if draw_notices {
+            let line_height = crate::overlay::PANEL_LINE as i32;
+            let mut text_panel = |canvas: &mut sdl2::render::Canvas<sdl2::video::Window>,
+                                  panel: Rect,
+                                  fill: Color,
+                                  border: Color,
+                                  ink: Color,
+                                  lines: &[&str]|
+             -> Result<()> {
+                canvas.set_draw_color(fill);
+                canvas.fill_rect(panel).map_err(anyhow::Error::msg)?;
+                canvas.set_draw_color(border);
+                canvas.draw_rect(panel).map_err(anyhow::Error::msg)?;
+                for (index, text) in lines.iter().enumerate() {
                     session_text(
-                        &mut canvas,
+                        canvas,
                         &creator,
                         &mut session_fonts,
                         &mut text_cache,
-                        label,
-                        Rect::new(panel.x() + 14, top + 8, 200, 20),
-                        color,
+                        text,
+                        Rect::new(
+                            panel.x() + 10,
+                            panel.y() + 6 + index as i32 * line_height,
+                            panel.width().saturating_sub(20),
+                            20,
+                        ),
+                        ink,
                     )?;
-                    let area = Rect::new(
-                        panel.x() + 220,
-                        top,
-                        panel_width.saturating_sub(234).max(1),
-                        GRAPH_ROW as u32 - 6,
-                    );
-                    canvas.set_draw_color(Color::RGB(28, 38, 52));
-                    canvas.fill_rect(area).map_err(anyhow::Error::msg)?;
-                    let (points, _) = crate::overlay::Graph::points(values, area, floor);
-                    if points.len() > 1 {
-                        canvas.set_draw_color(color);
-                        canvas.draw_lines(&points[..]).map_err(anyhow::Error::msg)?;
-                    }
                 }
-                GRAPH_HEIGHT as i32
-            } else {
-                0
+                Ok(())
             };
-            // Lines cut by a short window say so on the last one shown.
-            let fit = placed.stats_lines;
-            let cut = page_lines.len() - fit;
-            for (index, line) in page_lines.iter().take(fit).enumerate() {
-                let more;
-                let line = if cut > 0 && index + 1 == fit && index > 0 {
-                    more = format!("… {} more lines: enlarge the window", cut + 1);
-                    &more
-                } else {
-                    line
-                };
-                let offset = if index == 0 { 0 } else { graph_height };
-                session_text(
+            // Notices and control hints share one slot.
+            if let Some(panel) = placed.toast {
+                text_panel(
+                    &mut canvas,
+                    panel,
+                    theme.background,
+                    theme.border,
+                    theme.ink,
+                    &[toast_text.as_str()],
+                )?;
+            }
+            // G22: concise warnings over the top left of the video.
+            if let Some(panel) = placed.warnings {
+                text_panel(
+                    &mut canvas,
+                    panel,
+                    Color::RGB(48, 26, 18),
+                    Color::RGB(214, 128, 60),
+                    Color::RGB(255, 196, 120),
+                    &shown,
+                )?;
+            }
+            // Shared sessions: approval prompts and access changes, top right.
+            if let Some(panel) = placed.guests {
+                let lines: Vec<&str> = guest_lines.iter().map(String::as_str).collect();
+                text_panel(
+                    &mut canvas,
+                    panel,
+                    Color::RGB(16, 30, 50),
+                    Color::RGB(88, 160, 232),
+                    Color::RGB(196, 224, 255),
+                    &lines,
+                )?;
+            }
+        }
+        let stats_key = placed.stats.map(|rect| {
+            (
+                page,
+                rect,
+                placed.stats_graph,
+                placed.stats_lines,
+                window_size,
+                output_size,
+            )
+        });
+        let stats_panel = StatsPanel {
+            lines: &page_lines,
+            fit: placed.stats_lines,
+            show_graph: stats_page == 1 && placed.stats_graph,
+            graph: &graph,
+            labels: &graph_labels,
+        };
+        if let Some(panel) = placed.stats {
+            layers.push("F8 stats");
+            if !metal || snapshot_request.window {
+                stats_panel.draw(
                     &mut canvas,
                     &creator,
                     &mut session_fonts,
                     &mut text_cache,
-                    line,
-                    Rect::new(
-                        panel.x() + 14,
-                        panel.y() + 14 + index as i32 * crate::overlay::STATS_LINE as i32 + offset,
-                        panel_width.saturating_sub(28),
-                        20,
-                    ),
-                    if index == 0 {
-                        Color::RGB(99, 218, 193)
-                    } else {
-                        Color::RGB(207, 220, 234)
-                    },
+                    panel,
                 )?;
             }
         }
-        let (stats_panel, warning_panel, guest_rect, toast_rect) =
-            (placed.stats, placed.warnings, placed.guests, placed.toast);
+        let mut metal_cursor = None;
+        if pointer_lock.active()
+            && let Some(image) = cursor_image.as_ref()
+            && let Some((x, y)) = locked_point(
+                Some(image),
+                host_pointer,
+                desktop.active_monitor,
+                chrome.rect(window_size, size),
+            )
+        {
+            let w = u32::from(image.width);
+            let h = u32::from(image.height);
+            let rect = Rect::new(x - i32::from(image.hot_x), y - i32::from(image.hot_y), w, h);
+            if metal {
+                metal_cursor = Some(crate::hdr_present::Overlay {
+                    rect: text_pixel_rect(rect, window_size, output_size),
+                    width: w,
+                    height: h,
+                    stride: w as usize * 4,
+                    rgba: &image.rgba,
+                });
+            } else {
+                if cursor_texture.is_none() {
+                    let mut texture =
+                        creator.create_texture_static(PixelFormatEnum::RGBA32, w, h)?;
+                    texture.update(None, &image.rgba, w as usize * 4)?;
+                    texture.set_blend_mode(sdl2::render::BlendMode::Blend);
+                    cursor_texture = Some(texture);
+                }
+                if let Some(texture) = &cursor_texture {
+                    canvas
+                        .copy(texture, None, rect)
+                        .map_err(anyhow::Error::msg)?;
+                }
+            }
+        }
         if snapshot_request.window {
             snapshot_request.window = false;
             notice = match save_window_snapshot(&mut canvas) {
@@ -4264,57 +4704,91 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
         }
         last_layers = layers.join(", ");
         if let (Some(presenter), Some(frame)) = (&mut hdr_presenter, &hdr_frame) {
-            let mut ui = vec![read_hdr_overlay(
-                &mut canvas,
-                if chrome.visible() {
-                    Rect::new(0, 0, window_size.0, TOOLBAR_HEIGHT)
+            let composed = (|| -> Result<_> {
+                if chrome_changed {
+                    let rect = if chrome.visible() {
+                        crate::fullscreen::toolbar(window_size.0)
+                    } else {
+                        reveal_rect(window_size.0)
+                    };
+                    let pixels = read_hdr_overlay(&mut canvas, rect, window_size)?;
+                    presenter.set_layer(UiLayer::Chrome, Some(&pixels.overlay()))?;
+                    metal_chrome = Some(chrome_key);
+                }
+                if notices_changed {
+                    for (layer, rect) in [UiLayer::Warnings, UiLayer::Guests, UiLayer::Toast]
+                        .into_iter()
+                        .zip(panels)
+                    {
+                        let pixels = rect
+                            .map(|r| read_hdr_overlay(&mut canvas, r, window_size))
+                            .transpose()?;
+                        presenter.set_layer(
+                            layer,
+                            pixels.as_ref().map(HdrOverlayPixels::overlay).as_ref(),
+                        )?;
+                    }
+                    metal_notices = notices;
+                }
+                if chrome_changed || draw_notices {
+                    canvas.present();
+                }
+                // Sample the rolling graph together with the one-second HUD counters.
+                if metal_stats != stats_key {
+                    if let Some(rect) = placed.stats {
+                        stats_panel.upload(
+                            presenter,
+                            &mut session_fonts,
+                            rect,
+                            text_pixel_rect(rect, window_size, output_size),
+                        )?;
+                    } else {
+                        presenter.set_layer(UiLayer::Stats, None)?;
+                    }
+                    metal_stats = stats_key;
+                }
+                if cursor_dirty || metal_cursor_visible != metal_cursor.is_some() {
+                    presenter.set_layer(UiLayer::Cursor, metal_cursor.as_ref())?;
+                    metal_cursor_visible = metal_cursor.is_some();
+                    cursor_dirty = false;
+                } else if let Some(cursor) = metal_cursor {
+                    presenter.move_cursor(cursor.rect);
+                }
+                if let Some(surface) = &frame.surface {
+                    presenter.present_surface(surface, destination, &[], output_size)
                 } else {
-                    reveal_rect(window_size.0)
-                },
-                window_size,
-            )?];
-            for panel in [stats_panel, warning_panel, guest_rect, toast_rect]
-                .into_iter()
-                .flatten()
-            {
-                ui.push(read_hdr_overlay(&mut canvas, panel, window_size)?);
-            }
-            let overlays: Vec<_> = ui
-                .iter()
-                .map(|ui| crate::hdr_present::Overlay {
-                    rect: ui.rect,
-                    width: ui.width,
-                    height: ui.height,
-                    stride: ui.width as usize * 4,
-                    rgba: &ui.pixels,
-                })
-                .collect();
-            canvas.present();
-            let outcome = if let Some(surface) = &frame.surface {
-                presenter.present_surface(
-                    surface,
-                    chrome.rect(window_size, size),
-                    &overlays,
-                    window_size,
-                )?
-            } else {
-                let hdr = frame
-                    .hdr
-                    .as_ref()
-                    .context("missing high-precision planes")?;
-                presenter.present(
-                    &crate::hdr_present::P010Frame {
-                        width: frame.width,
-                        height: frame.height,
-                        y: &hdr.y,
-                        uv: &hdr.uv,
-                        y_stride: hdr.y_stride,
-                        uv_stride: hdr.uv_stride,
-                    },
-                    chrome.rect(window_size, size),
-                    &overlays,
-                    window_size,
-                )?
+                    let hdr = frame
+                        .hdr
+                        .as_ref()
+                        .context("missing high-precision planes")?;
+                    presenter.present(
+                        &crate::hdr_present::P010Frame {
+                            width: frame.width,
+                            height: frame.height,
+                            y: &hdr.y,
+                            uv: &hdr.uv,
+                            y_stride: hdr.y_stride,
+                            uv_stride: hdr.uv_stride,
+                        },
+                        destination,
+                        &[],
+                        output_size,
+                    )
+                }
+            })();
+            let outcome = match composed {
+                Ok(outcome) => outcome,
+                Err(error) if frame.surface.is_some() => {
+                    fallback_from_metal(&pipeline, error)?;
+                    hdr_presenter = None;
+                    hdr_frame = None;
+                    hdr_frame_pending = false;
+                    frame_decoded_at = None;
+                    frame_latency = None;
+                    pacer.clear();
+                    continue;
+                }
+                Err(error) => return Err(error),
             };
             match outcome {
                 crate::hdr_present::PresentOutcome::Presented { headroom } => {
@@ -4335,15 +4809,18 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
                         }
                     }
                 }
-                crate::hdr_present::PresentOutcome::DrawableUnavailable => (),
+                crate::hdr_present::PresentOutcome::DrawableUnavailable => {
+                    // Keep the pending frame and its timings for the next
+                    // successful presentation (or replacement by a fresher one).
+                    deferred_redraw = hdr_frame_pending;
+                }
             }
         } else {
             canvas.present();
         }
-        if let Some(decoded_at) = frame_decoded_at.take() {
+        if !hdr_frame_pending && let Some(decoded_at) = frame_decoded_at.take() {
+            gpu_presented += u64::from(gpu_frame.is_some());
             present_timer.presented(decoded_at);
-        }
-        if new_frame {
             let now = Instant::now();
             let stages = frame_latency.and_then(|frame| e2e_latency.presented(&frame, now, &clock));
             health.frame(now, frame_latency.as_ref());
@@ -4391,6 +4868,7 @@ fn run_session(options: &Options, runtime: &Runtime, link: Link) -> Result<bool>
     let (held_p50_us, held_p95_us) = pace.held_us();
     tracing::info!(
         pacing = ?pacer.mode(),
+        gpu_presented,
         frame_time_mean_us,
         frame_time_sd_us,
         frame_time_p95_us,
@@ -4423,10 +4901,22 @@ static WAKE_EVENT: AtomicU32 = AtomicU32::new(0);
 /// new work, so a frame stored after that always queues another wake.
 static WAKE_QUEUED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(target_os = "linux")]
+static FRAME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(target_os = "linux")]
+static FRAME_READY: std::sync::Condvar = std::sync::Condvar::new();
+
 fn wake_render_loop() {
     let kind = WAKE_EVENT.load(Ordering::Acquire);
     if kind == 0 || WAKE_QUEUED.swap(true, Ordering::AcqRel) {
         return;
+    }
+    // Pair with the predicate check under the lock so notification cannot
+    // fall between that check and the render thread going to sleep.
+    #[cfg(target_os = "linux")]
+    {
+        let _guard = FRAME_LOCK.lock().unwrap();
+        FRAME_READY.notify_one();
     }
     // SAFETY: an all-zero SDL_Event is valid; only its type is set.
     let mut event: sdl2::sys::SDL_Event = unsafe { std::mem::zeroed() };
@@ -4718,6 +5208,13 @@ impl FlashTimer {
 }
 
 /// CPU time consumed by the calling thread (the render loop).
+#[cfg(windows)]
+fn thread_cpu_time() -> Duration {
+    crate::windows::thread_cpu_time()
+}
+
+/// CPU time consumed by the calling thread (the render loop).
+#[cfg(not(windows))]
 fn thread_cpu_time() -> Duration {
     let mut now = libc::timespec {
         tv_sec: 0,
@@ -4730,17 +5227,12 @@ fn thread_cpu_time() -> Duration {
     Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
 }
 
-fn display_mode_rect() -> Rect {
-    Rect::new(12, 51, 172, 27)
-}
-
-fn reveal_rect(width: u32) -> Rect {
-    Rect::new(
-        width.saturating_sub(120) as i32 / 2,
-        0,
-        width.clamp(1, 120),
-        crate::fullscreen::REVEAL_HEIGHT,
-    )
+fn clipboard_enabled(
+    options: &Options,
+    desktop: &Desktop,
+    access: Option<protocol::SessionAccess>,
+) -> bool {
+    options.clipboard && desktop.clipboard && access.is_none_or(|a| a.permissions.clipboard)
 }
 
 /// Ctrl+Alt+S: what to save next (docs/ux-audit.md, "Double overlapping
@@ -4833,6 +5325,18 @@ struct HdrOverlayPixels {
     pixels: Vec<u8>,
 }
 
+impl HdrOverlayPixels {
+    fn overlay(&self) -> crate::hdr_present::Overlay<'_> {
+        crate::hdr_present::Overlay {
+            rect: self.rect,
+            width: self.width,
+            height: self.height,
+            stride: self.width as usize * 4,
+            rgba: &self.pixels,
+        }
+    }
+}
+
 fn read_hdr_overlay(
     canvas: &mut sdl2::render::Canvas<sdl2::video::Window>,
     rect: Rect,
@@ -4862,7 +5366,7 @@ fn read_hdr_overlay(
     canvas.set_logical_size(logical.0, logical.1)?;
     let pixels = pixels.map_err(anyhow::Error::msg)?;
     Ok(HdrOverlayPixels {
-        rect,
+        rect: pixels_rect,
         width: pixels_rect.width(),
         height: pixels_rect.height(),
         pixels,
@@ -4887,10 +5391,6 @@ fn video_generation_matches(start_group: u64, frame_group: Option<u64>) -> bool 
     start_group == 0 || frame_group.is_some_and(|group| group >= start_group)
 }
 
-fn keyboard_capture_rect() -> Rect {
-    Rect::new(194, 51, 120, 27)
-}
-
 fn toggle_keyboard_capture(
     capture: &mut crate::keyboard_capture::Capture,
     window: Option<sdl2::video::Window>,
@@ -4899,28 +5399,14 @@ fn toggle_keyboard_capture(
         capture.release();
         "Keyboard released locally".into()
     } else if window.is_some_and(|window| capture.bind(window)) {
-        "Keyboard capture requested; Ctrl+Alt+K releases, Ctrl+Alt+Q disconnects".into()
+        format!(
+            "{} · {}",
+            shortcut!("Release keyboard", "K"),
+            shortcut!("Disconnect", "Q")
+        )
     } else {
         "Keyboard capture unavailable on this window/backend".into()
     }
-}
-
-fn toolbar_rect(index: usize, width: u32) -> Rect {
-    // Fixed, legible controls with a flexible gap between session and window actions.
-    // Visual order differs from action IDs to preserve existing button semantics.
-    let widths = [88, 76, 78, 76, 88, 88, 98, 54];
-    let left = match index {
-        0..=3 => 12 + widths[..index].iter().sum::<u32>() + index as u32 * 4,
-        7 => width.saturating_sub(12 + 54 + 88 + 88 + 98 + 12),
-        4 => width.saturating_sub(12 + 88 + 88 + 98 + 8),
-        5 => width.saturating_sub(12 + 88 + 98 + 4),
-        _ => width.saturating_sub(12 + 98),
-    };
-    Rect::new(left as i32, 10, widths[index], 36)
-}
-
-fn toolbar_hit(x: i32, y: i32, width: u32) -> Option<usize> {
-    (0..8).find(|&index| toolbar_rect(index, width).contains_point((x, y)))
 }
 
 struct SessionFonts<'ttf> {
@@ -4945,9 +5431,143 @@ impl SessionFonts<'_> {
     }
 }
 
-fn session_text<'a>(
-    canvas: &mut sdl2::render::Canvas<sdl2::video::Window>,
-    creator: &'a sdl2::render::TextureCreator<sdl2::video::WindowContext>,
+struct StatsPanel<'a> {
+    lines: &'a [String],
+    fit: usize,
+    show_graph: bool,
+    graph: &'a crate::overlay::Graph,
+    labels: &'a [String; 3],
+}
+
+impl StatsPanel<'_> {
+    // Rasterize directly into CPU memory. Reading a Retina-sized panel back
+    // from the window stalls both the Metal command queue and the event loop.
+    fn upload(
+        &self,
+        presenter: &mut crate::hdr_present::HdrPresenter,
+        fonts: &mut SessionFonts<'_>,
+        panel: Rect,
+        pixels: Rect,
+    ) -> Result<()> {
+        let surface =
+            sdl2::surface::Surface::new(pixels.width(), pixels.height(), PixelFormatEnum::RGBA32)
+                .map_err(anyhow::Error::msg)?;
+        let mut canvas = surface.into_canvas().map_err(anyhow::Error::msg)?;
+        canvas.set_logical_size(panel.width(), panel.height())?;
+        let creator = canvas.texture_creator();
+        self.draw(
+            &mut canvas,
+            &creator,
+            fonts,
+            &mut Default::default(),
+            Rect::new(0, 0, panel.width(), panel.height()),
+        )?;
+        canvas.present();
+        let surface = canvas.surface();
+        surface.with_lock(|rgba| {
+            presenter.set_layer(
+                crate::hdr_present::UiLayer::Stats,
+                Some(&crate::hdr_present::Overlay {
+                    rect: pixels,
+                    width: pixels.width(),
+                    height: pixels.height(),
+                    stride: surface.pitch() as usize,
+                    rgba,
+                }),
+            )
+        })
+    }
+
+    fn draw<'a, T: sdl2::render::RenderTarget>(
+        &self,
+        canvas: &mut sdl2::render::Canvas<T>,
+        creator: &'a sdl2::render::TextureCreator<T::Context>,
+        session_fonts: &mut SessionFonts<'_>,
+        text_cache: &mut std::collections::HashMap<String, sdl2::render::Texture<'a>>,
+        panel: Rect,
+    ) -> Result<()> {
+        use sdl2::pixels::Color;
+        let panel_width = panel.width();
+        canvas.set_draw_color(Color::RGB(16, 23, 33));
+        canvas.fill_rect(panel).map_err(anyhow::Error::msg)?;
+        canvas.set_draw_color(Color::RGB(67, 103, 114));
+        canvas.draw_rect(panel).map_err(anyhow::Error::msg)?;
+        let graph_height = if self.show_graph {
+            // Rolling graph under the title: frame time, latency, bitrate.
+            let series = [
+                (&self.graph.frame_ms, 20.0, Color::RGB(99, 218, 193)),
+                (&self.graph.latency_ms, 20.0, Color::RGB(240, 190, 90)),
+                (&self.graph.mbps, 5.0, Color::RGB(130, 170, 250)),
+            ];
+            for (row, ((values, floor, color), label)) in
+                series.into_iter().zip(self.labels).enumerate()
+            {
+                let top = panel.y() + 40 + row as i32 * GRAPH_ROW;
+                session_text(
+                    canvas,
+                    creator,
+                    session_fonts,
+                    text_cache,
+                    label,
+                    Rect::new(panel.x() + 14, top + 8, 200, 20),
+                    color,
+                )?;
+                let area = Rect::new(
+                    panel.x() + 220,
+                    top,
+                    panel_width.saturating_sub(234).max(1),
+                    GRAPH_ROW as u32 - 6,
+                );
+                canvas.set_draw_color(Color::RGB(28, 38, 52));
+                canvas.fill_rect(area).map_err(anyhow::Error::msg)?;
+                let (points, _) = crate::overlay::Graph::points(values, area, floor);
+                if points.len() > 1 {
+                    canvas.set_draw_color(color);
+                    canvas.draw_lines(&points[..]).map_err(anyhow::Error::msg)?;
+                }
+            }
+            GRAPH_HEIGHT as i32
+        } else {
+            0
+        };
+        // Lines cut by a short window say so on the last one shown.
+        let fit = self.fit;
+        let cut = self.lines.len() - fit;
+        for (index, line) in self.lines.iter().take(fit).enumerate() {
+            let more;
+            let line = if cut > 0 && index + 1 == fit && index > 0 {
+                more = format!("… {} more lines: enlarge the window", cut + 1);
+                &more
+            } else {
+                line
+            };
+            let offset = if index == 0 { 0 } else { graph_height };
+            session_text(
+                canvas,
+                creator,
+                session_fonts,
+                text_cache,
+                line,
+                Rect::new(
+                    panel.x() + 14,
+                    panel.y() + 14 + index as i32 * crate::overlay::STATS_LINE as i32 + offset,
+                    panel_width.saturating_sub(28),
+                    20,
+                ),
+                if index == 0 {
+                    Color::RGB(99, 218, 193)
+                } else {
+                    Color::RGB(207, 220, 234)
+                },
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn session_text<'a, T: sdl2::render::RenderTarget>(
+    canvas: &mut sdl2::render::Canvas<T>,
+    creator: &'a sdl2::render::TextureCreator<T::Context>,
     fonts: &mut SessionFonts<'_>,
     cache: &mut std::collections::HashMap<String, sdl2::render::Texture<'a>>,
     text: &str,
@@ -4959,7 +5579,7 @@ fn session_text<'a>(
     }
     let logical = canvas.logical_size();
     let logical = if logical.0 == 0 {
-        canvas.window().size()
+        canvas.output_size().map_err(anyhow::Error::msg)?
     } else {
         logical
     };
@@ -5019,11 +5639,6 @@ fn check_network(network: &mut Network, runtime: &Runtime) -> Result<()> {
     Ok(())
 }
 
-/// Set when zero-copy presentation failed in this process; later sessions
-/// use the CPU NV12 path instead of retrying a broken driver path.
-#[cfg(target_os = "linux")]
-static ZERO_COPY_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// Zero-copy presenter bound to the session window's GL context: CUDA→GL on
 /// an NVIDIA context, or VA-API dma-buf→EGLImage on an EGL context (Wayland,
 /// or X11 with `TELEPORT_X11_EGL=1`), with the VA-API decoder opened on that
@@ -5032,7 +5647,7 @@ static ZERO_COPY_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// the session context is made current explicitly before every GL use.
 #[cfg(target_os = "linux")]
 struct ZeroCopy {
-    presenter: Option<crate::ffmpeg::GlPresenter>,
+    presenter: crate::ffmpeg::GlPresenter,
     decoder: String,
     interop: crate::ffmpeg::GpuInterop,
     window: *mut sdl2::sys::SDL_Window,
@@ -5043,9 +5658,23 @@ struct ZeroCopy {
 impl ZeroCopy {
     /// Must run right after the session renderer is created, while its GL
     /// context is current.
-    fn new(canvas: &sdl2::render::Canvas<sdl2::video::Window>) -> Option<Self> {
+    fn new(
+        canvas: &sdl2::render::Canvas<sdl2::video::Window>,
+        options: &Options,
+        prefer_nv12: bool,
+    ) -> Option<Self> {
+        if !prefer_nv12
+            || options.software_decoder
+            || !crate::ffmpeg::enabled().ok()?
+            || canvas.info().name != "opengl"
+            || std::env::var("TELEPORT_ZERO_COPY").as_deref() == Ok("0")
+        {
+            return None;
+        }
         let context = unsafe { sdl2::sys::SDL_GL_GetCurrentContext() };
-        if context.is_null() {
+        if context.is_null()
+            || unsafe { sdl2::sys::SDL_GL_GetCurrentWindow() } != canvas.window().raw()
+        {
             return None;
         }
         let get = sdl2::sys::SDL_GL_GetProcAddress;
@@ -5054,7 +5683,7 @@ impl ZeroCopy {
         Some(Self {
             decoder: presenter.decoder_name(),
             interop: presenter.interop(),
-            presenter: Some(presenter),
+            presenter,
             window: canvas.window().raw(),
             context,
         })
@@ -5077,7 +5706,33 @@ impl ZeroCopy {
         }
     }
 
-    /// Draw `frame` at `rect` (logical pixels), after SDL has flushed what it
+    /// A failed import affects this window only. Keep its decoder and
+    /// switch subsequent frames to CPU upload without a reconnect.
+    fn draw_or_download(
+        presenter: &mut Option<Self>,
+        canvas: &mut sdl2::render::Canvas<sdl2::video::Window>,
+        frame: &crate::ffmpeg::GpuFrame,
+        rect: Rect,
+        pipeline: &media::Pipeline,
+    ) -> Result<bool> {
+        let Some(active) = presenter else {
+            // Already queued before a previous draw disabled interop.
+            return Ok(false);
+        };
+        if let Err(error) = active.draw(canvas, frame, rect) {
+            tracing::warn!(
+                window = canvas.window().id(),
+                error = format!("{error:#}"),
+                "GPU import failed; switching this window to CPU upload"
+            );
+            pipeline.download_gpu_frames()?;
+            *presenter = None;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Draw `frame` at `rect` (drawable pixels), after SDL has flushed what it
     /// queued so far; SDL then draws the toolbar and overlays on top.
     fn draw(
         &mut self,
@@ -5085,10 +5740,7 @@ impl ZeroCopy {
         frame: &crate::ffmpeg::GpuFrame,
         rect: Rect,
     ) -> Result<()> {
-        let logical = canvas.window().size();
         let output = canvas.output_size().map_err(anyhow::Error::msg)?;
-        let scale_x = output.0 as f64 / logical.0.max(1) as f64;
-        let scale_y = output.1 as f64 / logical.1.max(1) as f64;
         unsafe {
             sdl2::sys::SDL_RenderFlush(canvas.raw());
             ensure!(
@@ -5096,14 +5748,9 @@ impl ZeroCopy {
                 "session GL context unavailable"
             );
         }
-        self.presenter.as_mut().context("presenter released")?.draw(
+        self.presenter.draw(
             frame,
-            (
-                (rect.x() as f64 * scale_x).round() as i32,
-                (rect.y() as f64 * scale_y).round() as i32,
-                (rect.width() as f64 * scale_x).round() as u32,
-                (rect.height() as f64 * scale_y).round() as u32,
-            ),
+            (rect.x(), rect.y(), rect.width(), rect.height()),
             output.1,
         )
     }
@@ -5113,10 +5760,12 @@ impl ZeroCopy {
 impl Drop for ZeroCopy {
     fn drop(&mut self) {
         // Release GL objects in the context that owns them.
-        unsafe {
-            sdl2::sys::SDL_GL_MakeCurrent(self.window, self.context);
+        if unsafe { sdl2::sys::SDL_GL_MakeCurrent(self.window, self.context) } != 0 {
+            // A lost context cannot safely run GL deletion calls, especially
+            // when SDL has an auxiliary window's context current instead.
+            tracing::warn!(error = %sdl2::get_error(), "unable to release GL presenter in its context");
+            self.presenter.context_lost();
         }
-        self.presenter.take();
     }
 }
 
@@ -5127,7 +5776,30 @@ struct PointerLock {
     active: bool,
 }
 
+fn lock_notice(hidden: bool) -> String {
+    let reason = if hidden {
+        "Host hid its pointer"
+    } else {
+        "Mouse locked"
+    };
+    format!("{reason} — {}", shortcut!("Release mouse", "M"))
+}
+
 impl PointerLock {
+    fn toggle(&mut self, auto: &mut AutoLock, supported: bool) -> String {
+        if self.active() {
+            self.set(false);
+            auto.released_by_user();
+            "Mouse released".into()
+        } else if !supported {
+            "Host does not support mouse lock".into()
+        } else if self.set(true) {
+            lock_notice(false)
+        } else {
+            "Mouse lock unavailable on this display".into()
+        }
+    }
+
     fn active(&self) -> bool {
         self.active
     }
@@ -5165,7 +5837,7 @@ pub enum RelativeMouse {
     Auto,
     /// Whenever a session window has focus (Parsec's "Always Relative").
     Always,
-    /// Only by Ctrl+Alt+M.
+    /// Only by the toolbar or shortcut.
     Never,
 }
 
@@ -5221,7 +5893,7 @@ impl AutoLock {
     /// Ctrl+Alt+M while locked: an automatic lock stays off until the next
     /// trigger.
     fn released_by_user(&mut self) {
-        if self.engaged {
+        if self.engaged || self.wanted(true, true) {
             self.suppressed = true;
         }
         self.engaged = false;
@@ -5261,9 +5933,11 @@ impl AutoLock {
 
     fn state(&self, locked: bool) -> &'static str {
         match (locked, self.engaged, self.suppressed) {
-            (true, true, _) if self.mode == RelativeMouse::Always => "locked (always)",
-            (true, true, _) => "locked (host pointer hidden)",
-            (true, false, _) => "locked (Ctrl+Alt+M)",
+            (true, true, _) if self.mode == RelativeMouse::Always => {
+                shortcut!("locked: always", "M")
+            }
+            (true, true, _) => shortcut!("locked: host pointer hidden", "M"),
+            (true, false, _) => shortcut!("locked", "M"),
             (false, _, true) => "released by user",
             (false, _, false) if self.mode == RelativeMouse::Auto && self.host_hidden => {
                 "waiting (focus video)"
@@ -5376,6 +6050,52 @@ impl Drop for RemoteCursor {
     }
 }
 
+// Position and hit testing must use the same letterboxed video rectangle.
+fn locked_point(
+    image: Option<&protocol::CursorImage>,
+    position: Option<(usize, f64, f64)>,
+    active: usize,
+    video: Rect,
+) -> Option<(i32, i32)> {
+    image?;
+    let (monitor, x, y) = position?;
+    if monitor != active || !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+        return None;
+    }
+    let offset =
+        |v: f64, length: u32| (v * f64::from(length)).floor().min(f64::from(length - 1)) as i32;
+    Some((
+        video.x() + offset(x, video.width()),
+        video.y() + offset(y, video.height()),
+    ))
+}
+
+fn fallback_pointer() -> protocol::CursorImage {
+    // Small high-contrast pointer until a portal sends its first shape.
+    let mut rgba = vec![0; 12 * 16 * 4];
+    for y in 0..16 {
+        for x in 0..=y.min(11) {
+            if y > 11 && x > 15 - y {
+                continue;
+            }
+            let i = (y * 12 + x) * 4;
+            let shade = if x == 0 || x == y || y == 11 && x >= 4 || x + y == 15 && y > 11 {
+                0
+            } else {
+                255
+            };
+            rgba[i..i + 4].copy_from_slice(&[shade, shade, shade, 255]);
+        }
+    }
+    protocol::CursorImage {
+        width: 12,
+        height: 16,
+        hot_x: 0,
+        hot_y: 0,
+        rgba,
+    }
+}
+
 fn color_cursor(image: &protocol::CursorImage) -> Result<sdl2::mouse::Cursor> {
     image.validate()?;
     // SDL_CreateColorCursor copies the pixels; the surface is temporary.
@@ -5413,8 +6133,84 @@ fn parse_scroll_speed(text: &str) -> Result<f64, String> {
     }
 }
 
-fn send_all(events: &mpsc::Sender<Event>, batch: Vec<Event>) -> Result<()> {
-    batch.into_iter().try_for_each(|event| send(events, event))
+/// A click cannot be allowed through without its preceding position.
+fn send_pointer_input(events: &mpsc::Sender<Event>, event: Event) -> Result<()> {
+    event.validate()?;
+    events.try_send(event)?;
+    Ok(())
+}
+
+/// A gesture that reached the host must be able to end, even if the input
+/// queue fills. Hold one slot until its finish. No waits on the UI thread.
+#[derive(Default)]
+struct ScrollQueue {
+    finish: Option<mpsc::OwnedPermit<Event>>,
+    target: Option<Event>,
+}
+
+impl ScrollQueue {
+    fn send(
+        &mut self,
+        events: &mpsc::Sender<Event>,
+        batch: impl IntoIterator<Item = Event>,
+    ) -> Result<()> {
+        for event in batch {
+            event.validate()?;
+            match event {
+                Event::Motion { .. } | Event::MonitorMotion { .. } => {
+                    self.target = Some(event);
+                    continue;
+                }
+                Event::ScrollSmooth { finish: true, .. } => {
+                    if let Some(permit) = self.finish.take() {
+                        // Drop a final delta if its new position cannot be
+                        // queued, but always send the reserved axis stop.
+                        let moved = self
+                            .target
+                            .take()
+                            .is_none_or(|target| events.try_send(target).is_ok());
+                        permit.send(if moved {
+                            event
+                        } else {
+                            Event::ScrollSmooth {
+                                dx: 0.,
+                                dy: 0.,
+                                finish: true,
+                            }
+                        });
+                    }
+                    self.target = None;
+                    continue;
+                }
+                _ => {}
+            }
+            let start = matches!(event, Event::ScrollSmooth { .. }) && self.finish.is_none();
+            let finish = if start {
+                match events.clone().try_reserve_owned() {
+                    Ok(permit) => Some(permit),
+                    Err(mpsc::error::TrySendError::Full(_)) => continue,
+                    Err(_) => anyhow::bail!("input queue disconnected"),
+                }
+            } else {
+                None
+            };
+            // Never enqueue a step on its own if its target was dropped.
+            // Retry the latest target with the next delta after congestion.
+            let mut slots = match events.try_reserve_many(1 + usize::from(self.target.is_some())) {
+                Ok(slots) => slots,
+                Err(mpsc::error::TrySendError::Full(_)) => continue,
+                Err(_) => anyhow::bail!("input queue disconnected"),
+            };
+            if let Some(target) = self.target.take() {
+                slots.next().unwrap().send(target);
+            }
+            slots.next().unwrap().send(event);
+            if start {
+                self.finish = finish;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn send(events: &mpsc::Sender<Event>, event: Event) -> Result<()> {
@@ -5450,6 +6246,99 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stats_surface_renders_at_retina_scale_without_a_window() -> Result<()> {
+        let _guard = crate::test_env::lock_sdl();
+        let ttf = sdl2::ttf::init().map_err(anyhow::Error::msg)?;
+        let mut fonts = SessionFonts {
+            ttf: &ttf,
+            fonts: Default::default(),
+        };
+        let panel = StatsPanel {
+            lines: &[],
+            fit: 0,
+            show_graph: true,
+            graph: &Default::default(),
+            labels: &Default::default(),
+        };
+        let mut canvas = sdl2::surface::Surface::new(1000, 500, PixelFormatEnum::RGBA32)
+            .map_err(anyhow::Error::msg)?
+            .into_canvas()
+            .map_err(anyhow::Error::msg)?;
+        canvas.set_logical_size(500, 250)?;
+        let creator = canvas.texture_creator();
+        panel.draw(
+            &mut canvas,
+            &creator,
+            &mut fonts,
+            &mut Default::default(),
+            Rect::new(0, 0, 500, 250),
+        )?;
+        canvas.present();
+        let surface = canvas.surface();
+        surface.with_lock(|bytes| {
+            let pixel = |x: usize, y: usize| {
+                let start = y * surface.pitch() as usize + x * 4;
+                &bytes[start..start + 4]
+            };
+            assert_eq!(pixel(100, 100), &[16, 23, 33, 255]);
+            assert_eq!(pixel(800, 100), &[28, 38, 52, 255]);
+            assert_eq!(pixel(800, 400), &[16, 23, 33, 255]);
+        });
+        Ok(())
+    }
+
+    #[test]
+    fn scroll_finish_and_target_survive_a_full_input_queue() -> Result<()> {
+        let (sender, mut receiver) = mpsc::channel(3);
+        let mut queue = ScrollQueue::default();
+        let target = Event::Motion { x: 0.25, y: 0.5 };
+        let delta = Event::ScrollSmooth {
+            dx: 0.0,
+            dy: 3.0,
+            finish: false,
+        };
+        sender.try_send(Event::Ping)?;
+        queue.send(&sender, [target, delta.clone()])?;
+        assert!(matches!(receiver.try_recv(), Ok(Event::Ping)));
+        assert!(receiver.try_recv().is_err());
+        queue.send(&sender, [delta])?;
+        assert_eq!(sender.capacity(), 0);
+        queue.send(
+            &sender,
+            [
+                Event::Motion { x: 0.75, y: 0.5 },
+                Event::ScrollSmooth {
+                    dx: 0.,
+                    dy: -2.,
+                    finish: true,
+                },
+            ],
+        )?;
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::Motion { x: 0.25, .. })
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::ScrollSmooth {
+                dy: 3.,
+                finish: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::ScrollSmooth {
+                dy: 0.,
+                finish: true,
+                ..
+            })
+        ));
+        assert_eq!(sender.capacity(), 3);
+        Ok(())
+    }
+
+    #[test]
     fn side_mouse_buttons_only_go_to_hosts_that_take_them() {
         assert_eq!(button(MouseButton::X1, true), Some(protocol::BUTTON_BACK));
         assert_eq!(
@@ -5467,6 +6356,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn locked_pointer_respects_visibility_monitor_and_letterboxing() {
+        let image = fallback_pointer();
+        image.validate().unwrap();
+        let video = Rect::new(15, 40, 800, 600);
+        let point = Some((1, 0.5, 1.0));
+        assert_eq!(
+            locked_point(Some(&image), point, 1, video),
+            Some((415, 639))
+        );
+        assert_eq!(locked_point(None, point, 1, video), None);
+        assert_eq!(locked_point(Some(&image), None, 1, video), None);
+        assert_eq!(locked_point(Some(&image), point, 0, video), None);
+    }
+
+    #[test]
+    fn mouse_release_label_names_client_keys() {
+        let chord = if cfg!(target_os = "macos") {
+            "Control+Option+M"
+        } else {
+            "Ctrl+Alt+M"
+        };
+        for hidden in [false, true] {
+            assert!(lock_notice(hidden).contains(chord));
+        }
+        assert!(
+            AutoLock::new(RelativeMouse::Never)
+                .state(true)
+                .contains(chord)
+        );
     }
 
     #[test]
@@ -5500,7 +6421,10 @@ mod tests {
         // A manual lock is never released automatically.
         let mut manual = AutoLock::new(RelativeMouse::Auto);
         assert_eq!(manual.decide(true, true, true, true), None);
-        assert_eq!(manual.state(true), "locked (Ctrl+Alt+M)");
+        assert_eq!(manual.state(true), shortcut!("locked", "M"));
+        manual.host_cursor(true);
+        manual.released_by_user();
+        assert_eq!(manual.decide(true, true, true, false), None);
     }
 
     #[test]
@@ -5552,12 +6476,12 @@ mod tests {
             text_pixel_rect(rect, (800, 600), (1000, 600)),
             Rect::new(110, 20, 100, 20)
         );
-        assert!(!keyboard_capture_rect().has_intersection(display_mode_rect()));
     }
 
     #[test]
     #[ignore = "requires an isolated X11 display and SDL OpenGL renderer"]
     fn nv12_renderer_upload_preserves_color_and_rejects_invalid_planes() -> Result<()> {
+        let _sdl_guard = crate::test_env::lock_sdl();
         let sdl = sdl2::init().map_err(anyhow::Error::msg)?;
         let video = sdl.video().map_err(anyhow::Error::msg)?;
         let window = video
@@ -5621,27 +6545,9 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_controls_fit_and_hit_at_all_supported_widths() {
-        for width in [700, 1024, 1280, 2560] {
-            for index in 0..8 {
-                let rect = toolbar_rect(index, width);
-                assert!(rect.x() >= 0 && rect.right() <= width as i32);
-                assert_eq!(
-                    toolbar_hit(rect.center().x(), rect.center().y(), width),
-                    Some(index)
-                );
-                for other in (index + 1)..8 {
-                    assert!(!rect.has_intersection(toolbar_rect(other, width)));
-                }
-            }
-            assert_eq!(toolbar_hit(2, 60, width), None);
-        }
-    }
-
-    #[test]
     fn session_chrome_never_maps_to_remote_desktop() {
         let chrome = crate::fullscreen::Chrome::new();
-        for y in 0..TOOLBAR_HEIGHT as i32 {
+        for y in crate::fullscreen::toolbar(700).y()..TOOLBAR_HEIGHT as i32 {
             assert!(chrome.pointer(350, y, (700, 600), (1920, 1080)).is_none());
         }
         let rect = chrome.rect((700, 600), (1920, 1080));

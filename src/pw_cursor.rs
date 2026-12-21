@@ -49,12 +49,25 @@ fn monitor_of(name: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// Host pointer position, normalised to the monitor's frame (0..=1).
+/// Pointer coordinates and source caps from the same PipeWire buffer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Position {
     pub monitor: usize,
-    pub x: f64,
-    pub y: f64,
+    x: i32,
+    y: i32,
+    frame: (u32, u32),
+}
+
+impl Position {
+    pub fn normalized(self, virtual_size: Option<(u32, u32)>) -> (f64, f64) {
+        // KWin can retain the initial PipeWire caps after resizing a virtual
+        // output. Its cursor metadata already uses the new output coordinates.
+        let (width, height) = virtual_size.unwrap_or(self.frame);
+        (
+            (f64::from(self.x) / f64::from(width.max(2) - 1)).clamp(0.0, 1.0),
+            (f64::from(self.y) / f64::from(height.max(2) - 1)).clamp(0.0, 1.0),
+        )
+    }
 }
 
 struct Hub {
@@ -317,8 +330,9 @@ impl Source {
         {
             let position = Position {
                 monitor: self.monitor,
-                x: (f64::from(meta.x) / f64::from(width.max(2) - 1)).clamp(0.0, 1.0),
-                y: (f64::from(meta.y) / f64::from(height.max(2) - 1)).clamp(0.0, 1.0),
+                x: meta.x,
+                y: meta.y,
+                frame: (width, height),
             };
             hub.positions.send_if_modified(|current| {
                 if *current == Some(position) {
@@ -550,6 +564,21 @@ mod tests {
             Some(&bitmap(SPA_VIDEO_FORMAT_RGBA, (300, 300), 1200, &big)),
         );
         assert_eq!(parse(&large).unwrap().shape, None);
+    }
+
+    #[test]
+    fn resized_virtual_cursor_uses_output_size_while_physical_uses_caps() {
+        let pos = Position {
+            monitor: 1,
+            x: 399,
+            y: 674,
+            frame: (1920, 1080),
+        };
+        assert_eq!(pos.normalized(None), (399.0 / 1919.0, 674.0 / 1079.0));
+        assert_eq!(
+            pos.normalized(Some((1600, 900))),
+            (399.0 / 1599.0, 674.0 / 899.0)
+        );
     }
 
     #[test]

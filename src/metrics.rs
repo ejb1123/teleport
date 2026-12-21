@@ -30,10 +30,13 @@ use std::{
 
 /// Where sessions are recorded without `--metrics-dir`.
 pub fn directory() -> Result<PathBuf> {
+    #[cfg(windows)]
+    let path = crate::profiles::directory()?.join("metrics");
+    #[cfg(not(windows))]
     let home = std::env::var_os("HOME").context("HOME is not set")?;
     #[cfg(target_os = "macos")]
     let path = PathBuf::from(home).join("Library/Application Support/Teleport/metrics");
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let path = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(home).join(".local/state"))
@@ -164,7 +167,6 @@ impl Recorder {
     /// Opens `<dir>/<start time>.jsonl` (0600; a suffix when that second
     /// already has one) and writes the `session` record.
     pub fn start(dir: Option<&Path>, session: Session) -> Result<Self> {
-        use std::os::unix::fs::OpenOptionsExt;
         let dir = resolve(dir)?;
         fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         #[cfg(unix)]
@@ -177,13 +179,14 @@ impl Recorder {
         let mut path = dir.join(format!("{stem}.jsonl"));
         let mut file = None;
         for attempt in 1..100 {
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)
-            {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            match options.open(&path) {
                 Ok(opened) => {
+                    #[cfg(windows)]
+                    crate::windows::restrict_to_user(&path)?;
                     file = Some(opened);
                     break;
                 }

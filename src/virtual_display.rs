@@ -207,11 +207,23 @@ impl Output {
 pub fn parse_outputs(json: &[u8]) -> Result<Vec<Output>> {
     #[derive(Deserialize)]
     struct Config {
-        outputs: Vec<Output>,
+        outputs: Vec<serde_json::Value>,
     }
-    Ok(serde_json::from_slice::<Config>(json)
+    serde_json::from_slice::<Config>(json)
         .context("parsing kscreen-doctor --json")?
-        .outputs)
+        .outputs
+        .into_iter()
+        .map(|mut output| {
+            // Plasma 6.8 omits enabled on portal-managed virtual outputs.
+            // Never infer the state of a physical monitor for privacy mode.
+            if output.get("enabled").is_none()
+                && output["name"].as_str().is_some_and(is_portal_virtual)
+            {
+                output["enabled"] = serde_json::Value::Bool(output["connected"] == true);
+            }
+            serde_json::from_value(output).context("parsing kscreen-doctor output")
+        })
+        .collect()
 }
 
 /// The `kscreen-doctor` arguments that resize a virtual output, if it already
@@ -525,6 +537,20 @@ mod tests {
             .map(|o| o.name.as_str())
             .collect();
         assert_eq!(physical, ["DP-1", "HDMI-A-1"]);
+    }
+
+    #[test]
+    fn only_portal_outputs_can_omit_enabled() {
+        let json =
+            r#"{"outputs":[{"id":1,"name":"Virtual-virtual-xdp-kde-test","connected":true}]}"#;
+        assert!(parse_outputs(json.as_bytes()).unwrap()[0].enabled);
+        assert!(
+            parse_outputs(
+                json.replace("Virtual-virtual-xdp-kde-test", "DP-1")
+                    .as_bytes()
+            )
+            .is_err()
+        );
     }
 
     #[test]

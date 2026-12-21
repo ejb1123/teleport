@@ -5,6 +5,16 @@
 use anyhow::{Result, ensure};
 use sdl2::rect::Rect;
 
+#[derive(Clone, Copy)]
+pub enum UiLayer {
+    Chrome,
+    Stats,
+    Warnings,
+    Guests,
+    Toast,
+    Cursor,
+}
+
 pub const SDR_WHITE_NITS: f64 = 203.0;
 
 /// BT.2020 non-constant-luminance, limited-range ST 2084 P010, little-endian,
@@ -46,8 +56,8 @@ impl P010Frame<'_> {
     }
 }
 
-/// Straight-alpha RGBA8/sRGB UI pixels, not the video. Rect is in SDL logical
-/// coordinates; width/height are actual readback pixels (possibly Retina-scaled).
+/// Straight-alpha RGBA8/sRGB UI pixels. Video and overlay rectangles share
+/// drawable coordinates so Retina scaling is applied exactly once.
 pub struct Overlay<'a> {
     pub rect: Rect,
     pub width: u32,
@@ -108,13 +118,18 @@ impl HdrPresenter {
     pub fn device_name(&self) -> String {
         "unavailable".to_owned()
     }
+    pub fn move_cursor(&mut self, _rect: Rect) {}
+    pub fn set_layer(&mut self, _layer: UiLayer, _overlay: Option<&Overlay<'_>>) -> Result<()> {
+        anyhow::bail!("Metal presentation is only available on macOS")
+    }
+
     pub fn new_sdr(_window: &sdl2::video::Window) -> Result<Self> {
         anyhow::bail!("GPU surface presentation is only available on macOS")
     }
 
     pub fn present_surface(
         &mut self,
-        _sample: &gstreamer::Sample,
+        _sample: &crate::media::NativeSurface,
         _desktop: Rect,
         _overlays: &[Overlay<'_>],
         _window_size: (u32, u32),
@@ -156,7 +171,9 @@ mod macos {
         rc::{Retained, autoreleasepool},
         runtime::{AnyObject, ProtocolObject},
     };
-    use objc2_core_graphics::{CGColorSpace, kCGColorSpaceExtendedLinearITUR_2020};
+    use objc2_core_graphics::{
+        CGColorSpace, kCGColorSpaceExtendedLinearITUR_2020, kCGColorSpaceSRGB,
+    };
     use objc2_foundation::NSString;
     use objc2_metal::*;
     use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
@@ -196,7 +213,7 @@ mod macos {
     }
     struct SurfaceFlight {
         command: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
-        _sample: gstreamer::Sample,
+        _sample: crate::media::NativeSurface,
         _y: CfOwned,
         _uv: CfOwned,
     }
@@ -232,6 +249,8 @@ mod macos {
         fn CVPixelBufferGetHeightOfPlane(buffer: *mut c_void, plane: usize) -> usize;
     }
 
+    type UiTexture = (Rect, Retained<ProtocolObject<dyn MTLTexture>>);
+
     pub struct HdrPresenter {
         // The main-thread marker prevents moving Cocoa state to another thread.
         _main_thread: MainThreadMarker,
@@ -241,20 +260,26 @@ mod macos {
         queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
         video_pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
         ui_pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+        layers: [Option<UiTexture>; UiLayer::Cursor as usize + 1],
         in_flight: VecDeque<InFlight>,
         surface_flights: VecDeque<SurfaceFlight>,
         surface_cache: Option<CfOwned>,
+        drawable_miss: Option<Instant>,
         sdr: bool,
         edr_started: Option<Instant>,
         has_presented_hdr: bool,
         // A cloned SDL handle ensures the window outlives the attached view.
-        _window: sdl2::video::Window,
+        window: sdl2::video::Window,
     }
 
     impl HdrPresenter {
         pub fn device_name(&self) -> String {
             self.device.name().to_string()
         }
+        pub fn set_vsync(&self, enabled: bool) {
+            self.layer.setDisplaySyncEnabled(enabled);
+        }
+
         pub fn new(window: &sdl2::video::Window) -> Result<Self> {
             Self::new_mode(window, false)
         }
@@ -281,12 +306,23 @@ mod macos {
                 let layer = unsafe { Retained::<CAMetalLayer>::retain(layer_ptr.cast()) }
                     .context("SDL did not provide a CAMetalLayer")?;
                 layer.setDevice(Some(&device));
-                layer.setPixelFormat(MTLPixelFormat::RGBA16Float);
+                // SDR desktop code values are already display-referred. Match
+                // the SDL RGB path without expanding to a floating-point EDR layer.
+                let target = if sdr {
+                    MTLPixelFormat::BGRA8Unorm
+                } else {
+                    MTLPixelFormat::RGBA16Float
+                };
+                layer.setPixelFormat(target);
                 layer.setFramebufferOnly(true);
                 layer.setWantsExtendedDynamicRangeContent(!sdr);
-                let colorspace =
-                    CGColorSpace::with_name(Some(unsafe { kCGColorSpaceExtendedLinearITUR_2020 }))
-                        .context("extended linear BT.2020 color space unavailable")?;
+                let name = if sdr {
+                    unsafe { kCGColorSpaceSRGB }
+                } else {
+                    unsafe { kCGColorSpaceExtendedLinearITUR_2020 }
+                };
+                let colorspace = CGColorSpace::with_name(Some(name))
+                    .context("Metal layer color space unavailable")?;
                 layer.setColorspace(Some(&colorspace));
                 if sdr {
                     tracing::info!(
@@ -307,9 +343,16 @@ mod macos {
                     &device,
                     &library,
                     if sdr { "nv12_video" } else { "pq_video" },
+                    target,
                     false,
                 )?;
-                let ui_pipeline = make_pipeline(&device, &library, "sdr_ui", true)?;
+                let ui_pipeline = make_pipeline(
+                    &device,
+                    &library,
+                    if sdr { "desktop_ui" } else { "sdr_ui" },
+                    target,
+                    true,
+                )?;
                 let queue = device
                     .newCommandQueue()
                     .context("creating HDR Metal command queue")?;
@@ -321,13 +364,15 @@ mod macos {
                     queue,
                     video_pipeline,
                     ui_pipeline,
+                    layers: Default::default(),
                     in_flight: VecDeque::new(),
                     surface_flights: VecDeque::new(),
                     surface_cache: None,
+                    drawable_miss: None,
                     sdr,
                     edr_started: None,
                     has_presented_hdr: false,
-                    _window: window.clone(),
+                    window: window.clone(),
                 })
             })
         }
@@ -433,23 +478,7 @@ mod macos {
                 encoder.setFragmentTexture_atIndex(Some(&planes.uv), 1);
             }
             draw_quad(&encoder, desktop, window_size);
-            encoder.setRenderPipelineState(&self.ui_pipeline);
-            for overlay in overlays {
-                let texture =
-                    self.texture(MTLPixelFormat::RGBA8Unorm, overlay.width, overlay.height)?;
-                upload(
-                    &texture,
-                    overlay.rgba,
-                    overlay.stride,
-                    overlay.width,
-                    overlay.height,
-                );
-                unsafe {
-                    encoder.setFragmentTexture_atIndex(Some(&texture), 0);
-                }
-                draw_quad(&encoder, overlay.rect, window_size);
-                // Normal Metal command buffers retain referenced textures until done.
-            }
+            self.draw_overlays(&encoder, overlays, window_size)?;
             encoder.endEncoding();
             command.presentDrawable(ProtocolObject::from_ref(&*drawable));
             command.commit();
@@ -466,7 +495,7 @@ mod macos {
 
         pub fn present_surface(
             &mut self,
-            sample: &gstreamer::Sample,
+            sample: &crate::media::NativeSurface,
             desktop: Rect,
             overlays: &[Overlay<'_>],
             window_size: (u32, u32),
@@ -475,7 +504,10 @@ mod macos {
                 self.sdr,
                 "NV12 surface presentation requires an SDR presenter"
             );
-            ensure!(window_size.0 > 0 && window_size.1 > 0, "empty window");
+            if self.window.is_minimized() || window_size.0 == 0 || window_size.1 == 0 {
+                self.drawable_miss = None;
+                return Ok(PresentOutcome::DrawableUnavailable);
+            }
             ensure!(overlays.len() <= 16, "too many UI overlays");
             for overlay in overlays {
                 overlay.validate()?;
@@ -485,7 +517,7 @@ mod macos {
 
         fn present_surface_inner(
             &mut self,
-            sample: &gstreamer::Sample,
+            sample: &crate::media::NativeSurface,
             desktop: Rect,
             overlays: &[Overlay<'_>],
             window_size: (u32, u32),
@@ -494,29 +526,41 @@ mod macos {
                 VideoChromaSite, VideoColorMatrix, VideoColorPrimaries, VideoColorRange,
                 VideoFormat, VideoInfo, VideoTransferFunction,
             };
-            let caps = sample.caps().context("native surface has no caps")?;
-            let info = VideoInfo::from_caps(caps)?;
-            crate::protocol::validate_video_size(info.width(), info.height())?;
-            let color = info.colorimetry();
+            let (pixel, width, height, cosited) = match sample {
+                crate::media::NativeSurface::VideoToolbox(frame) => frame.videotoolbox_image()?,
+                crate::media::NativeSurface::Sample(sample) => {
+                    let caps = sample.caps().context("native surface has no caps")?;
+                    let info = VideoInfo::from_caps(caps)?;
+                    let color = info.colorimetry();
+                    ensure!(
+                        info.format() == VideoFormat::Nv12,
+                        "native SDR surfaces must be NV12"
+                    );
+                    ensure!(
+                        color.matrix() == VideoColorMatrix::Bt709
+                            && color.range() == VideoColorRange::Range16_235
+                            && color.transfer() == VideoTransferFunction::Bt709
+                            && color.primaries() == VideoColorPrimaries::Bt709,
+                        "native SDR surface requires limited-range BT.709 metadata"
+                    );
+                    let site = info.chroma_site();
+                    ensure!(
+                        site == VideoChromaSite::MPEG2 || site == VideoChromaSite::JPEG,
+                        "unsupported native NV12 chroma siting: {site:?}"
+                    );
+                    (
+                        pixel_buffer(sample)?,
+                        info.width(),
+                        info.height(),
+                        site == VideoChromaSite::MPEG2,
+                    )
+                }
+            };
+            crate::protocol::validate_video_size(width, height)?;
             ensure!(
-                info.format() == VideoFormat::Nv12
-                    && info.width().is_multiple_of(2)
-                    && info.height().is_multiple_of(2),
-                "native SDR surfaces must be even-sized NV12"
+                width.is_multiple_of(2) && height.is_multiple_of(2),
+                "native NV12 dimensions must be even"
             );
-            ensure!(
-                color.matrix() == VideoColorMatrix::Bt709
-                    && color.range() == VideoColorRange::Range16_235
-                    && color.transfer() == VideoTransferFunction::Bt709
-                    && color.primaries() == VideoColorPrimaries::Bt709,
-                "native SDR surface requires limited-range BT.709 metadata"
-            );
-            let site = info.chroma_site();
-            ensure!(
-                site == VideoChromaSite::MPEG2 || site == VideoChromaSite::JPEG,
-                "unsupported native NV12 chroma siting: {site:?}"
-            );
-            let pixel = pixel_buffer(sample)?;
             let pixel = pixel.as_ptr();
             unsafe {
                 ensure!(
@@ -534,10 +578,9 @@ mod macos {
                 for plane in 0..2 {
                     let divisor = if plane == 0 { 1 } else { 2 };
                     ensure!(
-                        CVPixelBufferGetWidthOfPlane(pixel, plane)
-                            == info.width() as usize / divisor
+                        CVPixelBufferGetWidthOfPlane(pixel, plane) == width as usize / divisor
                             && CVPixelBufferGetHeightOfPlane(pixel, plane)
-                                == info.height() as usize / divisor,
+                                == height as usize / divisor,
                         "Core Video dimensions disagree with negotiated caps"
                     );
                 }
@@ -564,8 +607,24 @@ mod macos {
             let view: &AnyObject = unsafe { &*self.view.0.cast() };
             let _: () = unsafe { msg_send![view, updateDrawableSize] };
             let Some(drawable) = self.layer.nextDrawable() else {
+                // Occluded windows can legitimately have no drawable. A
+                // foreground view that never recovers should use SDL instead.
+                if self.window.has_input_focus()
+                    && matches!(sample, crate::media::NativeSurface::VideoToolbox(_))
+                {
+                    ensure!(
+                        self.drawable_miss
+                            .get_or_insert_with(Instant::now)
+                            .elapsed()
+                            < Duration::from_secs(3),
+                        "no Metal drawable in the active window for 3 seconds"
+                    );
+                } else {
+                    self.drawable_miss = None;
+                }
                 return Ok(PresentOutcome::DrawableUnavailable);
             };
+            self.drawable_miss = None;
             if self.surface_flights.len() >= 3 {
                 let previous = self.surface_flights.pop_front().unwrap();
                 previous.command.waitUntilCompleted();
@@ -580,16 +639,16 @@ mod macos {
                 cache,
                 pixel,
                 MTLPixelFormat::R8Unorm,
-                info.width() as usize,
-                info.height() as usize,
+                width as usize,
+                height as usize,
                 0,
             )?;
             let (uv_owner, uv) = import_plane(
                 cache,
                 pixel,
                 MTLPixelFormat::RG8Unorm,
-                info.width() as usize / 2,
-                info.height() as usize / 2,
+                width as usize / 2,
+                height as usize / 2,
                 1,
             )?;
             let pass = MTLRenderPassDescriptor::new();
@@ -612,14 +671,7 @@ mod macos {
                 .context("creating surface render encoder")?;
             encoder.setRenderPipelineState(&self.video_pipeline);
             // MPEG-2 chroma is horizontally co-sited with the left luma sample.
-            let offset = [
-                if site == VideoChromaSite::MPEG2 {
-                    0.5 / info.width() as f32
-                } else {
-                    0.0
-                },
-                0.0f32,
-            ];
+            let offset = [if cosited { 0.5 / width as f32 } else { 0.0 }, 0.0f32];
             unsafe {
                 encoder.setFragmentTexture_atIndex(Some(&y), 0);
                 encoder.setFragmentTexture_atIndex(Some(&uv), 1);
@@ -630,22 +682,7 @@ mod macos {
                 );
             }
             draw_quad(&encoder, desktop, window_size);
-            encoder.setRenderPipelineState(&self.ui_pipeline);
-            for overlay in overlays {
-                let texture =
-                    self.texture(MTLPixelFormat::RGBA8Unorm, overlay.width, overlay.height)?;
-                upload(
-                    &texture,
-                    overlay.rgba,
-                    overlay.stride,
-                    overlay.width,
-                    overlay.height,
-                );
-                unsafe {
-                    encoder.setFragmentTexture_atIndex(Some(&texture), 0);
-                }
-                draw_quad(&encoder, overlay.rect, window_size);
-            }
+            self.draw_overlays(&encoder, overlays, window_size)?;
             encoder.endEncoding();
             command.presentDrawable(ProtocolObject::from_ref(&*drawable));
             command.commit();
@@ -656,6 +693,64 @@ mod macos {
                 _uv: uv_owner,
             });
             Ok(PresentOutcome::Presented { headroom: 1.0 })
+        }
+
+        /// Replace immutable UI content only on invalidation. Normal command
+        /// buffers retain the old texture until all its GPU reads finish.
+        pub fn set_layer(&mut self, layer: UiLayer, overlay: Option<&Overlay<'_>>) -> Result<()> {
+            self.layers[layer as usize] = if let Some(overlay) = overlay {
+                overlay.validate()?;
+                let texture = autoreleasepool(|_| self.upload_overlay(overlay))?;
+                Some((overlay.rect, texture))
+            } else {
+                None
+            };
+            Ok(())
+        }
+
+        pub fn move_cursor(&mut self, rect: Rect) {
+            if let Some(cursor) = &mut self.layers[UiLayer::Cursor as usize] {
+                cursor.0 = rect;
+            }
+        }
+
+        fn upload_overlay(
+            &self,
+            overlay: &Overlay<'_>,
+        ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+            let texture =
+                self.texture(MTLPixelFormat::RGBA8Unorm, overlay.width, overlay.height)?;
+            upload(
+                &texture,
+                overlay.rgba,
+                overlay.stride,
+                overlay.width,
+                overlay.height,
+            );
+            Ok(texture)
+        }
+
+        fn draw_overlays(
+            &self,
+            encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+            overlays: &[Overlay<'_>],
+            output: (u32, u32),
+        ) -> Result<()> {
+            encoder.setRenderPipelineState(&self.ui_pipeline);
+            for (rect, texture) in self.layers.iter().flatten() {
+                unsafe {
+                    encoder.setFragmentTexture_atIndex(Some(texture), 0);
+                }
+                draw_quad(encoder, *rect, output);
+            }
+            for overlay in overlays {
+                let texture = self.upload_overlay(overlay)?;
+                unsafe {
+                    encoder.setFragmentTexture_atIndex(Some(&texture), 0);
+                }
+                draw_quad(encoder, overlay.rect, output);
+            }
+            Ok(())
         }
 
         fn texture(
@@ -783,6 +878,7 @@ mod macos {
         device: &ProtocolObject<dyn MTLDevice>,
         library: &ProtocolObject<dyn MTLLibrary>,
         fragment: &str,
+        target: MTLPixelFormat,
         blend: bool,
     ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
         let vertex = library
@@ -795,7 +891,7 @@ mod macos {
         descriptor.setVertexFunction(Some(&vertex));
         descriptor.setFragmentFunction(Some(&fragment));
         let attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
-        attachment.setPixelFormat(MTLPixelFormat::RGBA16Float);
+        attachment.setPixelFormat(target);
         attachment.setBlendingEnabled(blend);
         if blend {
             attachment.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
@@ -855,6 +951,25 @@ mod macos {
         }
     }
 
+    #[test]
+    #[ignore = "requires a Metal device"]
+    fn metal_desktop_and_hdr_pipelines_compile() -> Result<()> {
+        autoreleasepool(|_| {
+            let device = MTLCreateSystemDefaultDevice().context("no Metal device available")?;
+            let library = device
+                .newLibraryWithSource_options_error(&NSString::from_str(SHADER), None)
+                .map_err(|error| anyhow::anyhow!("compiling Metal shaders: {error}"))?;
+            for (target, video, ui) in [
+                (MTLPixelFormat::BGRA8Unorm, "nv12_video", "desktop_ui"),
+                (MTLPixelFormat::RGBA16Float, "pq_video", "sdr_ui"),
+            ] {
+                make_pipeline(&device, &library, video, target, false)?;
+                make_pipeline(&device, &library, ui, target, true)?;
+            }
+            Ok(())
+        })
+    }
+
     const SHADER: &str = r#"
         #include <metal_stdlib>
         using namespace metal;
@@ -882,9 +997,11 @@ mod macos {
             float y = (luma.sample(sample_filter, v.uv).r * 255.0 - 16.0) / 219.0;
             float2 uv = (chroma.sample(sample_filter, v.uv + offset).rg * 255.0 - 128.0) / 224.0;
             float3 rgb = clamp(float3(y + 1.5748 * uv.y, y - 0.187324 * uv.x - 0.468124 * uv.y, y + 1.8556 * uv.x), 0.0, 1.0);
-            float3 linear = select(pow((rgb + 0.099) / 1.099, float3(1.0 / 0.45)), rgb / 4.5, rgb < 0.081);
-            float3 bt2020 = float3(dot(linear, float3(0.627404, 0.329283, 0.043313)), dot(linear, float3(0.069097, 0.919540, 0.011362)), dot(linear, float3(0.016391, 0.088013, 0.895595)));
-            return float4(bt2020, 1.0);
+            return float4(rgb, 1.0);
+        }
+        fragment float4 desktop_ui(Vertex v [[stage_in]], texture2d<float> image [[texture(0)]]) {
+            constexpr sampler sample_filter(coord::normalized, address::clamp_to_edge, filter::linear);
+            return image.sample(sample_filter, v.uv);
         }
         fragment float4 sdr_ui(Vertex v [[stage_in]], texture2d<float> image [[texture(0)]]) {
             constexpr sampler sample_filter(coord::normalized, address::clamp_to_edge, filter::linear);

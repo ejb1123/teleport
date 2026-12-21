@@ -2,47 +2,49 @@
 
 ## Experimental GPU-resident SDR video
 
-On macOS, build this revision with `nix build`, then launch:
+The direct FFmpeg backend automatically tries Metal for H.264 and H.265
+8-bit SDR 4:2:0 when the hardware probe selects VideoToolbox. The presenter
+checks for IOSurface-backed NV12, limited-range BT.709 color metadata and
+left or centered chroma. Unsupported frames, import errors and persistent
+drawable failures in a focused window switch that window to SDL upload.
+Minimizing a window preserves the native path. Check F8 for the active path.
+
+Use `TELEPORT_MAC_GPU_VIDEO=0 ./result/bin/teleport` to force SDL upload.
+Setting the variable to `1` explicitly requests Metal for other supported
+VideoToolbox decoders, including the legacy backend selected with
+`TELEPORT_VIDEO_BACKEND=gstreamer`. That backend checks the pinned
+`GstCoreVideoMeta` layout and reports unsupported imports as errors.
+Software decoding, software rendering, headless mode and HDR keep their
+existing paths.
+
+Metal imports both planes without a video CPU copy. The shader expands
+limited-range YUV and applies the BT.709 matrix. It preserves the desktop's
+display-referred RGB values on an sRGB-tagged `BGRA8Unorm` layer, matching
+the SDL path. This avoids the floating-point HDR target and its extra color
+conversions. At most three submitted frames retain their decoder sample and
+CoreVideo wrappers until GPU completion.
+
+The main window reuses an immutable toolbar or reveal-strip texture between
+changes to the controls, latency label, theme or drawable scale. Dynamic UI
+panels still use SDL readback and Metal upload. Input, UI and network processing
+still use the CPU.
+
+Physical Mac testing is pending. Compare both codecs at 720p, 1080p and native
+resolution at 60 fps against the same session with Metal disabled. Check F8,
+Activity Monitor CPU, grayscale, saturated colors and fine colored text.
+Exercise Retina resizing, fullscreen, display changes, minimize and restore,
+sleep and wake, toolbar and stats, repeated reconnects and stream switches.
+A Darwin type-check cannot verify Metal shader compilation, colors or latency.
+
+On a Mac with a Metal device, compile the real shader pipelines and run the
+separate surface lifetime test:
 
 ```sh
-TELEPORT_MAC_GPU_VIDEO=1 ./result/bin/teleport
-```
-
-Choose SDR and hardware decoding (H.264 or H.265). This opt-in path passes the
-VideoToolbox `CVPixelBuffer` retained by GStreamer's `GstCoreVideoMeta` directly
-to a CoreVideo Metal texture cache. The application does not map, CPU-convert,
-copy, or upload the decoded video planes. The application-local applemedia patch
-requests IOSurface-backed, Metal-compatible output when this variable is `1`.
-The private metadata layout is checked against the pinned GStreamer version;
-unknown layouts, missing surfaces, unsupported color metadata, and failed Metal
-imports are errors, not a silent CPU fallback labeled as GPU video.
-
-The Metal shader handles limited-range BT.709 NV12 and supported chroma siting.
-At most three submitted frames retain their decoder sample and imported CoreVideo
-textures until their GPU commands complete. The normal one-frame latest-image
-slot, generation barriers, input mapping, and native toolbar remain in use.
-
-This is **GPU-resident video**, not an entirely CPU-free application: networking,
-input, and UI work still use the CPU, and the toolbar/stats panels are read back
-and uploaded separately. HDR still uses the high-precision CPU-upload path below.
-Software decoding/rendering and headless operation also keep their existing paths.
-Linux is unchanged. Unset `TELEPORT_MAC_GPU_VIDEO` to return to normal rendering.
-
-Mac hardware acceptance is required before making this default: test both codecs,
-60 fps at 720p/1080p/native resolution, Retina resizing/fullscreen, monitor changes,
-minimize/restore, sleep/wake, toolbar/stats, repeated reconnects and stream switches.
-Compare F8 receive-to-ready/presented FPS and Activity Monitor CPU against the
-normal renderer at identical settings. Check grayscale, saturated colors and
-fine colored text. A successful Linux test or Darwin type-check does not verify
-Apple framework linkage, Metal shader compilation, visual correctness, or latency.
-
-The Mac-only surface lifetime test can be run separately:
-
-```sh
+nix develop --command cargo test --bin teleport metal_desktop_and_hdr_pipelines_compile -- --ignored
 nix develop --command env TELEPORT_MAC_GPU_VIDEO=1 cargo test --test mac_surface -- --ignored
 ```
 
-It checks both codecs, IOSurface backing, and retained pixel-buffer ownership
+The second test checks both codecs, IOSurface backing, and retained pixel-buffer ownership
 after decoder destruction. It does not create a Metal drawable or validate colors.
 
 `src/hdr_present.rs` is a native SDL2/Metal presenter. It does not make the existing
@@ -66,19 +68,21 @@ UI together. No separate window or SDL3 event loop is introduced.
   ST 2084/PQ with centered (`chroma-site=jpeg`) chroma**. The media decoder
   normalizes and validates that chroma siting. Input is not valid for HLG,
   full-range YUV, left-sited chroma, or untagged SDR.
-- `desktop_rect` and `window_size`: the same logical SDL coordinates used for
-  letterboxing and remote pointer mapping. The Metal drawable has its own Retina
-  pixel dimensions; normalized quad coordinates preserve logical input mapping.
+- `desktop_rect` and `window_size` use physical SDL render-output pixels.
+  The client computes this rectangle before rounding to logical window points,
+  so a one-pixel margin remains possible on Retina displays. Pointer mapping
+  converts the logical event position to the same physical coordinates.
 - `Overlay`: small straight-alpha RGBA8/sRGB UI surfaces, in painting order.
-  Each has a logical destination rectangle and an independently specified actual
-  pixel width/height and byte stride. Opaque toolbar and stats panels are the
+  Each has a destination rectangle in drawable pixels, a source pixel width
+  and height, and a byte stride. Opaque toolbar and stats panels are the
   simplest correct sources. If the SDL render target contains premultiplied
   alpha, unpremultiply before submission or capture opaque panel regions.
 
 Continue drawing the existing toolbar/stats with SDL, but skip RGB24 video upload
 and video drawing in HDR mode. Read back only the relevant UI panel rectangles,
-using physical SDL render-output coordinates on Retina displays; pass their
-logical destinations separately. Call the Metal presenter after SDL composition.
+using physical SDL render-output coordinates on Retina displays. Use each
+readback rectangle directly as its overlay destination. Call the Metal presenter
+after SDL composition.
 Do not call `canvas.present()` afterward, create another SDL renderer afterward,
 or show an uncomposited UI panel underneath the covering Metal view. Cached UI
 readbacks can be reused until their contents change.
@@ -88,7 +92,7 @@ existing SDL window to receive pointer input. Key handling, input-release behavi
 toolbar hit testing, monitor switching and video-generation barriers remain the
 caller's responsibility. The presenter keeps a cloned SDL window handle alive.
 
-## Color and GPU path
+## HDR color and GPU path
 
 The CPU uploads P010 planes into `R16Unorm` and `RG16Unorm` Metal textures. A shader
 performs limited-range expansion, BT.2020 non-constant-luminance YUV-to-RGB and the

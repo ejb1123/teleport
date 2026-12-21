@@ -1,9 +1,9 @@
 # Teleport
 
 A native, low-latency remote desktop and game-streaming app for **Linux hosts**
-and **macOS / Linux clients**, written in Rust. Video goes straight from the
+and **macOS / Linux clients**, with a [Windows x64 client preview](docs/windows.md), written in Rust. A [direct host preview](#direct-host-preview) also runs on macOS and Windows. On supported Linux hosts, video goes straight from the
 GPU (DMA-BUF capture into NVENC or VA-API) over [Media over QUIC](https://moq.dev/),
-end-to-end encrypted, with no account, no browser and no cloud service in the
+end-to-end encrypted, with no cloud account, browser or hosted service in the
 middle. A self-hosted or public MoQ relay (including Cloudflare's) is optional,
 for hosts you can't reach directly.
 
@@ -31,9 +31,9 @@ for hosts you can't reach directly.
 - **Desktop:** multiple monitors, virtual displays and privacy mode (KDE),
   clipboard, desktop audio (Opus or PCM), microphone passthrough,
   Wake-on-LAN and opt-in unattended start.
-- **Access:** pairing codes or links, Linux-account or Teleport-account
-  login, per-device keys, revocation; invite **guests** to a shared session
-  with per-guest permissions and live approval.
+- **Access** includes a local Teleport account per host, revocable device
+  credentials, one-session Quick Support, optional Linux login and owner
+  pairing. Guest invitations support per-guest permissions and live approval.
 
 ## What has been verified where
 
@@ -41,8 +41,11 @@ for hosts you can't reach directly.
 |---|---|---|---|
 | Linux host (KDE Wayland, NVIDIA RTX 3080, Intel UHD 630) | ✅ daily use | | AMD, GNOME, wlroots |
 | Linux client | ✅ | | |
+| macOS and Windows direct hosting | | Synthetic video over QUIC, Windows capture under Wine | Physical capture, permissions and hardware encoding |
+| Windows x64 client preview | | Wine tests | Physical Windows, GPU drivers and display latency |
 | macOS client | ✅ connects and streams | scrolling feel, Metal paths | Apple AV1, 4:4:4 |
-| Zero-copy capture / NVENC / VA-API | ✅ | | Quick Sync, AMD |
+| Zero-copy capture / NVENC / Intel VA-API | ✅ | | AMD |
+| Intel Quick Sync H.264 and HEVC encode/decode | ✅ | | GPU-resident capture |
 | Relay (self-hosted) and peer-to-peer | | ✅ namespaces, NAT emulation | real-world NATs at scale |
 | Cloudflare MoQ relay | ✅ live public relay | | provisioned relays |
 | Guests, approval, invites | | ✅ multi-client tests | real multi-user sessions |
@@ -66,14 +69,27 @@ nix build
 ./result/bin/teleport            # opens the launcher
 ```
 
-On the Linux host, start sharing with a one-time pairing code:
+On the Linux host, start sharing from the graphical session and approve
+any desktop permission prompt.
 
 ```sh
-nix run . -- host --listen 0.0.0.0:4443 --pair
+nix run . -- host --listen 0.0.0.0:4443 \
+  --identity-dir "$HOME/.local/state/teleport/host"
 ```
 
+In a second host terminal, run `nix run . -- host-admin set-password work`
+and enter a unique passphrase of at least 12 characters twice. This sets up
+the host's single local Teleport account with username `work`. Skip this step
+if already configured.
+
 In the client's launcher, **Add desktop** with the host's `address:4443`,
-then pair with the code. NixOS users can use the module instead
+then choose **Connect**. **Teleport account** is the default. Enter the host's
+Teleport username and passphrase, then verify the first-contact fingerprint
+against **Host settings**. For one-time help, see [Quick Support](docs/access.md#quick-support).
+
+Open **•••** on the desktop row for relay settings, sign-in and available power controls. **Stream settings** at the bottom applies to the next connection. The native egui launcher uses software rendering on macOS and Linux. It reads the system appearance on startup and focus, with an optional `TELEPORT_THEME=light` or `dark` override.
+
+NixOS users can use the module instead
 (`services.teleport-desktop`, see [docs/distribution.md](docs/distribution.md)),
 and there are AppImage, .deb, .rpm and Flatpak builds for other distributions.
 Detailed walkthroughs follow below.
@@ -85,7 +101,8 @@ Detailed walkthroughs follow below.
 | Install and packages | [distribution](docs/distribution.md) |
 | Pairing, accounts, Linux login | [pairing](docs/pairing.md), [access](docs/access.md), [system login](docs/system-login.md) |
 | Guests and shared sessions | [guests](docs/guests.md) |
-| Session tickets from your own issuer | [tickets](docs/tickets.md) |
+| Session tickets and optional OIDC sign-in | [tickets](docs/tickets.md), [group policies](docs/issuer.md), [audit dashboard](docs/host-audit.md) |
+| Android and browser access | [Installable web app and touch controls](web/client/README.md) |
 | Running a host from a supervisor | [supervision](docs/supervision.md) |
 | Relay, peer-to-peer, Cloudflare | [relay](docs/relay.md) |
 | Codecs, zero-copy, AV1/4:4:4/10-bit | [ffmpeg](docs/ffmpeg.md), [hdr](docs/hdr.md) |
@@ -146,7 +163,7 @@ On the **Linux machine**, from a terminal inside your graphical session:
 
 ```sh
 nix run . -- doctor
-nix run . -- host --listen 0.0.0.0:4443 --pair \
+nix run . -- host --listen 0.0.0.0:4443 \
   --identity-dir "$HOME/.local/state/teleport/host" \
   --restore-token "$HOME/.local/state/teleport/host/portal-restore.json"
 ```
@@ -168,53 +185,40 @@ networking.firewall.allowedUDPPorts = [ 4443 ];
 networking.firewall.allowedTCPPorts = [ 4443 ]; # password / code enrollment
 ```
 
-On the **Mac**, run the native client:
+On the **Linux host**, open **Host settings**, enter a Teleport username and
+a unique passphrase of at least 12 characters twice, then choose **Save password**.
+For a new host, the equivalent command in a second terminal is
+`nix run . -- host-admin set-password work`. Keep the host running. If an
+account already exists, use it. Changing the password revokes devices enrolled
+with the previous password.
+
+On the **Mac**, run the native client.
 
 ```sh
 nix run .
 ```
 
 Choose **Add desktop**, enter a name and `LINUX_IP:4443`, then save it.
-Choose **Connect**, select **Pairing code**, and enter the six-digit code shown
-in the Linux host terminal. After **Continue**, verify and approve the host
-fingerprint; the native session opens automatically. Next time select the saved
-desktop and connect without another code or trust prompt. Keep the host's identity
-directory unchanged so saved trust survives restarts. An identity mismatch is
-blocked and cannot be overwritten by signing in or pairing again.
+Choose **Connect**, enter the host's **Teleport account** credentials, then
+**Continue**. Compare the full SHA-256 fingerprint with **Host settings** on
+Linux before accepting. The client saves a device credential and the verified
+fingerprint. It never saves the passphrase. Choose **Connect** next time.
+A changed host certificate blocks connection. Investigate before removing
+existing trust. Media and input travel over TLS-protected QUIC.
 
-The code is valid for five minutes, one successful enrollment, and at most five
-TCP connection attempts. On updated persistent hosts, use **Host settings** or
-`teleport host-admin open-pairing` for a new code without restarting. The TCP
-listener closes afterwards unless persistent password enrollment is enabled;
-subsequent desktop connections need only UDP.
-Treat the displayed code as a secret and don't publish terminal/service logs.
-Code pairing remains experimental LAN/VPN functionality; see
-[pairing security and limitations](docs/pairing.md).
+Other sign-in choices are available from **Connect** or **••• → Sign in again**.
 
-CLI pairing is also available; it asks for the code on stdin rather than putting
-it in process arguments:
-
-```sh
-nix run . -- pair LINUX_IP:4443
-```
-
-A host that uses a [relay](docs/relay.md) also prints a relay pairing link;
-`pair ... --relay URL` reads it instead, so pairing needs no reachable host
-port ([details](docs/pairing.md#pairing-through-a-relay-no-reachable-host-port)).
-
-Manual file import remains available through **Pairing file** on the sign-in screen
-or drag-and-drop onto that screen.
-To use that alternative, copy the file over an existing trusted SSH connection:
-
-```sh
-scp YOUR_USER@LINUX_IP:.local/state/teleport/host/pairing.json ./pairing.json
-chmod 600 pairing.json
-nix run . -- client LINUX_IP:4443 --pairing-file pairing.json --reconnect
-```
-
-Replace `YOUR_USER` and `LINUX_IP`. Do not commit or share the pairing file: it
-grants desktop control. Its host certificate fingerprint is verified before
-the secret is sent. Media and input travel over TLS-protected QUIC.
+- **Quick Support** gives a helper one approved guest session. On the host,
+  choose **Host settings → Quick Support** or run `teleport host-admin open-support`.
+  Give the helper the six digits privately and approve the expected request.
+  The guest can use the keyboard and mouse for up to an hour. No reusable
+  credential is saved. See [limits and permissions](docs/access.md#quick-support).
+- **More options → Linux login** uses the running desktop user's Linux
+  credentials for one session on a [PAM-enabled host](docs/system-login.md).
+- **More options → Pair device** saves owner access. For your own devices,
+  start the host with `--pair` or run `teleport host-admin open-pairing`.
+  Enter that code on the client. See [owner pairing](docs/pairing.md) for
+  CLI and relay instructions.
 
 Click inside the native window to control the remote desktop. Keyboard events
 use physical key positions; the host keyboard layout determines the characters.
@@ -222,10 +226,21 @@ Mac Command maps to Linux Super, Option maps to Alt. Some OS shortcuts remain
 local. **Ctrl+Alt+Q** quits the client locally. Losing window focus releases all
 remote keys/buttons; disconnects and expired heartbeats do the same on the host.
 
-The session toolbar provides **Display**, **Audio**, **Send text**, **Get text**,
-**Stats**, **Full screen**, **Reconnect**, and **Disconnect**. The title stays plain;
-changing diagnostics are in F8, with action status in the toolbar. Toolbar clicks are local and never forwarded
-to the remote desktop. A connection window shows failures and has Retry/Cancel.
+The **floating toolbar** sits over the top center of the desktop and follows
+the selector’s light or dark appearance. Hiding it leaves the video and pointer
+mapping unchanged. Move the pointer to the top center to show the toolbar again.
+Use its buttons to change monitor, mute audio, view statistics, bind the
+keyboard, map local displays, send or receive clipboard text, enter fullscreen,
+reconnect, or disconnect. Hover over a button for its action. Toolbar clicks
+stay local. A failed connection offers **Retry** and **Cancel**.
+
+Select **1:1** in the toolbar or start the native client with `--pixel-perfect`
+to center the decoded image at its original pixel size on each display. This
+avoids enlarging text on high-DPI screens. If the stream is larger than the
+window, the viewer shrinks it to keep the entire desktop accessible. Select
+**1:1** again to return to the default fit mode. The F8 session page shows
+the actual video size in display pixels. This setting changes only local
+presentation and cannot restore detail already lost during encoding.
 
 Stop the host with Ctrl+C. With `--identity-dir`, the certificate and pairing
 token survive host restarts, so your saved client pairing keeps working. Keep
@@ -258,22 +273,28 @@ display, a mode change, fullscreen or a resize renegotiates once it has settled
 for a second, and only if the stream would change (a resize by 10% or more).
 Explicit choices remain: native, 1080p-, 1440p-, 720p- or 4K-width; 60, 120,
 144, 165, 180 or 240 FPS (a cap); 8/20/40/80 Mbps; H.264/H.265/AV1. Auto bitrate is
-20 Mbps up to 60 FPS and scales above (34.6 Mbps at 1440p180). Hosts from
+based on a 20 Mbps minimum and scales with pixel count and refresh rate.
+Examples include 20 Mbps at 1080p60, 44.8 Mbps at 4K60 and 59.7 Mbps at
+1440p180, with a 100 Mbps maximum. Explicit bitrate caps still take priority.
+Hosts from
 before 240 FPS support stream at most 120 FPS; the client says so and clamps.
 Scaling preserves the selected monitor's aspect ratio; it does not change the
-Linux monitor's mode (the desktop portal cannot). Native uses the size reported
-by capture, which may be logical pixels on scaled Wayland desktops. Settings are
-session-local and switching displays retains the selected quality policy.
+Linux monitor's mode (the desktop portal cannot). On scaled Wayland desktops,
+Native and Match use the physical monitor's PipeWire frame size once the
+stream reports it. Until then they use the portal's logical size, which also
+stays in use for pointer input. Settings are session-local and switching
+displays retains the selected quality policy.
 
 Frames are presented as they arrive: adaptive vsync where the GL driver offers
 it (GLX), otherwise no vsync wait, so a variable-refresh (FreeSync/G-Sync)
 display follows the stream when the compositor enables VRR for the fullscreen
 window. `--vsync` (launcher: **VSync on**) waits for every refresh instead, for
 fixed-refresh displays that tear.
-For explicit CLI settings:
+For explicit CLI settings, set `DEVICE_FILE` to the local device credential
+path printed by `teleport login` or `teleport pair` on this client.
 
 ```sh
-nix run . -- client LINUX_IP:4443 --pairing-file pairing.json \
+nix run . -- client LINUX_IP:4443 --pairing-file "$DEVICE_FILE" \
   --width 0 --fps 60 --bitrate 20000 --codec h265 --stats
 ```
 
@@ -330,7 +351,7 @@ or high-speed camera time input to photon. F8 opens with a rolling graph of
 frame time, latency and bitrate, and short warnings appear over the video
 when the network, decoder or host degrades (`--no-warnings` or the
 launcher's **Warnings off** hides them). `--record-metrics` (launcher
-**Advanced → Metrics: recording**) saves those numbers once a second to a
+**Advanced → Record session metrics**) saves those numbers once a second to a
 local file for `teleport metrics` to review later or for you to attach to a
 bug report; nothing is sent anywhere (see
 [recording metrics](docs/performance.md#recording-metrics)). `--pacing smooth` (launcher
@@ -370,12 +391,12 @@ push-to-talk key) on the client, and `--swap-ctrl-cmd` swaps Ctrl and
 Command for the host. See [keyboard capture and platform limits](docs/keyboard-capture.md)
 and the [remote-desktop feature audit](docs/remote-desktop-audit.md).
 
-The host defaults to `--encoder auto`: it probes NVIDIA, Intel Quick Sync (QSV),
-then AMD/Intel VA-API encoding before falling back to CPU x264 (H.264)
-or x265 (H.265). Force `--encoder qsv` (alias `quick-sync`), `--encoder vaapi`,
-`--encoder nvidia`, or `--encoder software` for diagnosis. Both VA-API and QSV
-support H.264, HEVC SDR, and HEVC Main10 HDR when the GPU supports them. This is hardware
-**encoding**, not a zero-copy pipeline; capture/conversion still use CPU memory.
+The host defaults to `--encoder auto`. With compatible DMA-BUF capture it
+tries GPU import through NVIDIA NVENC and then VA-API. For CPU capture it
+tries NVENC, Intel Quick Sync (QSV), VA-API and finally software. Select
+`--encoder qsv` (alias `quick-sync`), `--encoder vaapi`, `--encoder nvidia`
+or `--encoder software` for diagnosis. Quick Sync uploads frames from CPU
+memory. Hardware support varies by codec, profile and resolution.
 The installed plugins and GPU drivers must support the selected backend.
 Linux Nix builds bundle matching Mesa/Intel VA drivers, and x86-64 builds include
 Intel's oneVPL GPU runtime for QSV. The host still needs a working kernel GPU
@@ -384,54 +405,44 @@ Older Intel GPUs may work through VA-API but not the modern QSV runtime.
 Explicit `LIBVA_DRIVERS_PATH`, `LIBVA_DRIVER_NAME`, and `ONEVPL_PRIORITY_PATH`
 overrides are respected. Driver-specific GStreamer caches avoid reusing stale
 "no hardware found" results from previous package versions. Run `teleport doctor`
-to see available encoder/decoder factories; availability is not a hardware test.
+to exercise the available FFmpeg encoders on Linux and decoders on Linux
+and macOS. It reports which backends actually produced output for each codec.
+The small test frames cannot establish sustained performance at your resolution.
 
-Clients probe actual hardware decoding before connecting: NVIDIA, VA-API, then QSV on Linux,
-and VideoToolbox on macOS. Failed probes fall back to the codec's software decoder.
-The stats overlay shows the selected decoder by name. `--software-decoder` forces
-CPU decoding. The probe checks a small synthetic stream; a device can still fail
-at larger resolutions or after a driver/device change. If that happens, reconnect
-with software decoding. The default Mac path still downloads RGB for SDL upload;
-hardware decoding alone is not a zero-copy render path. Physical Mac HEVC
-acceptance remains required. Intel VA-API has been hardware-tested for H.264,
-HEVC SDR, and HEVC HDR10 decoding; AMD and QSV still require physical-hardware
-acceptance on supported GPUs.
+Clients probe NVIDIA, VA-API and Quick Sync on Linux, or VideoToolbox on
+macOS. Embedded sample streams allow hardware decoding even when the
+corresponding software encoder is absent. F8 shows the active decoder and
+pixel path. On Linux, compatible CUDA/OpenGL and VA-API/EGL renderers can
+keep SDR video on the GPU. Other paths may download frames and upload
+NV12 or RGB textures to SDL. `--software-decoder` forces CPU decoding.
 
-Version 0.5.4 uses NV12 textures for Linux SDR when the actual accelerated SDL
-renderer advertises NV12 and passes a texture-upload check. This removes the CPU
-YUV-to-RGB conversion from the usual VA path; SDL performs it during rendering.
-A one-frame leaky queue **after decoding** prevents a slow downloader/converter
-from building an unlimited raw-frame backlog. Compressed dependent frames are
-never dropped individually. RGB remains the fallback for unsupported/software
-renderers; Mac and HDR pixel paths are unchanged.
+On macOS, direct FFmpeg tries Metal automatically when VideoToolbox can
+decode 8-bit 4:2:0 H.264 or H.265 SDR. Compatible IOSurface-backed frames
+stay on the GPU. Set `TELEPORT_MAC_GPU_VIDEO=0` to compare SDL upload.
+HDR still uses P010 upload. See [Metal testing and limitations](docs/hdr-presentation.md#experimental-gpu-resident-sdr-video).
 
-An experimental macOS SDR path is available with
-`TELEPORT_MAC_GPU_VIDEO=1 ./result/bin/teleport` after `nix build`.
-It imports VideoToolbox's IOSurface-backed NV12 planes directly into Metal for
-H.264/H.265, avoiding application CPU video mapping, conversion and upload.
-F8 reports the Metal device and pixel path. This is opt-in pending Mac hardware
-acceptance; unset the variable to use normal rendering. HDR retains its existing
-P010 upload path, and UI panels still use CPU readback/upload. See
-[GPU video testing and limitations](docs/hdr-presentation.md#experimental-gpu-resident-sdr-video).
+On Windows, the main viewer tries [D3D11VA to D3D11](docs/windows.md#client-media)
+for compatible 8-bit NV12 video. GPU copies replace the CPU download and
+upload when the devices can share textures. Set `TELEPORT_ZERO_COPY=0` to
+disable this path. Both platforms fall back to SDL upload on unsupported
+frames. Check F8 for the active path. Physical device tests are pending.
 
-This is **not zero-copy**: decoded NV12 planes still pass through CPU memory and
-are uploaded to SDL. Non-BT.709 sources may also require YUV color conversion.
-The log and F8 report the renderer, pixel path and OpenGL device where exposed;
-an SDL "accelerated" flag alone does not prove physical GPU rendering (llvmpipe
-is a CPU implementation). On non-NixOS Intel/AMD systems, the wrapper now supplies
-matching packaged Mesa GLX/EGL libraries as well as VA drivers. NixOS graphics
-stacks and systems with a loaded proprietary NVIDIA module are left unchanged.
-Explicit DRI/EGL overrides are respected. Physical Arch acceptance is still needed.
+Check the rendering device in F8. SDL can report acceleration with a CPU
+renderer such as llvmpipe. On NixOS the package and development shell use
+the flake's Mesa libraries and retain the system NVIDIA EGL vendor. Explicit
+DRI and EGL overrides take precedence. On Linux, run
+`tools/check-gpu.sh nvenc vaapi qsv` with the backends available on your
+machine to check hardware output, DMA-BUF capture and GPU presentation.
 
 Version 0.5.3 gives Linux VA/QSV decoders a bounded startup allowance (750 ms,
 with recovery thresholds of 60 compressed frames or 8 MiB). After repeated stalls, the session switches
 to the matching software decoder at a fresh keyframe without reconnecting or
 re-authenticating. F8 reports the decoder actually in use. You can also choose
-**Decoder: software** in the launcher's **Connection settings**. Software decoding
+**Decoder: software** in the launcher's **Stream settings**. Software decoding
 uses more CPU and is not a guarantee of sufficient throughput at every resolution.
 The underlying Arch VA stall has not been reproduced locally; this is a recovery
-and fallback fix, not a claim that the driver problem is solved. Mac decoder
-selection and recovery are unchanged.
+and fallback fix, not a claim that the driver problem is solved. Repeated decoding errors without progress can also trigger software recovery
+on CUDA and VideoToolbox.
 
 Version 0.5.2 bounds steady-state decoder input backlog by age (150 ms), count (12 frames),
 and compressed size (8 MiB). Overload clears the decoder pipeline and abandons
@@ -464,37 +475,136 @@ without entering a shell:
 ```sh
 nix build
 nix run . -- doctor
-nix run . -- client LINUX_IP:4443 --pairing-file pairing.json
+nix run .
 ```
 
-Host mode is Linux-only. macOS builds include the native client. Nixpkgs 26.05
-is pinned to retain Intel Mac support; later upgrades must revisit that target.
+Nixpkgs 26.05 is pinned to retain Intel Mac support.
+
+## Direct host preview
+
+On a Mac or Windows PC, start Teleport in a terminal with the LAN or VPN
+address of the computer whose main display you want to share. For example,
+
+```sh
+teleport host --pair --listen 192.168.1.10:4443
+```
+
+The default address is loopback. Allow TCP for pairing and UDP for the
+stream on that port. Give the viewer the displayed six-digit code privately.
+On the viewing computer, run `teleport pair 192.168.1.10:4443`, enter the code
+at the prompt, then open Teleport and connect to the saved desktop. The code
+expires after five minutes, five attempts or one successful use. The paired
+viewer can reconnect until you stop the host with Ctrl+C. Without `--identity-dir`, restarting creates
+a new host certificate. After confirming the restart with the host owner,
+remove the expired desktop from the launcher before entering the new code.
+Teleport refuses to overwrite an existing certificate pin.
+
+The default session shares the entire main screen and cursor with one
+viewer. Add only the permissions you want to grant when starting the host.
+For example, to allow remote control and sound while keeping the clipboard
+private, run
+
+```sh
+teleport host --pair --listen 192.168.1.10:4443 --input --audio
+```
+
+- `--input` enables keyboard, pointer, buttons and scrolling. This gives
+  the viewer control of the logged-in desktop. Windows also accepts
+  relative pointer movements. On macOS, grant Accessibility permission.
+- `--clipboard` allows the viewer to request or replace clipboard text.
+- `--audio` shares system playback in stereo, including notifications.
+  Microphone audio is excluded. On macOS this requires macOS 13 or later
+  and Screen & System Audio Recording permission.
+
+These hosts use direct H.264 SDR. Set `--fps` (1–60) and `--bitrate`
+(1000–100000 kbit/s) on the host. Defaults are 60 fps and 30000 kbit/s.
+Additional monitors, adaptive stream settings and relay hosting require
+the Linux host.
+
+On macOS, approve Screen Recording in **Privacy & Security** when prompted.
+If macOS requires a restart, relaunch Teleport and pair again. Capture uses
+AVFoundation and attempts hardware VideoToolbox encoding before falling back
+to x264. See [Windows capture and encoding](docs/windows.md#share-your-main-display)
+for details of the Windows path.
+
+### Keep a Mac or Windows host identity
+
+Choose one access method each time you start sharing. Use a dedicated private
+directory on a local disk. On macOS, set the path in your terminal.
+
+```sh
+HOST_DIR="$HOME/Library/Application Support/Teleport/direct-host"
+```
+
+On Windows, set it in PowerShell.
+
+```powershell
+$HOST_DIR = Join-Path $env:LOCALAPPDATA "Teleport\direct-host"
+```
+
+To create a Teleport account on this host, replace the example address with
+your LAN or VPN address and run the following command. It starts sharing
+after you confirm a new passphrase of at least 12 characters at hidden prompts.
+
+```sh
+teleport host --listen 192.168.1.10:4443 --identity-dir "$HOST_DIR" --set-password studio
+```
+
+On the client, add the desktop and choose **Connect → Teleport account**.
+Enter `studio` and the Teleport passphrase. Verify the fingerprint against
+the host terminal. The client saves a device credential. This host-local
+account is independent of your macOS or Windows login.
+
+On later starts, use the same directory and enable the existing account.
+
+```sh
+teleport host --listen 192.168.1.10:4443 --identity-dir "$HOST_DIR" --password-login
+```
+
+This enables TCP password enrollment and accepts saved password devices over
+UDP. It grants no extra input, clipboard or audio permissions. Stop sharing
+with Ctrl+C. To replace the account or revoke all password devices, stop the
+host and repeat `--set-password`. This preview has no individual device
+management UI. Keep the identity directory private and use one host process
+per directory.
+
+For a temporary viewer, use `--pair` in place of `--password-login`. With
+`--identity-dir`, the certificate stays the same and the pairing credential
+expires when the host exits. Password devices cannot connect in this mode.
+Without `--identity-dir`, pairing also generates a fresh certificate.
 
 ## Synthetic test
 
-This produces an animated test screen without desktop access or input injection:
+Use an isolated host identity and a spare port for an animated test screen
+without desktop access or input injection. Allow TCP and UDP on that port
+from the test client.
 
 ```sh
-nix run . -- host --source test --listen 0.0.0.0:4443 \
-  --pairing-file /tmp/teleport-test-pairing.json
+nix run . -- host --source test --listen 0.0.0.0:4444 \
+  --identity-dir "$HOME/.local/state/teleport/test-host" --pair
 ```
 
-Copy that pairing file to the Mac and connect exactly as above. Test this first
-to separate networking/decoding problems from portal/capture problems.
+On the Mac, add `LINUX_IP:4444`, choose **Connect → More options → Pair device**
+and enter the test host's code. Verify its fingerprint against the output of
+`teleport host-admin --identity-dir "$HOME/.local/state/teleport/test-host" status`
+on the Linux host. This separates networking and decoding problems from
+desktop capture and portal permissions.
 
 ## Current scope and limitations
 
 - Native SDL window, resizable with letterboxing and correctly mapped pointer
   coordinates; video, keyboard, mouse buttons, and scrolling: wheels in
   notches, trackpads as smooth pixels with macOS momentum on portal hosts
-  (`--scroll-speed`, `--scroll-direction`; docs/scrolling.md).
+  (`--scroll-speed`, `--scroll-direction`). If scrolling feels too slow or
+  jumps on a high-resolution device, choose **Stream settings → Input →
+  Scroll device** or use `--scroll-device wheel` or `--scroll-device trackpad`.
+  See [scrolling](docs/scrolling.md).
 - Host CLI defaults to 1280-pixel stream width, 60 fps (up to 240 with `--fps`),
-  8 Mbps H.264 (scaled above 60 fps unless `--bitrate` is given); the launcher
+  8 Mbps H.264 (scaled with size and frame rate unless `--bitrate` is given); the launcher
   matches the client window and display. Tune with `--width`, `--fps`, and
   `--bitrate` (kilobits/second). Aspect ratio is retained.
 - Auto hardware encoding with CPU x264/x265 fallback, low-delay settings and short
-  keyframe groups. Frames still copy through CPU memory; zero-copy rendering
-  is not implemented. FPS in the stats overlay is decoded/displayed frame
+  keyframe groups. F8 reports when capture and rendering stay on the GPU. FPS in the stats overlay is decoded/displayed frame
   rate, **not** end-to-end latency (that is the Capture to present line).
 - macOS probes VideoToolbox; Linux probes NVIDIA/VA/QSV decoding, with software
   fallback for H.264 and H.265. Actual NVIDIA output has been tested locally.
@@ -515,8 +625,11 @@ to separate networking/decoding problems from portal/capture problems.
   [local cursor](docs/cursor.md).
 - Games: the client locks the mouse (relative mode) while the host hides
   its pointer; `--relative-mouse always|never` (launcher **Mouse** button)
-  changes that, Ctrl+Alt+M toggles the lock by hand.
+  changes that. Toggle the lock with the mouse icon in the session toolbar
+  or press **Control+Option+M** on macOS and **Ctrl+Alt+M** on Linux or Windows.
 - Gamepads (with rumble) need a Linux host with `/dev/uinput` access.
+  Click the session toolbar’s gamepad icon to toggle forwarding.
+  Right-click it to switch to Xbox 360 mode or back.
   PlayStation controllers become a DualShock 4 or DualSense (touchpad,
   gyro, lightbar, adaptive triggers) when the host can also use
   `/dev/uhid`; `--gamepad-type` (launcher **Gamepad:**) overrides the
@@ -535,7 +648,7 @@ to separate networking/decoding problems from portal/capture problems.
 - Without a relay: direct LAN/VPN connections only. A bitrate above available bandwidth
   causes skipped video groups. Severe control loss/reordering disconnects the
   session instead of silently dropping keyboard/button events.
-- Windows is not supported, as a host or as a client.
+- The [Windows client preview](docs/windows.md) is unsigned and needs physical Windows testing. Windows and macOS hosting is limited to the [direct host preview](#direct-host-preview).
 - Installers without Nix (AppImage, .deb/.rpm, client Flatpak, signed and
   notarised Mac `.app`) are built from the flake but not published yet, and
   the Mac app has not been built on a Mac; see
@@ -571,7 +684,7 @@ served at a time. Private credentials are generated per host process.
 **Relay mode** (development): when the host's UDP port is not reachable, host and
 client can both connect out to a MoQ relay; every relayed session is end-to-end
 encrypted and authenticated against the pinned host identity. In the launcher,
-select a desktop and click **Relay** to save a relay URL, its fingerprint, key and a
+open **••• → Relay settings** on the desktop row to save a relay URL, its fingerprint, key and a
 route (**Direct, then relay** by default). Desktops with a relay show signed
 online/offline presence. Besides the self-hosted `teleport relay`, Cloudflare's
 MoQ relay works, still end-to-end encrypted: the public
@@ -679,8 +792,8 @@ to check that the wrapper works outside the development shell. Ordinary
 unit tests can run in the Nix build sandbox. Desktop permission dialogs and
 real Mac graphics/input still need manual tests on those systems.
 
-If connection fails, check the IP, UDP firewall, and matching current pairing
-file. If video fails, run `teleport doctor` and try `--source test`. For capture
+If connection fails, check the address, TCP access for sign-in, UDP access for
+streaming and the saved host identity. If video fails, run `teleport doctor` and try `--source test`. For capture
 errors, run the host in the graphical user's session, not via sudo. Portal
 cancellation and unavailable permissions are errors, not automatic fallbacks
 to privileged capture. Use `RUST_LOG=teleport=debug` for application diagnostics.

@@ -13,7 +13,7 @@ def free_udp():
 @contextlib.contextmanager
 def relay(key="spike-key"):
     port = free_udp()
-    p = subprocess.Popen([TELEPORT, "relay", "--listen", f"127.0.0.1:{port}", "--key", key,
+    p = subprocess.Popen([TELEPORT, "relay", "--listen", f"127.0.0.1:{port}", *(["--key", key] if key else []),
                           "--stun-listen", "off"], stdout=subprocess.PIPE, stderr=open(os.environ.get("RELAY_LOG", os.devnull), "w"), text=True, env={**os.environ, "RUST_LOG": os.environ.get("RELAY_RUST_LOG", "info")})
     fp = None
     for line in p.stdout:
@@ -60,7 +60,7 @@ def host(relay_port, relay_fp, key, extra=()):
                           "--listen", f"127.0.0.1:{free_udp()}", "--width", "640", "--no-p2p",
                           "--identity-dir", os.path.join(tmp, "identity"),
                           "--relay", f"moqt://127.0.0.1:{relay_port}", "--relay-fingerprint", relay_fp,
-                          "--relay-key", key, "--events-file", events, *extra],
+                          *(["--relay-key", key] if key else []), "--events-file", events, *extra],
                          stdout=log, stderr=log)
     deadline = time.time() + 30
     ns = fp = None

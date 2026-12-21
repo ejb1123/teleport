@@ -3,7 +3,8 @@
 //! Agent mutation, PKCS#11 loading, and all extensions are deliberately denied.
 use anyhow::{Context, Result, ensure};
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
 pub const REQUEST_TRACK: &str = "ssh-agent-requests-v1";
@@ -37,6 +38,24 @@ pub async fn closed(task: &mut Option<Task>) -> Result<()> {
     std::future::pending().await
 }
 
+/// Windows: the OpenSSH agent service's named pipe, or the pipe
+/// SSH_AUTH_SOCK names (another agent such as a GPG or 1Password bridge).
+#[cfg(windows)]
+pub fn agent_path() -> Result<PathBuf> {
+    const OPENSSH_AGENT: &str = r"\\.\pipe\openssh-ssh-agent";
+    let path = std::env::var_os("SSH_AUTH_SOCK")
+        .filter(|path| !path.is_empty())
+        .map_or_else(|| PathBuf::from(OPENSSH_AGENT), PathBuf::from);
+    ensure!(
+        path.to_string_lossy()
+            .to_ascii_lowercase()
+            .starts_with(r"\\.\pipe\"),
+        "SSH_AUTH_SOCK is not a named pipe (\\\\.\\pipe\\...); start the OpenSSH Authentication Agent service"
+    );
+    Ok(path)
+}
+
+#[cfg(unix)]
 pub fn agent_path() -> Result<PathBuf> {
     use std::os::unix::fs::FileTypeExt;
     let path = PathBuf::from(std::env::var_os("SSH_AUTH_SOCK").context(
@@ -116,7 +135,7 @@ fn send(track: &mut moq_net::track::Producer, packet: &[u8]) -> Result<()> {
     Ok(())
 }
 
-async fn read_packet(stream: &mut UnixStream) -> Result<Vec<u8>> {
+async fn read_packet(stream: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
     let length = stream.read_u32().await? as usize;
     ensure!(
         (1..=MAX_PACKET).contains(&length),
@@ -127,7 +146,7 @@ async fn read_packet(stream: &mut UnixStream) -> Result<Vec<u8>> {
     Ok(packet)
 }
 
-async fn write_packet(stream: &mut UnixStream, packet: &[u8]) -> Result<()> {
+async fn write_packet(stream: &mut (impl AsyncWrite + Unpin), packet: &[u8]) -> Result<()> {
     ensure!(
         !packet.is_empty() && packet.len() <= MAX_PACKET,
         "SSH agent packet size invalid"
@@ -189,19 +208,45 @@ fn allowed(packet: &[u8]) -> bool {
     string(&mut data) == Some(key) && data.is_empty()
 }
 
-async fn agent_request(path: &std::path::Path, packet: &[u8]) -> Result<Vec<u8>> {
-    if !allowed(packet) {
-        return Ok(FAILURE.to_vec());
-    }
-    // A fresh local connection for each request intentionally cannot inherit a
-    // previous caller's OpenSSH destination bindings. Constrained keys fail closed.
-    let mut agent = UnixStream::connect(path)
+#[cfg(unix)]
+async fn connect(path: &std::path::Path) -> Result<UnixStream> {
+    let agent = UnixStream::connect(path)
         .await
         .context("local SSH agent unavailable")?;
     ensure!(
         agent.peer_cred()?.uid() == unsafe { libc::geteuid() },
         "local SSH agent belongs to another user"
     );
+    Ok(agent)
+}
+
+/// The pipe's own access list keeps other users out (the OpenSSH agent is a
+/// SYSTEM service that serves each user their own keys), so there is no
+/// owner to compare as with a Unix socket's peer credentials.
+#[cfg(windows)]
+async fn connect(
+    path: &std::path::Path,
+) -> Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    /// ERROR_PIPE_BUSY: every instance is serving someone; retry shortly.
+    const PIPE_BUSY: i32 = 231;
+    for _ in 0..20 {
+        match tokio::net::windows::named_pipe::ClientOptions::new().open(path) {
+            Err(error) if error.raw_os_error() == Some(PIPE_BUSY) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            result => return result.context("local SSH agent unavailable"),
+        }
+    }
+    anyhow::bail!("local SSH agent is busy")
+}
+
+async fn agent_request(path: &std::path::Path, packet: &[u8]) -> Result<Vec<u8>> {
+    if !allowed(packet) {
+        return Ok(FAILURE.to_vec());
+    }
+    // A fresh local connection for each request intentionally cannot inherit a
+    // previous caller's OpenSSH destination bindings. Constrained keys fail closed.
+    let mut agent = connect(path).await?;
     write_packet(&mut agent, packet).await?;
     let response = read_packet(&mut agent).await?;
     ensure!(
@@ -393,13 +438,14 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_oversized_socket_frame_before_allocation() -> Result<()> {
-        let (mut writer, mut reader) = UnixStream::pair()?;
+        let (mut writer, mut reader) = tokio::io::duplex(16);
         writer.write_u32(MAX_PACKET as u32 + 1).await?;
         assert!(read_packet(&mut reader).await.is_err());
         Ok(())
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn fake_agent_success_and_mutation_denial() -> Result<()> {
         let dir = tempfile::tempdir_in("/tmp")?;
         let path = dir.path().join("agent.sock");

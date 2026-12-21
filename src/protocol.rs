@@ -99,8 +99,7 @@ pub enum AudioFormat {
     /// 10 ms Opus packets at the chosen bitrate.
     #[default]
     Opus,
-    /// Uncompressed 48 kHz stereo S16LE, ~1.5 Mbit/s, for unconstrained links
-    /// (Parsec's `network_raw_audio`): [`PCM_FRAME_BYTES`] per group.
+    /// Uncompressed 48 kHz S16LE (1.5 Mbps stereo, 4.6 Mbps 5.1, 6.1 Mbps 7.1).
     Pcm,
 }
 
@@ -110,6 +109,15 @@ impl AudioFormat {
         match self {
             Self::Opus => "opus",
             Self::Pcm => "pcm",
+        }
+    }
+
+    /// Keep legacy stereo tracks decodable even for guests joining a
+    /// surround stream. Only clients opting into the layout use these.
+    pub fn surround_track(self) -> &'static str {
+        match self {
+            Self::Opus => "opus-surround",
+            Self::Pcm => "pcm-surround",
         }
     }
 }
@@ -164,12 +172,31 @@ pub fn parse_audio_bitrate(value: &str) -> Result<u32, String> {
         .ok_or_else(|| format!("expected one of {AUDIO_BITRATES:?} (kbit/s)"))
 }
 
+pub fn parse_audio_channels(value: &str) -> Result<u8, String> {
+    match value {
+        "2" | "stereo" => Ok(2),
+        "6" | "5.1" => Ok(6),
+        "8" | "7.1" => Ok(8),
+        _ => Err("expected 2 (stereo), 6 (5.1), or 8 (7.1)".into()),
+    }
+}
+
+fn stereo_channels() -> u8 {
+    2
+}
+fn is_stereo(channels: &u8) -> bool {
+    *channels == 2
+}
+
 /// A session's desktop audio: Opus at `bitrate` kbit/s, or PCM.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioSettings {
     pub format: AudioFormat,
     /// Opus bitrate in kbit/s, one of [`AUDIO_BITRATES`]; unused for PCM.
     pub bitrate: u32,
+    /// Audio channels in standard speaker order. Missing means legacy stereo.
+    #[serde(default = "stereo_channels", skip_serializing_if = "is_stereo")]
+    pub channels: u8,
 }
 
 impl Default for AudioSettings {
@@ -177,6 +204,7 @@ impl Default for AudioSettings {
         Self {
             format: AudioFormat::Opus,
             bitrate: DEFAULT_AUDIO_BITRATE,
+            channels: 2,
         }
     }
 }
@@ -187,15 +215,37 @@ impl AudioSettings {
             AUDIO_BITRATES.contains(&self.bitrate),
             "unsupported audio bitrate"
         );
+        ensure!(
+            matches!(self.channels, 2 | 6 | 8),
+            "unsupported desktop audio layout"
+        );
         Ok(())
     }
 
+    pub fn track(self) -> &'static str {
+        if self.channels > 2 {
+            self.format.surround_track()
+        } else {
+            self.format.track()
+        }
+    }
+
+    pub fn pcm_frame_bytes(self) -> usize {
+        PCM_FRAME_BYTES / 2 * usize::from(self.channels)
+    }
+
     pub fn label(&self) -> String {
+        let layout = match self.channels {
+            6 => "5.1",
+            8 => "7.1",
+            _ => "stereo",
+        };
         match self.format {
-            AudioFormat::Opus => format!("Opus {} kbps", self.bitrate),
+            AudioFormat::Opus if self.channels == 2 => format!("Opus {} kbps", self.bitrate),
+            AudioFormat::Opus => format!("Opus {layout} {} kbps", self.bitrate),
             AudioFormat::Pcm => format!(
-                "PCM 48 kHz stereo ({:.1} Mbps)",
-                f64::from(PCM_KBPS) / 1000.0
+                "PCM 48 kHz {layout} ({:.1} Mbps)",
+                f64::from(PCM_KBPS) * f64::from(self.channels) / 2000.0
             ),
         }
     }
@@ -304,7 +354,7 @@ impl Pairing {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct Desktop {
     /// Independent monitor tracks within this authenticated session.
     #[serde(default)]
@@ -346,6 +396,9 @@ pub struct Desktop {
     /// Host reads pointer datagrams once the client declares them.
     #[serde(default)]
     pub pointer_datagrams: bool,
+    /// Host has a virtual tablet. Pen samples use the ordered input track.
+    #[serde(default)]
+    pub pen: bool,
     /// Host injects `Event::RelativeMotion` (pointer lock for games).
     #[serde(default)]
     pub relative_pointer: bool,
@@ -465,6 +518,9 @@ pub struct Desktop {
     /// audio tracks; older hosts send Opus at 128 kbit/s on `opus` only.
     #[serde(default)]
     pub audio_options: bool,
+    /// Can send 5.1 or 7.1 on separate tracks alongside stereo.
+    #[serde(default)]
+    pub audio_surround: bool,
     /// The host's desktop audio settings for clients that do not choose.
     #[serde(default)]
     pub audio_settings: AudioSettings,
@@ -667,8 +723,7 @@ impl SessionAccess {
 /// Longest device name shown in an approval prompt or session list.
 pub const MAX_DEVICE_NAME: usize = 128;
 
-/// A network step-down: the negotiated stream, and the bitrate that made the
-/// host leave it.
+/// An adaptive step: original stream and encoder target at the transition.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SteppedDown {
     pub width: u32,
@@ -955,8 +1010,7 @@ impl Update {
 pub struct Input {
     pub sequence: u64,
     pub event: Event,
-    /// Pointer motion ID when the client also sends motion as datagrams; the
-    /// host applies a motion only if its ID is newer than the last applied.
+    /// Reliable copy of the pointer position immediately before an action.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motion: Option<u64>,
 }
@@ -1004,7 +1058,26 @@ pub const MAX_MOTION: f32 = 1000.0;
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct PointerInput {
     pub motion: u64,
+    /// Ordered input count through the last pointer action. A datagram
+    /// must not move the pointer ahead of that action. Older clients omit it.
+    #[serde(default)]
+    pub after_input: u64,
     pub event: Event,
+}
+
+/// One complete state of the primary pen. X, Y and pressure are normalized,
+/// and tilt is in degrees as in browser Pointer Events.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default)]
+pub struct PenInput {
+    pub x: f64,
+    pub y: f64,
+    pub pressure: f64,
+    pub tilt_x: i16,
+    pub tilt_y: i16,
+    pub proximity: bool,
+    pub contact: bool,
+    pub eraser: bool,
+    pub barrel: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -1028,6 +1101,8 @@ pub enum Event {
         x: f64,
         y: f64,
     },
+    /// Only when the host advertises `Desktop::pen`. Includes tip releases.
+    Pen(PenInput),
     /// X11 numbering: 1 left, 2 middle, 3 right; [`BUTTON_BACK`] and
     /// [`BUTTON_FORWARD`] only to hosts advertising
     /// `Desktop::extra_mouse_buttons` (older hosts reject them).
@@ -1308,7 +1383,7 @@ impl Event {
             Self::Motion { .. }
                 | Self::MonitorMotion { .. }
                 | Self::Scroll { .. }
-                | Self::ScrollSmooth { .. }
+                | Self::ScrollSmooth { finish: false, .. }
                 | Self::Feedback { .. }
                 | Self::NetworkFeedback { .. }
                 | Self::MonitorFeedback { .. }
@@ -1357,11 +1432,25 @@ impl Event {
                     && (0.0..=1.0).contains(y),
                 "invalid pointer coordinates"
             ),
+            Self::Pen(pen) => {
+                Self::Motion { x: pen.x, y: pen.y }.validate()?;
+                ensure!(
+                    (0.0..=1.0).contains(&pen.pressure)
+                        && (-90..=90).contains(&pen.tilt_x)
+                        && (-90..=90).contains(&pen.tilt_y)
+                        && (pen.contact || pen.pressure == 0.0)
+                        && (pen.proximity || !(pen.contact || pen.eraser || pen.barrel)),
+                    "invalid pen state"
+                );
+            }
             Self::Button { button, .. } => ensure!(
                 matches!(*button, 1..=3 | BUTTON_BACK | BUTTON_FORWARD),
                 "unsupported button"
             ),
-            Self::Key { code, .. } => ensure!((1..=127).contains(code), "unsupported key"),
+            // F13–F24 are a separate evdev range above the main keyboard.
+            Self::Key { code, .. } => {
+                ensure!(matches!(code, 1..=127 | 183..=194), "unsupported key")
+            }
             Self::RelativeMotion { dx, dy } => ensure!(
                 dx.unsigned_abs() <= MAX_RELATIVE_MOTION
                     && dy.unsigned_abs() <= MAX_RELATIVE_MOTION,
@@ -1479,12 +1568,11 @@ pub const LEGACY_MAX_FPS: u32 = 120;
 /// Frame rate when neither the user, the client display nor the host monitor
 /// gives one.
 pub const DEFAULT_FPS: u32 = 60;
-/// Automatic bitrate up to 60 FPS, in kbit/s: the launcher's long-standing
-/// default. Higher rates scale it ([`high_rate_bitrate`]).
+/// Baseline for automatic client bitrate in kbit/s, before size and FPS scaling.
 pub const AUTO_BITRATE: u32 = 20_000;
-/// Bits per pixel per frame a stream above 60 FPS gets at least, before the
-/// frame-rate factor: about 13 Mbps for 1440p and 30 Mbps for 4K.
-const HIGH_RATE_BITS_PER_PIXEL: f64 = 0.06;
+/// Budget for scrolling detail above the 0.05 bits/pixel adaptation floor.
+/// See scrolling_detail_benchmark for the measured bandwidth tradeoff.
+const AUTO_BITS_PER_PIXEL: f64 = 0.09;
 
 /// Whole hertz from millihertz (179 960 → 180, 59 940 → 60); zero stays
 /// unknown.
@@ -1492,18 +1580,14 @@ pub fn refresh_hz(refresh_mhz: u32) -> u32 {
     refresh_mhz.saturating_add(500) / 1000
 }
 
-/// The bitrate for a stream that would get `kbps` at 60 FPS. At 60 FPS and
-/// below `kbps` is returned unchanged. Above, it is raised to a per-pixel
-/// floor for the size and scaled by sqrt(fps / 60): more frames per second
-/// each carry less change, so bits per frame may fall (Moonlight uses the
-/// same curve). Never below `kbps`, never above the protocol's 100 Mbps.
+/// Scale the automatic baseline by sqrt(fps / 60) above 60 FPS. Also budget
+/// for the actual pixel rate, up to the protocol's 100 Mbps limit. Explicit
+/// user caps skip this calculation.
 pub fn high_rate_bitrate(kbps: u32, width: u32, height: u32, fps: u32) -> u32 {
-    if fps <= 60 {
-        return kbps;
-    }
-    let floor = f64::from(width) * f64::from(height) * 60.0 * HIGH_RATE_BITS_PER_PIXEL / 1000.0;
-    let scaled = f64::from(kbps).max(floor) * (f64::from(fps) / 60.0).sqrt();
-    (scaled as u32).min(100_000).max(kbps)
+    let baseline = f64::from(kbps) * (f64::from(fps.max(60)) / 60.0).sqrt();
+    let floor =
+        f64::from(width) * f64::from(height) * f64::from(fps) * AUTO_BITS_PER_PIXEL / 1000.0;
+    (baseline.max(floor) as u32).min(100_000)
 }
 
 /// Bitrate when the user leaves it automatic.
@@ -1592,7 +1676,6 @@ pub async fn read_frame(
 /// an AV1 temporal unit with a sequence header and a shown key frame.
 /// Encoders with intra refresh also flag refresh starts as key frames; those
 /// are not.
-#[cfg(any(test, target_os = "linux"))]
 pub fn keyframe(codec: VideoCodec, data: &[u8]) -> bool {
     if codec == VideoCodec::Av1 {
         return av1_keyframe(data);
@@ -1628,7 +1711,6 @@ pub fn keyframe(codec: VideoCodec, data: &[u8]) -> bool {
 /// encoder here repeats the sequence header in front of key frames; a unit
 /// without one cannot start a decoder. Frame headers are read without
 /// `reduced_still_picture_header`, which video streams never set.
-#[cfg(any(test, target_os = "linux"))]
 fn av1_keyframe(data: &[u8]) -> bool {
     let mut index = 0;
     let mut sequence_header = false;
@@ -1896,6 +1978,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pen_samples_round_trip_and_reject_invalid_state() {
+        let event: Event = serde_json::from_str(
+            r#"{"type":"pen","x":0.25,"y":0.5,"pressure":0.75,"tilt_x":-30,"tilt_y":90,"proximity":true,"contact":true,"eraser":false,"barrel":true}"#,
+        )
+        .unwrap();
+        event.validate().unwrap();
+        assert!(!event.is_lossy());
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["pressure"], 0.75);
+        assert_eq!(value["tilt_x"], -30);
+        let Event::Pen(sample) = event else { panic!() };
+        for invalid in [
+            PenInput {
+                pressure: f64::NAN,
+                ..sample
+            },
+            PenInput {
+                pressure: 1.01,
+                ..sample
+            },
+            PenInput { x: -0.1, ..sample },
+            PenInput {
+                tilt_y: 91,
+                ..sample
+            },
+            PenInput {
+                tilt_x: -91,
+                ..sample
+            },
+            PenInput {
+                contact: false,
+                ..sample
+            },
+            PenInput {
+                proximity: false,
+                ..sample
+            },
+        ] {
+            assert!(Event::Pen(invalid).validate().is_err());
+        }
+        Event::Pen(PenInput::default()).validate().unwrap();
+    }
+
+    #[test]
+    fn legacy_pointer_datagrams_need_no_ordered_input() {
+        let pointer: PointerInput = serde_json::from_value(serde_json::json!({
+            "motion": 7, "event": {"type": "motion", "x": 0.25, "y": 0.5}
+        }))
+        .unwrap();
+        assert_eq!(pointer.after_input, 0);
+    }
+
+    #[test]
     fn pairing_files_with_and_without_device_keys() {
         let token = "ab".repeat(32);
         let fingerprint = "cd".repeat(32);
@@ -2056,6 +2191,7 @@ mod tests {
         let old: Desktop = serde_json::from_value(serde_json::json!({ "version": 2, "width": 1, "height": 1, "fps": 1,
             "source": "test", "monitors": [], "active_monitor": 0, "audio": false, "clipboard": false })).unwrap();
         assert!(!old.relative_pointer);
+        assert!(!old.pen);
     }
     #[test]
     fn gamepad_events_are_bounded_negotiated_and_roundtrip() {
@@ -2300,12 +2436,46 @@ mod tests {
             "width": 1, "height": 1, "fps": 1, "source": "test", "monitors": [],
             "active_monitor": 0, "audio": true, "clipboard": false }))
         .unwrap();
-        assert!(!old.audio_options);
+        assert!(!old.audio_options && !old.audio_surround);
+        assert_eq!(
+            serde_json::from_str::<AudioSettings>(r#"{"format":"opus","bitrate":128}"#)
+                .unwrap()
+                .channels,
+            2
+        );
+        for (channels, size, label) in [(6, 5760, "5.1"), (8, 7680, "7.1")] {
+            let settings = AudioSettings {
+                channels,
+                ..Default::default()
+            };
+            assert_eq!(parse_audio_channels(label), Ok(channels));
+            assert_eq!(parse_audio_channels(&channels.to_string()), Ok(channels));
+            assert!(settings.validate().is_ok());
+            assert_eq!(settings.pcm_frame_bytes(), size);
+            assert_eq!(settings.track(), "opus-surround");
+            assert!(settings.label().contains(label));
+            let wire = serde_json::to_string(&settings).unwrap();
+            assert_eq!(
+                serde_json::from_str::<AudioSettings>(&wire).unwrap(),
+                settings
+            );
+        }
+        for channels in [0, 1, 3, 4, 5, 7, 9, 255] {
+            assert!(
+                AudioSettings {
+                    channels,
+                    ..Default::default()
+                }
+                .validate()
+                .is_err()
+            );
+            assert!(parse_audio_channels(&channels.to_string()).is_err());
+        }
         assert_eq!(old.audio_settings, AudioSettings::default());
         assert_eq!(old.audio_settings.format.track(), "opus");
         let pcm = AudioSettings {
             format: AudioFormat::Pcm,
-            bitrate: DEFAULT_AUDIO_BITRATE,
+            ..Default::default()
         };
         let chosen = Event::SelectCodec {
             codec: VideoCodec::H264,
@@ -2335,6 +2505,7 @@ mod tests {
             audio: Some(AudioSettings {
                 format: AudioFormat::Opus,
                 bitrate: 1000,
+                channels: 2,
             }),
             chroma_444: false,
             ten_bit: false,
@@ -2356,7 +2527,7 @@ mod tests {
     fn codec_selection_combinations_have_minimal_wire_forms_and_validate() {
         let audio = AudioSettings {
             format: AudioFormat::Pcm,
-            bitrate: DEFAULT_AUDIO_BITRATE,
+            ..Default::default()
         };
         for codec in VideoCodec::ALL {
             for encoder_preset in [None, Some(EncoderPreset::Balanced)] {
@@ -2469,11 +2640,12 @@ mod tests {
             back,
             Event::ScrollSmooth { dx, dy, finish: true } if dx == -1.5 && dy == 12.25
         ));
-        assert!(back.validate().is_ok() && back.is_lossy());
+        assert!(back.validate().is_ok() && !back.is_lossy());
         // `finish` may be left out mid-gesture.
         let back: Event =
             serde_json::from_str(r#"{"type":"scroll_smooth","dx":0.0,"dy":3.0}"#).unwrap();
         assert!(matches!(back, Event::ScrollSmooth { finish: false, .. }));
+        assert!(back.is_lossy());
         for (dx, dy) in [
             (f64::NAN, 0.0),
             (0.0, f64::INFINITY),
@@ -2707,6 +2879,18 @@ mod tests {
     }
 
     #[test]
+    fn extended_function_keys_validate_without_admitting_unrelated_codes() {
+        for code in 183..=194 {
+            for down in [false, true] {
+                assert!(Event::Key { code, down }.validate().is_ok());
+            }
+        }
+        for code in [0, 128, 182, 195, u16::MAX] {
+            assert!(Event::Key { code, down: true }.validate().is_err());
+        }
+    }
+
+    #[test]
     fn high_frame_rates_are_capability_gated_both_ways() {
         // A new client reading an old host: no max_fps, no negotiation.
         let old: Desktop = serde_json::from_value(serde_json::json!({ "version": 2,
@@ -2847,18 +3031,23 @@ mod tests {
     }
 
     #[test]
-    fn automatic_bitrate_only_grows_above_60_fps() {
+    fn automatic_bitrate_covers_pixel_rate_and_respects_the_protocol_limit() {
         for fps in [1, 30, 60] {
-            assert_eq!(high_rate_bitrate(8000, 3840, 2160, fps), 8000);
+            assert_eq!(
+                high_rate_bitrate(8000, 1920, 1080, fps),
+                if fps == 60 { 11_197 } else { 8000 }
+            );
             assert_eq!(auto_bitrate(2560, 1440, fps), AUTO_BITRATE);
         }
-        // 1440p: max(20, 13.3) Mbps × sqrt(fps / 60).
-        assert_eq!(auto_bitrate(2560, 1440, 120), 28_284);
-        assert_eq!(auto_bitrate(2560, 1440, 180), 34_641);
-        assert_eq!(auto_bitrate(2560, 1440, 240), 40_000);
-        // The per-pixel floor lifts a low base at large sizes.
-        assert_eq!(high_rate_bitrate(8000, 2560, 1440, 180), 22_986);
-        assert_eq!(high_rate_bitrate(8000, 1280, 720, 180), 13_856);
+        assert_eq!(auto_bitrate(3840, 2160, 30), 22_394);
+        assert_eq!(auto_bitrate(3840, 2160, 60), 44_789);
+        assert_eq!(auto_bitrate(3840, 2160, 120), 89_579);
+        assert_eq!(auto_bitrate(2560, 1440, 120), 39_813);
+        assert_eq!(auto_bitrate(2560, 1440, 180), 59_719);
+        assert_eq!(auto_bitrate(2560, 1440, 240), 79_626);
+        // Host-side automatic settings use a smaller baseline.
+        assert_eq!(high_rate_bitrate(8000, 3840, 2160, 60), 44_789);
+        assert_eq!(high_rate_bitrate(8000, 1280, 720, 180), 14_929);
         // Never above the protocol maximum, never below the base.
         assert_eq!(auto_bitrate(7680, 4320, 240), 100_000);
         assert_eq!(high_rate_bitrate(100_000, 320, 180, 240), 100_000);

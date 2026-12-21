@@ -95,6 +95,7 @@ pub fn need(event: &Event) -> Need {
         | Event::ClientFeatures { .. }
         | Event::ReleaseAll => Need::Nothing,
         Event::Motion { .. }
+        | Event::Pen(_)
         | Event::MonitorMotion { .. }
         | Event::RelativeMotion { .. }
         | Event::Button { .. }
@@ -736,6 +737,11 @@ mod tests {
             ..view_only
         };
         assert!(permitted(Role::Guest, keyboard, &key()));
+        let pen = Event::Pen(crate::protocol::PenInput::default());
+        assert_eq!(need(&pen), Need::KeyboardMouse);
+        assert!(!permitted(Role::Guest, guest, &pen));
+        assert!(!permitted(Role::Guest, view_only, &pen));
+        assert!(permitted(Role::Guest, keyboard, &pen));
         assert!(!permitted(Role::Guest, keyboard, &pad()));
         assert!(permitted(Role::Owner, view_only, &key()));
         assert_eq!(need(&Event::SelectMonitor { index: 0 }), Need::Stream);

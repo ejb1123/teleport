@@ -7,16 +7,20 @@ and no spawned FFmpeg process. GStreamer still supplies desktop capture,
 host scaling/color conversion (unless DMA-BUF capture is active), audio, and the appsrc/appsink scheduling bridge.
 MoQ framing, authentication, input and the SDL renderer remain unchanged.
 
-Linux auto encoding probes NVIDIA NVENC first, then Intel Quick Sync, VA-API,
-and software. Explicit encoder choices do not silently substitute another kind.
+With DMA-BUF capture, Auto first tries direct GPU import through NVENC and VA-API.
+CPU capture tries NVENC, Intel Quick Sync, VA-API and software in order. Explicit encoder choices do not silently substitute another kind.
 Linux decoding probes CUDA, VA-API, Quick Sync, then software; macOS probes
-VideoToolbox before software. Hardware selection requires actual decoded output.
+VideoToolbox before software. Hardware selection requires actual decoded output. The decoder probe uses three
+embedded packets per format, independent of installed encoder libraries.
+Quick Sync uses a decode queue depth of one to deliver the first frame during
+that probe.
 Backend names in logs and Stats start with `ffmpeg:`. Software uses libx264 /
 libx265 / SVT-AV1 encoding and FFmpeg H.264 / HEVC / dav1d decoding. The Nix
 flake links these libraries on Linux/macOS and enables oneVPL for Quick Sync
-on x86-64 Linux. Decoders are probed at 64x48 (H.264) and 160x160 (H.265,
-AV1): NVDEC decodes no H.265 below 144x144, and before 2026-10-17 its probe
-failed, so H.265 fell back to VA-API or software on NVIDIA.
+on x86-64 Linux. Decoder probes use 160×160 frames except for H.264
+4:4:4, which uses 64×48. The old 64×48 H.264 4:2:0 probe failed on M1 Pro
+VideoToolbox and caused a software fallback. NVDEC also requires larger
+frames for H.265 and AV1.
 
 The client's default `--codec auto` uses these probes: the host advertises
 the codecs its hardware encoders produce (probed once per process at 720p,
@@ -61,25 +65,104 @@ Set that variable independently on the host/client being compared. Building does
 not update an installed host service. The old GStreamer VideoToolbox patch applies
 only to the legacy backend.
 
+## Automatic bitrate and scrolling detail
+
+When matching a viewer, Teleport takes the higher of the 20 Mbps baseline
+(scaled by the square root of refresh above 60 Hz) and 0.09 bits per pixel
+per frame, up to 100 Mbps. Before client negotiation a Linux host starts
+with an 8 Mbps baseline and the same pixel budget. Explicit caps, the
+host's shared bandwidth policy and congestion control still apply.
+
+On an RTX 3080, the low-latency H.264 NVENC path encoded 90 frames of
+high-contrast one-pixel strokes scrolling seven rows per frame. The software
+decoder returned all 90 frames in each run. Luma PSNR compares every 17th
+pixel against the original frame by timestamp, rotating the sample offset.
+Higher values mean less distortion. The pattern is deliberately dense and
+does not measure colour fidelity, display scaling or real-world legibility.
+
+| Stream | Previous → new viewer target (Mbps) | Actual encoded rate (Mbps) | Luma PSNR (dB) |
+| --- | --- | --- | --- |
+| 1080p240 | 40.00 → 44.79 | 40.06 → 44.80 | 21.22 → 21.48 |
+| 1440p120 | 28.28 → 39.81 | 28.30 → 39.94 | 20.60 → 21.66 |
+| 4K60 | 29.86 → 44.79 | 29.88 → 45.31 | 20.64 → 21.75 |
+
+Run `TELEPORT_TEST_HARDWARE=1 cargo test --locked --bin teleport scrolling_detail_benchmark -- --ignored --nocapture`
+with NVENC available. For coloured text on compatible hardware, also try
+[4:4:4 chroma](#444-chroma). A larger bitrate alone cannot restore discarded
+colour samples.
+
 ## Encoder presets
 
 `--encoder-preset latency|balanced|quality` (host default for its clients;
 client and launcher **Encoder:** choose per session through `SelectCodec`,
 gated on `Desktop.encoder_presets`) trades encode time for quality. All keep
 B-frames, look-ahead and NVENC's output delay off, so none adds frame delay;
-the cost is encode time per frame. `latency` is the historical setting and the
-default. F8 shows the preset and the host encoder name carries it.
+the cost is encode time per frame. `latency` is the default. F8 shows the
+preset and the host encoder name carries it.
 
 | Encoder | latency | balanced | quality |
 | --- | --- | --- | --- |
 | NVENC H.264 | p1, ull | p4, ull | p6, hq, two-pass (quarter res) |
 | NVENC H.265 | p1, ull | p4, ull | p6, hq |
-| VA-API | driver default | quality level 4 | quality level 1 |
+| Intel iHD VA-API with VDEnc | quality level 7 | quality level 4 | quality level 1 |
+| Other VA-API | driver default | quality level 4 | quality level 1 |
 | Quick Sync | veryfast | medium | slower |
 | x264 / x265 | ultrafast | superfast | veryfast |
 | SVT-AV1 | 10 | 9 | 8 |
 
-Measured (`ffmpeg::quality::encoder_presets_time_and_quality`, synthetic
+For 8-bit 4:2:0 H.264 and HEVC, the Linux FFmpeg backend tries Intel's
+fixed-function VDEnc engine on the iHD driver. If opening the encoder fails
+(for example, when the driver lacks constant-bitrate support on that engine),
+Teleport retries regular VA-API with the same bitrate and preset. Both paths
+keep four slices, a two-frame rate control buffer and an async depth of one.
+
+On Intel 8086:A780 with iHD 26.1.6, the 1440p60 scrolling-text test at
+20 Mbps produced the following results with VDEnc. The test scores luma on
+11 decoded frames from a two-second sequence.
+
+| Codec | Preset | Encode mean / p95 (ms) | PSNR (dB) | SSIM | Mbps |
+| --- | --- | --- | --- | --- | --- |
+| H.264 | latency | 6.77 / 9.01 | 38.72 | 0.9734 | 19.9 |
+| H.264 | balanced | 7.86 / 11.10 | 38.60 | 0.9740 | 19.9 |
+| H.264 | quality | 8.95 / 12.73 | 43.81 | 0.9817 | 19.9 |
+| HEVC | latency | 5.24 / 6.89 | 46.95 | 0.9824 | 19.8 |
+| HEVC | balanced | 8.24 / 12.09 | 47.87 | 0.9822 | 19.8 |
+| HEVC | quality | 10.60 / 14.75 | 49.61 | 0.9912 | 19.8 |
+
+### AMD and multi-GPU hosts
+
+The Linux FFmpeg backend probes each available DRM render node for VA-API
+encoding and decoding. A GPU can offer H.264 but lack the requested HEVC
+profile or DMA-BUF import. Teleport can then try the next node and remembers
+import failures per device. The encoder name includes its render node. On AMD,
+H.264 and HEVC respect the driver's reported maximum slice count.
+
+On a hybrid host, use `TELEPORT_VAAPI_DEVICE=/dev/dri/renderD129` with
+`--encoder vaapi` to select a particular GPU. Use the node from your
+`/dev/dri/by-path` listing. A pin applies to VA-API only. Auto can still
+choose another backend, and a GPU presenter must use its own display device.
+Use `tools/check-gpu.sh amd` to verify every accessible AMD render node, or
+prefix that command with the same variable to select one. It checks PCI
+vendor 0x1002 and requires H.264 and HEVC output, DMA-BUF color checks and
+EGL presentation on that device. An unrelated Intel GPU cannot satisfy the
+AMD check. Physical AMD results remain outstanding.
+
+To check sustained 4K60 DMA-BUF capture on a VA-API GPU, run the following inside
+`nix develop`. The benchmark uses the verified encoder's render node.
+`TELEPORT_BENCH_RENDER_NODE` remains a test-only alias for the device pin.
+Add `TELEPORT_BENCH_CODEC=h265` for HEVC.
+The test uses a static synthetic source, verifies decoded colors and fails
+on CPU fallback or throughput below the requested minimum.
+
+```sh
+TELEPORT_TEST_HARDWARE=1 TELEPORT_TEST_ENCODER=vaapi \
+  TELEPORT_BENCH_SIZE=3840x2160 TELEPORT_BENCH_FPS=60 \
+  TELEPORT_BENCH_SECONDS=10 TELEPORT_BENCH_MIN_FPS=58 \
+  cargo test --locked --bin teleport high_rate_capture_benchmark -- --ignored --nocapture
+```
+
+Historical measurements before the Intel VDEnc change
+(`ffmpeg::quality::encoder_presets_time_and_quality`, synthetic
 desktop text scrolling 3 rows per frame, 2560x1440 at 60 FPS and 20 Mbps CBR,
 RTX 3080 and Intel UHD 630, debug test build, load average 9-11):
 
@@ -312,8 +395,8 @@ SDL's OpenGL renderer on an NVIDIA GL context and the stream is SDR, CUDA-decode
 frames stay on the GPU: CUDA copies the NV12 planes into GL textures and a
 shader converts and draws them under SDL's overlays (`src/cuda_gl.c`). Stats
 (F8) then shows `CUDA surface / OpenGL zero-copy`. `TELEPORT_ZERO_COPY=0`
-disables it; a presentation error switches the process to the CPU path and
-reconnects. Offscreen measurement on an RTX 3080: the GPU→CPU→GPU transfer
+disables it. A presentation error switches only that window to CPU-accessible
+frames. The decoder and connection stay active. Offscreen measurement on an RTX 3080: the GPU→CPU→GPU transfer
 alone drops from 0.67 to 0.22 ms at 1080p and 2.78 to 0.27 ms at 4K, before
 counting the removed conversion and copies.
 
@@ -325,7 +408,7 @@ R8 + GR88 layers), imports them as EGLImages with explicit format modifiers and
 draws them with the same BT.709 shader (`src/vaapi_egl.c`, shared GL code in
 `src/gl_nv12.c`). Stats shows `VA-API DMA-BUF / EGLImage zero-copy`. The same
 safety rules apply: `TELEPORT_ZERO_COPY=0` opts out, a presentation error
-switches the process to the CPU path and reconnects, and GL state is restored.
+switches the affected window to CPU-accessible frames and restores GL state.
 SDL contexts are EGL on native Wayland. On X11 (the default whenever `DISPLAY`
 is set) SDL uses GLX, so this path stays off unless `TELEPORT_X11_EGL=1` makes
 SDL use EGL there (`SDL_VIDEO_X11_FORCE_EGL`, mapped by sdl2-compat to SDL3's
@@ -367,26 +450,27 @@ host encoder in Stats reads `ffmpeg:<encoder> DMA-BUF zero-copy`.
 encoders and X11 keep CPU capture. If the encoder's GPU imports none of the
 formats, negotiation fails or the first frame fails to import or encode
 (checked for up to 2 s before the encoder is returned), the encoder is
-rebuilt with CPU capture and the process stops trying DMA-BUFs; a failure
-after that first frame ends the pipeline like any capture error (the host
-recreates it, now on the CPU path).
+retried with another compatible path. A failed import puts that source,
+encoder, size and pixel format on a 30-second cooldown when CPU capture
+is available. Other screens remain eligible. A subsequent pipeline start
+can retry after the cooldown.
 
 Measured on this box (see docs/review-2026-10.md, M2): whole-process CPU per
 frame drops from 8–31 ms to 0.8–1.6 ms at 1080p and 4K on both GPUs, and the
 real KDE desktop (KWin on the RTX 3080, 2560x1440) went from 17.8 ms CPU and
 59 ms capture→packet per frame to 1.4 ms and 9 ms.
 
-Quick Sync, software decoding and macOS still download frames: everything
-else below applies to them. Encoding without DMA-BUF capture likewise
+Quick Sync and software decoding still use CPU-addressable frames. Encoding without DMA-BUF capture likewise
 receives CPU-addressable captured pixels and uploads when the hardware API
 requires it.
 Direct codecs provide explicit buffer ownership and timing; they do not prove
 that the reported Intel UHD 630 black flashes are fixed.
 
-The existing experimental macOS native-surface path
-(`TELEPORT_MAC_GPU_VIDEO=1`) currently requires `TELEPORT_VIDEO_BACKEND=gstreamer`.
-The direct backend rejects that combination rather than pretending to provide
-native surfaces. FFmpeg-to-Metal presentation remains future work.
+The main viewer automatically attempts [VideoToolbox to Metal](hdr-presentation.md)
+for supported macOS H.264/H.265 SDR sessions and [D3D11VA to Direct3D 11](windows.md#client-media)
+for compatible Windows NV12 sessions. Both can fall back to CPU upload.
+For comparison, disable Metal with `TELEPORT_MAC_GPU_VIDEO=0` or disable
+the Windows GPU transfer with `TELEPORT_ZERO_COPY=0`.
 
 Verified here: software H.264/H.265, Main10 round-trip and SDR rejection,
 NVENC and Intel VA-API H.264/H.265 feeding CUDA and Intel VA-API decoders, bitrate reopen/reset,
@@ -396,26 +480,36 @@ Since 2026-10-17: SVT-AV1 into dav1d and NVDEC (also zero-copy), 4:4:4 and
 (`tests/smoke.rs` `automatic_codec_choice_and_clients_without_selection`:
 AV1, 4:4:4 and 10-bit sessions, and AV1 refused by an older host). The
 legacy GStreamer backend rejects AV1, 4:4:4 and 10-bit SDR.
-Quick Sync is compiled in, but this host's runtime rejects MFX session creation;
-it is not hardware-verified here. Physical macOS, AMD and the affected remote
+Intel Quick Sync H.264 and HEVC encode and decode have also been exercised
+on an Intel i915 device (8086:A780). Physical macOS, AMD and the affected remote
 client still require acceptance tests.
-Hardware-specific tests require `TELEPORT_TEST_HARDWARE=1`; they are not simulated
-by software fallback.
+For strict Linux verification, run `tools/check-gpu.sh nvenc vaapi qsv` with
+the backends installed on the test host. The script checks H.264 and HEVC
+encoding and decoding on each requested backend. For NVENC and VA-API it
+also requires DMA-BUF colour checks and an offscreen GPU presentation.
+A missing pass for a requested path fails the run, even if Cargo reports
+success after skipping all devices. The runner uses the Nix development
+shell's pinned Mesa and preserves NixOS's NVIDIA EGL vendor.
+
+Individual hardware tests require `TELEPORT_TEST_HARDWARE=1`. Inspect their
+`PASS` and `SKIP` lines for the devices and formats that ran.
 
 ```sh
+# Require positive evidence for each requested Linux backend. Omit absent ones.
+tools/check-gpu.sh nvenc vaapi qsv
 nix develop --command cargo test --bin teleport ffmpeg -- --include-ignored
 nix develop --command env TELEPORT_TEST_HARDWARE=1 cargo test --bin teleport direct_hardware -- --ignored --nocapture
 nix develop --command env TELEPORT_TEST_HARDWARE=1 TELEPORT_TEST_ENCODER=vaapi cargo test --bin teleport direct_hardware -- --ignored --nocapture
 # AV1, 4:4:4 and 10-bit measurements (release; TELEPORT_TEST_HARDWARE adds
 # NVENC/NVDEC; TELEPORT_TEST_ENCODERS limits the encoders):
-nix develop --command env TELEPORT_TEST_HARDWARE=1 LD_LIBRARY_PATH=/run/opengl-driver/lib cargo test --release --bin teleport ffmpeg::formats -- --ignored --nocapture --test-threads=1
+nix develop --command env TELEPORT_TEST_HARDWARE=1 cargo test --release --bin teleport ffmpeg::formats -- --ignored --nocapture --test-threads=1
 nix develop --command cargo test --test ffmpeg_interop -- --ignored --nocapture
 # Zero-copy presentation vs CPU decode (CUDA and VA-API; offscreen EGL):
-nix develop --command env TELEPORT_TEST_HARDWARE=1 LD_LIBRARY_PATH=/run/opengl-driver/lib cargo test --bin teleport zero_copy -- --ignored --nocapture
+nix develop --command env TELEPORT_TEST_HARDWARE=1 cargo test --bin teleport zero_copy -- --ignored --nocapture --test-threads=1
 # Host DMA-BUF capture: encode colours, pipeline + fallback, CPU vs zero-copy
 # benchmark (release build for fair CPU-path numbers; one test at a time):
-nix develop --command env TELEPORT_TEST_HARDWARE=1 LD_LIBRARY_PATH=/run/opengl-driver/lib cargo test --release --bin teleport zero_copy_capture -- --ignored --nocapture --test-threads=1
+nix develop --command env TELEPORT_TEST_HARDWARE=1 cargo test --release --bin teleport zero_copy_capture -- --ignored --nocapture --test-threads=1
 # The real desktop through the portal (opens its own session; run again with
 # TELEPORT_CAPTURE_ZERO_COPY=0 for the CPU path):
-nix develop --command env TELEPORT_TEST_PORTAL=1 LD_LIBRARY_PATH=/run/opengl-driver/lib cargo test --release --bin teleport portal_capture_benchmark -- --ignored --nocapture
+nix develop --command env TELEPORT_TEST_PORTAL=1 cargo test --release --bin teleport portal_capture_benchmark -- --ignored --nocapture
 ```

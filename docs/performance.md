@@ -160,8 +160,9 @@ F8 and the warning log identify the replacement. For a controlled comparison,
 choose **Decoder: software** before connecting. This bypasses hardware selection;
 the default remains hardware. Mac/NVIDIA selection is unaffected.
 
-Quality changes restart the video encoder for that authenticated session and
-release held input. A MoQ video-group barrier accompanies the updated desktop
+Resolution and frame rate changes restart the video encoder for that session.
+During a same-monitor quality change, held keys, drags and scroll gestures
+continue. Switching monitors or relinquishing control still releases input. A MoQ video-group barrier accompanies the updated desktop
 metadata; pre-change frames cannot unlock input or satisfy the configured-frame
 check, including same-size display switches. Unknown frame timestamps after a
 barrier fail closed rather than guessing a generation. A per-frame reference
@@ -169,6 +170,67 @@ timestamp preserves receive identity separately from decoder-adjusted presentati
 timestamps; the decoder probe verifies that metadata survives conversion. Old clients remain on
 their existing SDR path; old hosts do not support the new quality controls or
 host telemetry. Re-pairing is not required when retaining host identity.
+
+### High-refresh GPU loopback
+
+On Linux, an active stream at 120 FPS or above wakes the render thread
+directly when a decoded frame arrives. This avoids waiting for the next SDL
+event poll. The thread waits at most 1 ms between input checks and switches
+back to SDL's idle wait after 20 ms without a video presentation.
+
+To measure the whole software path on an NVIDIA Linux machine with NVENC,
+CUDA and offscreen OpenGL, run this test alone inside `nix develop`.
+
+```sh
+cargo build --locked --bin teleport
+TELEPORT_TEST_HARDWARE=1 TELEPORT_TEST_BINARY="$PWD/target/debug/teleport" \
+  TELEPORT_BENCH_SIZE=1920x1080 TELEPORT_BENCH_FPS=240 \
+  TELEPORT_BENCH_MIN_FPS=235 TELEPORT_BENCH_MAX_P95_US=8000 \
+  cargo test --locked --bin teleport gpu_loopback_latency -- --ignored --nocapture
+```
+
+The last two variables set optional pass thresholds. Omit them to measure other
+configurations such as 2560×1440 at 240 FPS or 3840×2160 at 120 FPS.
+The test pans a crop across four colored quadrants on a GPU texture. It feeds
+a DMA-BUF to the host, streams H.264 over loopback QUIC and presents six
+seconds' worth of frames in a separate client. It checks the viewport size
+and counts GPU presentations to catch fallback. The `LOOPBACK` line reports
+the rate derived from presentation intervals and the median and 95th
+percentile from capture timestamp to SDL swap return.
+
+One debug-build run on a GeForce RTX 3080 with native-size offscreen
+viewports gave these results. Short runs can measure slightly above the
+requested cadence as the client catches up at startup.
+
+| Video size | Target FPS | GPU presentations | Capture to swap p50 / p95 |
+| --- | ---: | ---: | ---: |
+| 1920×1080 | 240 | 1,440 | 3.87 / 4.59 ms |
+| 2560×1440 | 240 | 1,440 | 5.41 / 6.36 ms |
+| 3840×2160 | 120 | 720 | 10.96 / 12.61 ms |
+
+The pattern has simple motion. Complex games and scrolling text can cost
+more to encode. Both processes share a GPU, and the test excludes physical
+network transit, display scanout and input hardware. Use a separate host,
+client and high-speed camera for a physical latency comparison.
+
+## When a fast connection still looks blurry
+
+Check the stream width, FPS and bitrate in F8 while moving a window. A
+decoder that falls behind can lower the bitrate even when the link has spare
+capacity. In the host log, `adapted video bitrate` with `queue_ms` reports
+client backlog or recovery. The separate `adapted video bitrate to network`
+message reports transport feedback. A 150 ms queue report can represent a
+decoder reset even if the queue is already empty.
+
+On a high-refresh stream, the first sustained step down now keeps the
+negotiated width and reduces the frame rate to 60 FPS. Continued pressure
+can still reduce width to 75% and then 50%. After five clean decoder reports,
+the decoder bitrate limit rises with each clean report. The network limit
+and user cap still apply. Resolution returns before high refresh.
+
+For a comparison, set **Stream settings → Frame rate** to **60 fps** and
+leave the resolution and bitrate unchanged. If the stream stays sharp and
+decoder recoveries stop, compare decode and presentation times at both rates.
 
 ## Warnings and the graph
 
@@ -181,7 +243,7 @@ from the same data as F8:
 | Network: video lost, expect stutter | MoQ groups skipped (one in two seconds running, or two or more in one), or a decoder reset within a second of lost groups |
 | Network: video stalled for N ms | no frame for 500 ms or more, and the frame that ended the gap was held up on the way, came after lost groups, or the host sends no timing |
 | Network: delay rising (N ms queued) | the queueing delay the client reports to the host is 50 ms or more for two seconds (100 ms or more at once) |
-| Network: stream lowered (link ~N Mbps) | the host steps the resolution or frame rate down |
+| Stream adjusted (target N Mbps) | the host changes resolution or frame rate based on the encoder target, which can reflect decoder load, network conditions or a shared bitrate cap |
 | Decoder fell behind and skipped ahead | a decoder reset (backlog or decode error) with no network trouble around it |
 | Decoding takes N ms per frame, over the F fps budget | receive→ready above the frame interval for two seconds |
 | Hardware decoder failed: decoding in software | the mid-session software fallback |
@@ -266,3 +328,31 @@ sessions and tags each line with its
 `session`; read it before attaching it. Submitting recordings is by hand,
 through a GitHub issue, which is also where to say what the session felt
 like at the times the file shows.
+
+## A low-latency Mac shortcut for a paired LAN desktop
+
+Compare the same scene with H.264 and H.265 at the same resolution, frame
+rate and bitrate cap. Check capture-to-present p50 and p95, displayed FPS
+and image quality. On some Macs H.264 decodes faster, though fine detail in
+motion can suffer at the same bitrate. If the host is reachable on its LAN
+address, test that route separately from a VPN using the same pairing.
+
+If LAN and H.264 win, create a separate Finder shortcut on the Mac with
+Python 3.9+ and the Xcode command line tools. Supply the installed app's
+existing pairing file and a stable LAN address for that host.
+
+```sh
+python3 tools/macos-game-shortcut.py 192.168.1.20:4443 \
+  "$HOME/Library/Application Support/Teleport/pairing-EXAMPLE.json" \
+  "$HOME/Applications/Desktop Gaming.app" --fps 120 --record-metrics
+```
+
+The shortcut opens the installed Teleport app with SDR H.264, automatic
+bitrate, window-matched width, lowest-latency encoding and pacing, relative
+mouse capture, Xbox forwarding and reconnect. The FPS cap defaults to 120.
+Omit `--record-metrics` to skip local recording. Add `--software-decoder` if
+your measurements show lower latency with CPU decoding and you have CPU
+and battery capacity to spare. The shortcut stores the
+pairing file path and leaves the saved desktop unchanged. Use the original
+desktop entry away from home. If the LAN address changes, recreate the
+shortcut with the new address.

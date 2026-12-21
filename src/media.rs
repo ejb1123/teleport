@@ -1,11 +1,28 @@
 use crate::protocol::{DynamicRange, VideoCodec};
 use anyhow::{Context, Result, ensure};
 use futures_util::FutureExt;
+#[cfg(not(windows))]
 use gst::prelude::*;
+#[cfg(not(windows))]
 use gstreamer as gst;
+#[cfg(not(windows))]
 use gstreamer_app::{AppSink, AppSrc};
+#[cfg(not(windows))]
 #[path = "decoder.rs"]
 mod decoder;
+// Windows: the direct FFmpeg decoder without GStreamer.
+#[cfg(windows)]
+#[path = "media_direct.rs"]
+mod direct;
+#[cfg(windows)]
+pub use direct::{AppSrc, Pipeline};
+#[cfg(windows)]
+mod decoder {
+    /// TELEPORT_VIDEO_BACKEND=gstreamer selects GStreamer's decoders.
+    pub fn select(_software: bool, _format: super::VideoFormat) -> anyhow::Result<&'static str> {
+        anyhow::bail!("TELEPORT_VIDEO_BACKEND=gstreamer is not available on Windows; unset it")
+    }
+}
 #[path = "ffmpeg_media.rs"]
 mod ffmpeg_media;
 use std::{
@@ -16,6 +33,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(not(windows))]
 pub struct Pipeline(pub gst::Pipeline);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -55,6 +73,7 @@ impl VideoFormat {
     }
     /// The legacy GStreamer backend streams 4:2:0 8-bit H.264 and H.265 only
     /// (and HDR10).
+    #[cfg(not(windows))]
     fn legacy_supported(self) -> Result<()> {
         ensure!(
             self.codec != VideoCodec::Av1 && !self.chroma444 && !self.ten_bit,
@@ -70,6 +89,7 @@ impl VideoFormat {
         self.dynamic_range == DynamicRange::Hdr10
     }
 }
+#[cfg(not(windows))]
 impl Drop for Pipeline {
     fn drop(&mut self) {
         // A pipewiresrc stopped just after reaching PLAYING, before its
@@ -95,7 +115,14 @@ impl Drop for Pipeline {
         let _ = self.0.set_state(gst::State::Null);
     }
 }
+#[cfg(not(windows))]
 impl Pipeline {
+    pub fn download_gpu_frames(&self) -> Result<()> {
+        let state = ffmpeg_media::state(&self.0).context("missing direct video decoder")?;
+        state.download_gpu_frames();
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     pub fn encoder_metrics(&self) -> Result<Arc<EncoderMetrics>> {
         if let Some(state) = ffmpeg_media::state(&self.0) {
@@ -152,6 +179,10 @@ impl Pipeline {
             .context("not an audio decoder")?
             .set_property("mute", muted);
         Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    pub fn try_opening_rate(&self, kbps: u32) -> bool {
+        ffmpeg_media::state(&self.0).is_some_and(|state| state.try_opening_rate(kbps))
     }
     #[cfg(target_os = "linux")]
     pub fn video_bitrate(&self) -> Result<u32> {
@@ -455,6 +486,7 @@ fn encoder_fragment(
     }
 }
 
+#[cfg(not(windows))]
 fn parser(codec: VideoCodec) -> &'static str {
     match codec {
         VideoCodec::H264 => "h264parse",
@@ -463,6 +495,7 @@ fn parser(codec: VideoCodec) -> &'static str {
     }
 }
 
+#[cfg(not(windows))]
 fn compressed_caps(codec: VideoCodec) -> &'static str {
     match codec {
         VideoCodec::H264 => "video/x-h264",
@@ -488,6 +521,7 @@ fn validate_hdr_encoded(caps: &gst::CapsRef) -> Result<()> {
     validate_hdr_color(&color, false)
 }
 
+#[cfg(not(windows))]
 fn validate_hdr_color(color: &gstreamer_video::VideoColorimetry, rgb: bool) -> Result<()> {
     use gstreamer_video::{
         VideoColorMatrix, VideoColorPrimaries, VideoColorRange, VideoTransferFunction,
@@ -518,6 +552,7 @@ fn validate_hdr_color(color: &gstreamer_video::VideoColorimetry, rgb: bool) -> R
     Ok(())
 }
 
+#[cfg(not(windows))]
 fn validate_hdr_raw(info: &gstreamer_video::VideoInfo, source: bool) -> Result<()> {
     let expected = if source {
         gstreamer_video::VideoFormat::Rgb10a2Le
@@ -773,6 +808,20 @@ pub fn encoder(
     Ok(pipeline)
 }
 
+/// Metal holds this owner until command completion, including after a
+/// decoder reset or a resolution change.
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+pub enum NativeSurface {
+    Sample(gst::Sample),
+    VideoToolbox(Arc<crate::ffmpeg::GpuFrame>),
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+pub type NativeSurface = gst::Sample;
+#[cfg(windows)]
+pub enum NativeSurface {}
+
 pub struct Image {
     pub decoded_at: Instant,
     /// Host stamps and receive/decode times, when the host sent them.
@@ -786,8 +835,8 @@ pub struct Image {
     pub hdr: Option<HdrImage>,
     pub nv12: Option<Nv12Image>,
     /// Native decoder surface retained without mapping its video planes.
-    pub surface: Option<gst::Sample>,
-    /// Decoded CUDA frame for zero-copy presentation (never downloaded).
+    pub surface: Option<NativeSurface>,
+    /// Decoded CUDA or VA-API frame for GL presentation.
     pub gpu: Option<crate::ffmpeg::GpuFrame>,
 }
 
@@ -800,6 +849,7 @@ pub struct Nv12Image {
     pub uv_stride: usize,
 }
 
+#[cfg(not(windows))]
 impl Nv12Image {
     fn copy_planes(
         width: u32,
@@ -888,6 +938,7 @@ pub mod test_flash {
     }
 }
 
+#[cfg(not(windows))]
 fn add_video_reference(buffer: &mut gst::BufferRef, key: u64) {
     static REFERENCE: std::sync::OnceLock<gst::Caps> = std::sync::OnceLock::new();
     let reference =
@@ -900,6 +951,7 @@ fn add_video_reference(buffer: &mut gst::BufferRef, key: u64) {
     );
 }
 
+#[cfg(not(windows))]
 fn stamp_video_buffer(buffer: &mut gst::BufferRef, key: u64) {
     buffer.set_pts(gst::ClockTime::from_nseconds(key));
     // Presentation timestamps may be rewritten by parsers/decoders. Keep the
@@ -907,6 +959,7 @@ fn stamp_video_buffer(buffer: &mut gst::BufferRef, key: u64) {
     add_video_reference(buffer, key);
 }
 
+#[cfg(not(windows))]
 fn video_reference(buffer: &gst::BufferRef) -> Option<u64> {
     buffer
         .iter_meta::<gst::ReferenceTimestampMeta>()
@@ -1015,14 +1068,11 @@ pub fn log_hardware_encoders(kind: EncoderKind) {
     tracing::info!(?kind, %encoders, ?chroma444, ?ten_bit, "hardware encoder probe");
 }
 
-/// This build encodes AV1 at all (in hardware or with SVT-AV1): the direct
-/// FFmpeg backend with an AV1 encoder.
+/// Software AV1 fallback. The host checks verified hardware separately.
+/// Compiled driver wrappers alone do not establish that a GPU can encode.
 #[cfg(target_os = "linux")]
 pub fn av1_available() -> bool {
-    crate::ffmpeg::enabled().unwrap_or(false)
-        && ["libsvtav1", "av1_nvenc", "av1_vaapi", "av1_qsv"]
-            .into_iter()
-            .any(|name| crate::ffmpeg::available(true, name))
+    crate::ffmpeg::enabled().unwrap_or(false) && crate::ffmpeg::available(true, "libsvtav1")
 }
 
 #[cfg(target_os = "linux")]
@@ -1060,7 +1110,6 @@ pub fn decoder_with_stats_output(
 /// (`Image::gpu`), decoded by `gpu_decoder` (the presenter's own GPU: "cuda"
 /// or "vaapi@<render node>"). Falls back to NV12 frames when that decoder is
 /// unavailable (or the stream is HDR), so callers must handle both.
-#[cfg(target_os = "linux")]
 pub fn decoder_with_gpu_frames(
     stats: Arc<crate::stats::StreamStats>,
     format: VideoFormat,
@@ -1092,6 +1141,30 @@ pub fn decoder_with_stats_presentation(
             None,
         );
     }
+    gstreamer_decoder(force_software, stats, format, prefer_nv12, native_surface)
+}
+
+#[cfg(windows)]
+fn gstreamer_decoder(
+    force_software: bool,
+    _stats: Arc<crate::stats::StreamStats>,
+    format: VideoFormat,
+    _prefer_nv12: bool,
+    _native_surface: bool,
+) -> Result<(Pipeline, AppSrc, LatestImage)> {
+    decoder::select(force_software, format)?;
+    unreachable!("there is no GStreamer decoder on Windows")
+}
+
+/// TELEPORT_VIDEO_BACKEND=gstreamer: the legacy GStreamer decoders.
+#[cfg(not(windows))]
+fn gstreamer_decoder(
+    force_software: bool,
+    stats: Arc<crate::stats::StreamStats>,
+    format: VideoFormat,
+    prefer_nv12: bool,
+    native_surface: bool,
+) -> Result<(Pipeline, AppSrc, LatestImage)> {
     ensure!(
         !native_surface || (cfg!(target_os = "macos") && !force_software && !format.hdr()),
         "native surfaces currently require macOS hardware decoding and SDR"
@@ -1178,6 +1251,8 @@ pub fn decoder_with_stats_presentation(
                 if native_surface {
                     // Keep the decoder buffer (and its CVPixelBuffer owner) alive.
                     // Never VideoFrame-map, lock, convert or copy these pixels.
+                    #[cfg(target_os = "macos")]
+                    let sample = NativeSurface::Sample(sample);
                     let (video_group, latency) = stats.decoded_with_latency(key);
                     let mut latest = latest.lock().unwrap();
                     if latest.is_some() {
@@ -1379,9 +1454,7 @@ pub async fn receive_video_with_stats(
         let mut previous_recoveries = stats.decoder_recoveries.load(Ordering::Relaxed);
         loop {
             interval.tick().await;
-            let mut queue_ms = source
-                .current_level_time()
-                .map_or(0, |time| time.mseconds().min(u32::MAX as u64) as u32);
+            let mut queue_ms = queued_ms(&source);
             let recoveries = stats.decoder_recoveries.load(Ordering::Relaxed);
             if recoveries != previous_recoveries {
                 // A reset emptied the queue, but must not conceal overload from
@@ -1427,6 +1500,7 @@ fn va_starting(decoder: &str, started: Instant, frames: u64, bytes: u64) -> bool
         && bytes < MAX_DECODE_BACKLOG_BYTES
 }
 
+#[cfg(not(windows))]
 fn instrument_decoder_output(
     pipeline: &gst::Pipeline,
     stats: Arc<crate::stats::StreamStats>,
@@ -1452,8 +1526,8 @@ fn linux_software_fallback(decoder: &str) -> Option<&'static str> {
     match decoder {
         "vah264dec" | "qsvh264dec" => Some("avdec_h264"),
         "vah265dec" | "qsvh265dec" => Some("avdec_h265"),
-        "ffmpeg:h264:vaapi" | "ffmpeg:h264:qsv" => Some("ffmpeg:h264:software"),
-        "ffmpeg:h265:vaapi" | "ffmpeg:h265:qsv" => Some("ffmpeg:h265:software"),
+        "vaapi" | "qsv" => Some("software"),
+        name if name.starts_with("vaapi@") => Some("software"),
         _ => None,
     }
 }
@@ -1461,14 +1535,15 @@ fn linux_software_fallback(decoder: &str) -> Option<&'static str> {
 /// Called with the entire pipeline stopped at Ready. Preserve source, parser,
 /// raw caps (including HDR precision), conversion and sink callbacks. Resume
 /// only with a fresh GOP; replacing a decoder mid-GOP would lose references.
+#[cfg(not(windows))]
 fn replace_decoder(
     pipeline: &gst::Pipeline,
     replacement: &str,
     stats: Arc<crate::stats::StreamStats>,
 ) -> Result<()> {
     if let Some(state) = ffmpeg_media::state(pipeline) {
-        state.software_decoder()?;
-        *stats.decoder.lock().unwrap() = replacement.to_owned();
+        let label = state.software_decoder()?;
+        *stats.decoder.lock().unwrap() = label;
         return Ok(());
     }
     let old = pipeline
@@ -1508,6 +1583,21 @@ struct RecoveryBudget {
 }
 
 impl RecoveryBudget {
+    fn replacement(&self, backend: &str, decode_failed: bool) -> Option<&'static str> {
+        // These hardware decoders get the same escape from repeated hard
+        // errors, but never downgrade them for network bursts alone.
+        if matches!(backend, "cuda" | "videotoolbox" | "d3d11va" | "dxva2")
+            && decode_failed
+            && self.without_progress >= 3
+        {
+            return Some("software");
+        }
+        if self.recent.len() >= 3 || self.without_progress >= 3 {
+            return linux_software_fallback(backend);
+        }
+        None
+    }
+
     fn attempt(&mut self, fresh_frames: u64, now: Instant) -> Result<()> {
         while self
             .recent
@@ -1568,6 +1658,48 @@ async fn reset_decoder(source: &AppSrc, stats: Arc<crate::stats::StreamStats>) -
     reset_decoder_with_fallback(source, stats, None).await
 }
 
+/// Milliseconds of video waiting for the decoder.
+#[cfg(not(windows))]
+fn queued_ms(source: &AppSrc) -> u32 {
+    source
+        .current_level_time()
+        .map_or(0, |time| time.mseconds().min(u32::MAX as u64) as u32)
+}
+
+#[cfg(windows)]
+fn queued_ms(source: &AppSrc) -> u32 {
+    source.queued_time().as_millis().min(u32::MAX as u128) as u32
+}
+
+/// Queue one received access unit for decoding, identified by `key` (its
+/// receive-ledger timestamp).
+#[cfg(not(windows))]
+fn push_frame(source: &AppSrc, bytes: bytes::Bytes, key: u64) -> Result<()> {
+    let mut buffer = gst::Buffer::from_slice(bytes);
+    stamp_video_buffer(buffer.get_mut().unwrap(), key);
+    source.push_buffer(buffer)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn push_frame(source: &AppSrc, bytes: bytes::Bytes, key: u64) -> Result<()> {
+    source.push(bytes, key)
+}
+
+/// Drop everything queued or inside the decoder and start again at the next
+/// keyframe, optionally with software decoding.
+#[cfg(windows)]
+async fn reset_decoder_with_fallback(
+    source: &AppSrc,
+    stats: Arc<crate::stats::StreamStats>,
+    replacement: Option<&'static str>,
+) -> Result<()> {
+    let source = source.clone();
+    // Waits for a frame being decoded; keep that off Tokio's I/O workers.
+    tokio::task::spawn_blocking(move || source.reset(&stats, replacement)).await?
+}
+
+#[cfg(not(windows))]
 async fn reset_decoder_with_fallback(
     source: &AppSrc,
     stats: Arc<crate::stats::StreamStats>,
@@ -1649,6 +1781,19 @@ async fn receive_video_inner(
     let mut error_checkpoint = stats.decode_errors.load(Ordering::Relaxed);
     let mut recoveries = RecoveryBudget::default();
     let mut decoder_started = None;
+    // Use the backend itself, independent of the display label's codec,
+    // bit depth, chroma and render node. Only replacement changes it.
+    #[cfg(windows)]
+    let mut decoder_name = source.decoder_backend();
+    #[cfg(not(windows))]
+    let mut decoder_name = source
+        .parent()
+        .and_then(|parent| parent.downcast::<gst::Pipeline>().ok())
+        .and_then(|pipeline| ffmpeg_media::state(&pipeline))
+        .map_or_else(
+            || stats.decoder.lock().unwrap().clone(),
+            |state| state.decoder_backend(),
+        );
     let mut ready_checkpoint = stats.ready_frames.load(Ordering::Relaxed);
     let record_drop = |count: u32| {
         stats
@@ -1698,7 +1843,6 @@ async fn receive_video_inner(
                             bytes.len(),
                         );
                     }
-                    let decoder_name = stats.decoder.lock().unwrap().clone();
                     let ready = stats.ready_frames.load(Ordering::Relaxed);
                     if linux_software_fallback(&decoder_name).is_some()
                         && ready != ready_checkpoint
@@ -1725,18 +1869,9 @@ async fn receive_video_inner(
                     if decode_failed
                         || (!starting && decoder_needs_recovery(&source, &stats, stale_checkpoint))
                     {
-                        let recent = recoveries
-                            .recent
-                            .iter()
-                            .filter(|at| at.elapsed() <= Duration::from_secs(5))
-                            .count();
-                        let replacement = if recent >= 2 || recoveries.without_progress >= 2 {
-                            linux_software_fallback(&decoder_name)
-                        } else {
-                            None
-                        };
                         recoveries
                             .attempt(stats.ready_frames.load(Ordering::Relaxed), Instant::now())?;
+                        let replacement = recoveries.replacement(&decoder_name, decode_failed);
                         tracing::warn!(
                             queued_bytes = source.current_level_bytes(),
                             queued_frames = source.current_level_buffers(),
@@ -1752,13 +1887,14 @@ async fn receive_video_inner(
                         record_drop(1);
                         request_keyframe();
                         if let Some(replacement) = replacement {
-                            stats.software_fallback.store(true, Ordering::Relaxed);
                             tracing::warn!(
                                 replacement,
-                                "Linux hardware decode repeatedly stalled; switching this session to software at the next keyframe"
+                                "hardware decode repeatedly stalled; switching this session to software at the next keyframe"
                             );
                             reset_decoder_with_fallback(&source, stats.clone(), Some(replacement))
                                 .await?;
+                            decoder_name = replacement.into();
+                            stats.software_fallback.store(true, Ordering::Relaxed);
                             recoveries = RecoveryBudget::default();
                         } else {
                             reset_decoder(&source, stats.clone()).await?;
@@ -1775,9 +1911,7 @@ async fn receive_video_inner(
                         crate::protocol::video_frame_age(timestamp),
                         host_timing,
                     );
-                    let mut buffer = gst::Buffer::from_slice(bytes);
-                    stamp_video_buffer(buffer.get_mut().unwrap(), pts);
-                    source.push_buffer(buffer)?;
+                    push_frame(&source, bytes, pts)?;
                 }
                 Ok(None) => current = None,
                 Err(error) => {
@@ -1827,7 +1961,8 @@ pub(crate) async fn next_media_event(
 }
 
 /// Conservative AIMD policy; call at most once per second using interval deltas.
-/// A clean five-second window permits recovery, never above the configured cap.
+/// After five clean samples, recover on each clean report. The independent
+/// network controller still bounds the encoder when the link is congested.
 #[cfg(target_os = "linux")]
 pub struct BitrateController {
     current: u32,
@@ -1855,13 +1990,12 @@ impl BitrateController {
             self.current = (self.current.saturating_mul(3) / 4).max(self.ceiling.min(500));
             self.clean_samples = 0;
         } else if queue_ms < 30 && dropped_groups == 0 {
-            self.clean_samples += 1;
-            if self.clean_samples >= 5 {
+            self.clean_samples = (self.clean_samples + 1).min(5);
+            if self.clean_samples == 5 {
                 self.current = self
                     .current
                     .saturating_add((self.ceiling / 20).max(100))
                     .min(self.ceiling);
-                self.clean_samples = 0;
             }
         } else {
             self.clean_samples = 0;
@@ -1973,25 +2107,32 @@ pub fn audio_subscription() -> moq_net::track::Subscription {
 }
 
 /// `teleport doctor`: print the media checks.
+#[cfg(windows)]
 pub fn doctor() -> Result<()> {
-    let (report, missing) = doctor_report()?;
+    direct::doctor()
+}
+
+#[cfg(not(windows))]
+pub fn doctor() -> Result<()> {
+    let (report, missing) = doctor_report(true)?;
     for line in &report {
         println!("{line}");
     }
     require_plugins(&missing)
 }
 
-/// Host start: the same checks as `teleport doctor`, with the table at debug
-/// only (it would otherwise fill the journal on every start).
+/// Host startup checks mandatory plugins. Its encoder selection probes the
+/// requested codecs, so skip the full diagnostic matrix here.
 #[cfg(target_os = "linux")]
 pub fn check_host_media() -> Result<()> {
-    let (report, missing) = doctor_report()?;
+    let (report, missing) = doctor_report(false)?;
     for line in &report {
         tracing::debug!("doctor: {line}");
     }
     require_plugins(&missing)
 }
 
+#[cfg(not(windows))]
 fn require_plugins(missing: &[&str]) -> Result<()> {
     ensure!(
         missing.is_empty(),
@@ -2002,7 +2143,8 @@ fn require_plugins(missing: &[&str]) -> Result<()> {
 }
 
 /// The `teleport doctor` lines and the required GStreamer elements missing.
-fn doctor_report() -> Result<(Vec<String>, Vec<&'static str>)> {
+#[cfg(not(windows))]
+fn doctor_report(probe_codecs: bool) -> Result<(Vec<String>, Vec<&'static str>)> {
     let direct = crate::ffmpeg::enabled()?;
     let mut report = vec![format!(
         "Video codec backend: {}",
@@ -2012,13 +2154,8 @@ fn doctor_report() -> Result<(Vec<String>, Vec<&'static str>)> {
             "GStreamer (legacy)"
         }
     )];
-    if direct {
-        for codec in [VideoCodec::H264, VideoCodec::H265] {
-            let decoder = ffmpeg_media::select_decoder(true, codec.into())?;
-            report.push(format!(
-                "FFmpeg {codec:?}: software encode/decode verified ({decoder}); hardware is probed on connection"
-            ));
-        }
+    if direct && probe_codecs {
+        ffmpeg_media::doctor_codecs(&mut report)?;
     }
     let mut missing = Vec::new();
     for name in [
@@ -2085,6 +2222,7 @@ fn doctor_report() -> Result<(Vec<String>, Vec<&'static str>)> {
     Ok((report, missing))
 }
 
+#[cfg(not(windows))]
 fn required(report: &mut Vec<String>, missing: &mut Vec<&'static str>, name: &'static str) {
     let found = gst::ElementFactory::find(name).is_some();
     report.push(format!("{name}: {}", if found { "ok" } else { "MISSING" }));
@@ -2303,7 +2441,15 @@ mod tests {
     #[test]
     fn va_startup_grace_is_bounded_and_linux_only() {
         let now = Instant::now();
-        for decoder in ["vah264dec", "vah265dec", "qsvh264dec", "qsvh265dec"] {
+        for decoder in [
+            "vah264dec",
+            "vah265dec",
+            "qsvh264dec",
+            "qsvh265dec",
+            "qsv",
+            "vaapi",
+            "vaapi@/dev/dri/renderD128",
+        ] {
             assert_eq!(
                 va_starting(decoder, now, 59, MAX_DECODE_BACKLOG_BYTES - 1),
                 cfg!(target_os = "linux")
@@ -2329,6 +2475,32 @@ mod tests {
             assert_eq!(linux_software_fallback("qsvh264dec"), Some("avdec_h264"));
             assert_eq!(linux_software_fallback("qsvh265dec"), Some("avdec_h265"));
         }
+    }
+
+    #[test]
+    fn hardware_fallback_uses_backend_and_fresh_progress() -> Result<()> {
+        let mut budget = RecoveryBudget::default();
+        let now = Instant::now();
+        for _ in 0..2 {
+            budget.attempt(0, now)?;
+            assert!(budget.replacement("cuda", true).is_none());
+        }
+        budget.attempt(0, now)?;
+        for backend in ["cuda", "videotoolbox", "d3d11va", "dxva2"] {
+            assert_eq!(budget.replacement(backend, true), Some("software"));
+            assert!(budget.replacement(backend, false).is_none());
+        }
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                budget.replacement("vaapi@/dev/dri/renderD129", false),
+                Some("software")
+            );
+            assert_eq!(budget.replacement("qsv", true), Some("software"));
+        }
+        assert!(budget.replacement("software", true).is_none());
+        budget.attempt(1, now)?;
+        assert!(budget.replacement("cuda", true).is_none());
+        Ok(())
     }
 
     async fn exercise_decoder_replacement(
@@ -3502,14 +3674,42 @@ mod tests {
     }
 
     #[test]
-    fn bitrate_reduces_quickly_and_recovers_slowly() {
+    fn decoder_backlog_burst_recovers_without_halving_desktop_width() {
+        // Replay a 100 Hz HEVC session with no additional network limit.
+        // Seven resets, four quiet reports, then one more reset.
+        let mut rate = BitrateController::new(25_819);
+        let mut ladder = crate::congestion::Ladder::new(2428, 1366, 100, true, 25_819);
+        let start = Instant::now();
+        let mut steps = Vec::new();
+        for second in 0..=45 {
+            if second < 7 || second == 11 {
+                rate.observe(150, 1);
+            } else {
+                rate.observe(0, 0);
+            }
+            if second == 11 {
+                assert_eq!(rate.current(), 2583);
+            }
+            if let Some(step) = ladder.observe(start + Duration::from_secs(second), rate.current())
+            {
+                steps.push((step.width, step.fps));
+            }
+        }
+        assert_eq!(steps, [(2428, 60), (1816, 60), (2428, 60), (2428, 100)]);
+        assert_eq!(rate.current(), 25_819);
+    }
+
+    #[test]
+    fn bitrate_recovery_requires_sustained_clean_feedback() {
         let mut rate = BitrateController::new(8_000);
         assert_eq!(rate.observe(100, 0), Some(6_000));
         for _ in 0..4 {
             assert_eq!(rate.observe(0, 0), None);
         }
         assert_eq!(rate.observe(0, 0), Some(6_400));
-        assert_eq!(rate.observe(0, 2), Some(4_800));
+        assert_eq!(rate.observe(0, 0), Some(6_800));
+        assert_eq!(rate.observe(0, 2), Some(5_100));
+        assert_eq!(rate.observe(0, 0), None);
         for _ in 0..100 {
             rate.observe(1000, 10);
         }

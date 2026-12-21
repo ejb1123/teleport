@@ -29,7 +29,9 @@ if [ "${NESTED_KWIN_INNER:-}" != 1 ]; then
     mkdir -p "$root"/{home,config,data,state,cache,run,logs}
     chmod 700 "$root/run"
     status=0
-    env -u DBUS_SESSION_BUS_ADDRESS -u WAYLAND_DISPLAY -u DISPLAY -u PIPEWIRE_REMOTE \
+    # The system compositor needs its own Wayland and GL libraries.
+    env -u LD_LIBRARY_PATH -u __EGL_VENDOR_LIBRARY_FILENAMES -u LIBGL_DRIVERS_PATH \
+        -u DBUS_SESSION_BUS_ADDRESS -u WAYLAND_DISPLAY -u DISPLAY -u PIPEWIRE_REMOTE \
         -u PIPEWIRE_RUNTIME_DIR -u XDG_SESSION_ID -u XDG_SEAT -u XDG_VTNR \
         -u QT_PLUGIN_PATH -u QML2_IMPORT_PATH -u QT_QPA_PLATFORM_PLUGIN_PATH \
         NESTED_KWIN_INNER=1 NESTED_KWIN_ROOT="$root" HOME="$root/home" \

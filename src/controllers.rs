@@ -1,7 +1,7 @@
 //! Client game controllers: SDL2 GameController → `Gamepad*` events.
 //!
-//! SDL normalises every supported controller to the Xbox layout, so its
-//! button/axis numbers go on the wire unchanged. Pads are only announced to
+//! Saved button mappings apply after SDL normalises each controller to
+//! the Xbox layout. Pads are only announced to
 //! hosts advertising `Desktop::gamepads`; older hosts reject unknown events.
 //! Buttons are sent at once and reliably. Axis motion is coalesced to the
 //! latest value per axis and flushed once per loop iteration; an axis whose
@@ -14,6 +14,7 @@
 //! LEDs and DualSense trigger effects play on it.
 
 use super::send;
+use crate::launcher::remap::{Layout, Profiles};
 use crate::protocol::{
     Event, GAMEPAD_AXES, GamepadOffer, GamepadType, MAX_GAMEPAD_NAME, MAX_GAMEPADS, MAX_MOTION,
     TOUCHPAD_FINGERS, TRIGGER_EFFECT_LEN,
@@ -36,6 +37,8 @@ pub enum GamepadChoice {
     #[default]
     Auto,
     Xbox,
+    /// Keep controllers local until enabled from the session toolbar.
+    Off,
     Ds4,
     #[value(name = "dualsense")]
     DualSense,
@@ -49,7 +52,7 @@ impl GamepadChoice {
     /// The pad wanted for a controller SDL reports as `sdl_type`.
     pub fn wants(self, sdl_type: i32) -> GamepadType {
         match self {
-            Self::Auto => match sdl_type {
+            Self::Auto | Self::Off => match sdl_type {
                 SDL_CONTROLLER_TYPE_PS4 => GamepadType::Ds4,
                 SDL_CONTROLLER_TYPE_PS5 => GamepadType::DualSense,
                 _ => GamepadType::Xbox,
@@ -78,6 +81,8 @@ fn player_index(leds: u8) -> Option<u32> {
 
 struct Slot<C> {
     handle: C,
+    layout: Layout,
+    held: [bool; crate::protocol::GAMEPAD_BUTTONS as usize],
     instance: u32,
     name: String,
     announced: bool,
@@ -101,12 +106,14 @@ struct Slot<C> {
 
 /// Slot bookkeeping, independent of SDL so it can be unit tested.
 pub struct Pads<C> {
+    profiles: Profiles,
     slots: [Option<Slot<C>>; MAX_GAMEPADS as usize],
 }
 
 impl<C> Default for Pads<C> {
     fn default() -> Self {
         Self {
+            profiles: Profiles::default(),
             slots: std::array::from_fn(|_| None),
         }
     }
@@ -159,6 +166,8 @@ impl<C> Pads<C> {
         let index = self.slots.iter().position(Option::is_none)?;
         self.slots[index] = Some(Slot {
             handle,
+            layout: self.profiles.layout(name),
+            held: [false; crate::protocol::GAMEPAD_BUTTONS as usize],
             instance,
             name: wire_name(name),
             announced: false,
@@ -344,17 +353,47 @@ impl<C> Pads<C> {
         }
     }
 
-    /// The wire event for a button, only once the host knows the pad.
-    pub fn button(&self, instance: u32, button: u8, down: bool) -> Option<Event> {
+    /// Multiple physical buttons may share a destination. Send only its
+    /// first press and final release, even if SDL repeats a down event.
+    pub fn button(&mut self, instance: u32, source: u8, down: bool) -> Option<Event> {
         let index = self.slot(instance)?;
-        self.slots[index]
-            .as_ref()
-            .filter(|slot| slot.announced)
-            .map(|_| Event::GamepadButton {
-                pad: index as u8,
-                button,
-                down,
-            })
+        let slot = self.slots[index].as_mut().filter(|slot| slot.announced)?;
+        let button = slot.layout.target(source)?;
+        let source = usize::from(source);
+        if slot.held[source] == down {
+            return None;
+        }
+        slot.held[source] = down;
+        if slot
+            .held
+            .iter()
+            .enumerate()
+            .any(|(i, &held)| held && i != source && slot.layout.target(i as u8) == Some(button))
+        {
+            return None;
+        }
+        Some(Event::GamepadButton {
+            pad: index as u8,
+            button,
+            down,
+        })
+    }
+
+    /// Match the host's ReleaseAll. Discard unsent samples so a retry
+    /// cannot immediately move the pad again after focus leaves.
+    fn release_all(&mut self) {
+        for slot in self.slots.iter_mut().flatten() {
+            slot.held.fill(false);
+            slot.current.fill(0);
+            slot.sent.fill(0);
+            slot.touch.fill(None);
+            slot.touch_sent.fill(None);
+            slot.gyro_sum.fill(0.);
+            slot.gyro_samples = 0;
+            slot.gyro.fill(0.);
+            slot.accel.fill(0.);
+            slot.motion_dirty = false;
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -391,11 +430,35 @@ fn try_send_axis(events: &mpsc::Sender<Event>, event: Event) -> Result<bool> {
     }
 }
 
+/// Keep the per-controller mapping while temporarily forcing Xbox or
+/// pausing forwarding. No stream reconnect or controller re-pairing needed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Forwarding {
+    enabled: bool,
+    xbox: bool,
+}
+
+impl Forwarding {
+    fn offer(self, host: GamepadOffer) -> GamepadOffer {
+        if !self.enabled {
+            GamepadOffer::default()
+        } else if self.xbox {
+            GamepadOffer {
+                xbox: host.xbox,
+                ..Default::default()
+            }
+        } else {
+            host
+        }
+    }
+}
+
 /// SDL controllers opened for one session.
 pub struct Controllers {
     subsystem: Option<GameControllerSubsystem>,
     pads: Pads<GameController>,
     choice: GamepadChoice,
+    forwarding: Forwarding,
     notice: Option<String>,
     unsupported_noticed: bool,
 }
@@ -408,8 +471,22 @@ impl Controllers {
             .ok();
         let mut controllers = Self {
             subsystem,
-            pads: Pads::default(),
-            choice,
+            pads: Pads {
+                profiles: Profiles::load().unwrap_or_else(|error| {
+                    tracing::warn!(%error, "using SDL defaults for gamepad buttons");
+                    Profiles::default()
+                }),
+                ..Pads::default()
+            },
+            // Keep the original automatic mapping for a switch back from Xbox.
+            choice: match choice {
+                GamepadChoice::Xbox | GamepadChoice::Off => GamepadChoice::Auto,
+                other => other,
+            },
+            forwarding: Forwarding {
+                enabled: choice != GamepadChoice::Off,
+                xbox: choice == GamepadChoice::Xbox,
+            },
             notice: None,
             unsupported_noticed: false,
         };
@@ -422,6 +499,63 @@ impl Controllers {
             controllers.open(index);
         }
         controllers
+    }
+
+    pub fn available(&self) -> bool {
+        self.subsystem.is_some()
+    }
+
+    pub fn forwarding(&self) -> bool {
+        self.pads.slots.iter().flatten().any(|slot| slot.announced)
+    }
+
+    pub fn status(&self) -> String {
+        let configured = match self.choice {
+            GamepadChoice::Ds4 => "DualShock 4",
+            GamepadChoice::DualSense => "DualSense",
+            _ => "Auto",
+        };
+        let (mode, other) = if self.forwarding.xbox {
+            ("Xbox 360", configured)
+        } else {
+            (configured, "Xbox 360")
+        };
+        let state = if self.forwarding.enabled { "on" } else { "off" };
+        let mut slots = self.pads.slots.iter().flatten();
+        let devices = match (slots.next(), slots.next()) {
+            (None, _) if cfg!(target_os = "macos") => "Pair a controller in macOS Bluetooth".into(),
+            (None, _) => "No controller detected".into(),
+            (Some(slot), None) => slot.name.chars().take(32).collect::<String>(),
+            _ => format!("{} controllers", self.pads.len()),
+        };
+        format!("Controller forwarding {state} · {mode} · {devices} · Right-click for {other}")
+    }
+
+    // The toolbar releases held input before invoking this. Keep existing
+    // Xbox pads plugged in when changing modes would produce the same pad.
+    pub fn toggle(
+        &mut self,
+        events: &mpsc::Sender<Event>,
+        host: GamepadOffer,
+        change_type: bool,
+    ) -> Result<()> {
+        self.release_all();
+        if change_type {
+            self.forwarding.xbox = !self.forwarding.xbox;
+        } else {
+            self.forwarding.enabled = !self.forwarding.enabled;
+        }
+        let offer = self.forwarding.offer(host);
+        for (pad, slot) in self.pads.slots.iter_mut().enumerate() {
+            let Some(slot) = slot else { continue };
+            if slot.announced && (!offer.any() || offer.resolve(slot.wants) != slot.kind) {
+                let _ = slot.handle.set_rumble(0, 0, 0);
+                send(events, Event::GamepadDisconnected { pad: pad as u8 })?;
+                slot.announced = false;
+            }
+        }
+        self.notice = None;
+        self.flush(events, host)
     }
 
     fn open(&mut self, index: u32) {
@@ -537,6 +671,7 @@ impl Controllers {
         events: &mpsc::Sender<Event>,
         offer: GamepadOffer,
     ) -> Result<bool> {
+        let offer = self.forwarding.offer(offer);
         let host_gamepads = offer.any();
         match *event {
             SdlEvent::ControllerDeviceAdded { which, .. } => self.open(which),
@@ -549,18 +684,23 @@ impl Controllers {
                     self.notice = Some("Gamepad disconnected".into());
                 }
             }
+            // Still track hotplug while off, without caching input for replay.
+            SdlEvent::ControllerButtonDown { .. }
+            | SdlEvent::ControllerButtonUp { .. }
+            | SdlEvent::ControllerAxisMotion { .. }
+            | SdlEvent::ControllerTouchpadDown { .. }
+            | SdlEvent::ControllerTouchpadUp { .. }
+            | SdlEvent::ControllerTouchpadMotion { .. }
+            | SdlEvent::ControllerSensorUpdated { .. }
+                if !host_gamepads => {}
             SdlEvent::ControllerButtonDown { which, button, .. }
             | SdlEvent::ControllerButtonUp { which, button, .. } => {
                 let down = matches!(event, SdlEvent::ControllerButtonDown { .. });
-                if host_gamepads {
-                    // A press in the same iteration as the attach is not lost.
-                    for event in self.pads.announce(offer) {
-                        send(events, event)?;
-                    }
+                // A press in the same iteration as the attach is not lost.
+                for event in self.pads.announce(offer) {
+                    send(events, event)?;
                 }
-                if host_gamepads
-                    && let Some(button) = self.pads.button(which, button as i32 as u8, down)
-                {
+                if let Some(button) = self.pads.button(which, button as i32 as u8, down) {
                     // Keep order: the stick position at the press goes first.
                     self.flush_axes(events, Some(which))?;
                     send(events, button)?;
@@ -627,22 +767,31 @@ impl Controllers {
     /// Once per loop iteration: announce new pads, then send coalesced axes,
     /// touches and motion.
     pub fn flush(&mut self, events: &mpsc::Sender<Event>, offer: GamepadOffer) -> Result<()> {
-        if self.pads.len() == 0 {
+        if self.pads.len() == 0 || !self.forwarding.enabled {
             return Ok(());
         }
         if !offer.any() {
+            self.release_all();
+            for slot in self.pads.slots.iter_mut().flatten() {
+                slot.announced = false;
+            }
             if !self.unsupported_noticed {
                 self.unsupported_noticed = true;
                 self.notice = Some(
-                    "Host cannot accept gamepads (update it, or give it /dev/uinput access)".into(),
+                    "Controller forwarding unavailable. Check session permissions and host /dev/uinput access.".into(),
                 );
             }
             return Ok(());
         }
-        for event in self.pads.announce(offer) {
+        self.unsupported_noticed = false;
+        for event in self.pads.announce(self.forwarding.offer(offer)) {
             send(events, event)?;
         }
         self.flush_axes(events, None)
+    }
+
+    pub fn release_all(&mut self) {
+        self.pads.release_all();
     }
 
     pub fn take_notice(&mut self) -> Option<String> {
@@ -664,6 +813,151 @@ mod tests {
         ds4: true,
         dualsense: true,
     };
+
+    #[test]
+    fn xbox_override_is_limited_to_host_capabilities() {
+        let xbox = Forwarding {
+            enabled: true,
+            xbox: true,
+        };
+        assert_eq!(xbox.offer(EVERY), XBOX_ONLY);
+        assert!(!xbox.offer(GamepadOffer::default()).any());
+        assert!(
+            !Forwarding {
+                enabled: false,
+                ..xbox
+            }
+            .offer(EVERY)
+            .any()
+        );
+        assert_eq!(
+            Forwarding {
+                xbox: false,
+                ..xbox
+            }
+            .offer(EVERY),
+            EVERY
+        );
+        assert_eq!(GamepadChoice::Auto.wants(2), GamepadType::Xbox);
+    }
+
+    #[test]
+    #[ignore = "uses the SDL virtual joystick backend"]
+    fn virtual_xbox_input_and_live_mode_switch() -> Result<()> {
+        use sdl2::sys;
+        let _guard = crate::test_env::lock_sdl();
+        let sdl = sdl2::init().map_err(anyhow::Error::msg)?;
+        let mut pump = sdl.event_pump().map_err(anyhow::Error::msg)?;
+        let mut pads = Controllers::new(&sdl, GamepadChoice::Auto);
+        // Isolate from real controllers and user remaps.
+        pads.pads = Pads::default();
+        let _ = pump.poll_iter().count();
+        // SAFETY: SDL is initialized and all virtual input stays on this thread.
+        let index = unsafe {
+            sys::SDL_JoystickAttachVirtual(
+                sys::SDL_JoystickType::SDL_JOYSTICK_TYPE_GAMECONTROLLER,
+                6,
+                15,
+                0,
+            )
+        };
+        assert!(index >= 0, "{}", sdl2::get_error());
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut poll = |pads: &mut Controllers| -> Result<()> {
+            for event in pump.poll_iter() {
+                pads.event(&event, &tx, EVERY)?;
+            }
+            pads.flush(&tx, EVERY)
+        };
+        poll(&mut pads)?;
+        assert!(matches!(
+            rx.try_recv()?,
+            Event::GamepadConnected {
+                pad: 0,
+                kind: GamepadType::Xbox,
+                ..
+            }
+        ));
+        while rx.try_recv().is_ok() {}
+        // SAFETY: the game controller handle owns this virtual joystick until detach.
+        let joystick =
+            unsafe { sys::SDL_JoystickFromInstanceID(sys::SDL_JoystickGetDeviceInstanceID(index)) };
+        assert!(!joystick.is_null());
+        unsafe {
+            assert_eq!(sys::SDL_JoystickSetVirtualAxis(joystick, 0, 16000), 0);
+            assert_eq!(sys::SDL_JoystickSetVirtualAxis(joystick, 5, i16::MAX), 0);
+            assert_eq!(sys::SDL_JoystickSetVirtualButton(joystick, 0, 1), 0);
+        }
+        poll(&mut pads)?;
+        let input: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            input.iter().any(|e| matches!(
+                e,
+                Event::GamepadAxis {
+                    pad: 0,
+                    axis: 0,
+                    value: 16000
+                }
+            )),
+            "{input:?}"
+        );
+        assert!(
+            input.iter().any(|e| matches!(
+                e,
+                Event::GamepadAxis {
+                    pad: 0,
+                    axis: 5,
+                    value: i16::MAX
+                }
+            )),
+            "{input:?}"
+        );
+        assert!(
+            input.iter().any(|e| matches!(
+                e,
+                Event::GamepadButton {
+                    pad: 0,
+                    button: 0,
+                    down: true
+                }
+            )),
+            "{input:?}"
+        );
+        assert!(pads.forwarding());
+        pads.toggle(&tx, EVERY, true)?;
+        assert!(pads.status().contains("Xbox 360"));
+        assert!(rx.try_recv().is_err(), "already an Xbox pad");
+        pads.toggle(&tx, EVERY, false)?;
+        assert!(!pads.forwarding());
+        assert!(pads.status().contains("forwarding off"));
+        assert!(matches!(
+            rx.try_recv()?,
+            Event::GamepadDisconnected { pad: 0 }
+        ));
+        unsafe {
+            assert_eq!(sys::SDL_JoystickSetVirtualButton(joystick, 1, 1), 0);
+            assert_eq!(sys::SDL_JoystickSetVirtualAxis(joystick, 2, 30000), 0);
+        }
+        poll(&mut pads)?;
+        assert!(rx.try_recv().is_err(), "forwarded input while disabled");
+        pads.toggle(&tx, EVERY, false)?;
+        assert!(matches!(
+            rx.try_recv()?,
+            Event::GamepadConnected {
+                pad: 0,
+                kind: GamepadType::Xbox,
+                ..
+            }
+        ));
+        assert!(rx.try_recv().is_err(), "replayed input after re-enabling");
+        assert_eq!(unsafe { sys::SDL_JoystickDetachVirtual(index) }, 0);
+        poll(&mut pads)?;
+        assert!(matches!(
+            rx.try_recv()?,
+            Event::GamepadDisconnected { pad: 0 }
+        ));
+        Ok(())
+    }
 
     #[test]
     fn rumble_finds_the_controller_of_an_announced_pad() {
@@ -689,6 +983,54 @@ mod tests {
         );
         pads.detach(7);
         assert!(pads.handle_mut(0).is_none(), "unplugged");
+    }
+
+    #[test]
+    fn shared_buttons_release_once_and_clear_on_focus_loss_or_unplug() {
+        let mut pads = Pads::<()>::default();
+        let mut targets: [Option<u8>; crate::protocol::GAMEPAD_BUTTONS as usize] =
+            std::array::from_fn(|i| Some(i as u8));
+        targets[0] = Some(1);
+        targets[2] = None;
+        pads.profiles = serde_json::from_value(serde_json::json!({
+            "default": targets, "models": {}
+        }))
+        .unwrap();
+        pads.attach(7, "One", [0; AXES], GamepadType::Ds4, ());
+        pads.announce(EVERY);
+        assert!(matches!(
+            pads.button(7, 0, true),
+            Some(Event::GamepadButton {
+                button: 1,
+                down: true,
+                ..
+            })
+        ));
+        assert!(pads.button(7, 0, true).is_none());
+        assert!(pads.button(7, 1, true).is_none());
+        assert!(pads.button(7, 2, true).is_none());
+        assert!(pads.button(7, 0, false).is_none());
+        assert!(matches!(
+            pads.button(7, 1, false),
+            Some(Event::GamepadButton {
+                button: 1,
+                down: false,
+                ..
+            })
+        ));
+        assert!(pads.button(7, 1, true).is_some());
+        pads.axis(7, 0, 70);
+        pads.touch(7, 0, Some((0.1, 0.2)));
+        pads.gyro(7, [1.; 3]);
+        assert_eq!(pads.dirty(None).len(), 3);
+        pads.release_all();
+        assert!(pads.dirty(None).is_empty());
+        assert!(pads.button(7, 1, false).is_none());
+        assert!(pads.button(7, 0, true).is_some());
+        pads.detach(7);
+        pads.attach(8, "Other", [0; AXES], GamepadType::Xbox, ());
+        pads.announce(EVERY);
+        assert!(pads.button(8, 1, true).is_some());
     }
 
     #[test]

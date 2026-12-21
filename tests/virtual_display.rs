@@ -334,6 +334,50 @@ impl Client {
 
 #[tokio::test]
 #[ignore = "runs a nested headless KWin with its own portal"]
+async fn scaled_portal_preserves_native_video_pixels() -> Result<()> {
+    if let Some(result) = nested("scaled_portal_preserves_native_video_pixels", 1) {
+        return result;
+    }
+    // Only modify the private compositor created by nested-kwin.sh.
+    ensure!(std::env::var("NESTED_KWIN_INNER").as_deref() == Ok("1"));
+    let outputs = outputs()?;
+    let output = physical(&outputs)
+        .first()
+        .copied()
+        .context("missing nested output")?;
+    ensure!(output.name.starts_with("Virtual-"));
+    let (width, height) = (output.width, output.height);
+    ensure!(
+        Command::new("kscreen-doctor")
+            .arg(format!("output.{}.scale.2", output.name))
+            .status()?
+            .success()
+    );
+    let directory = tempfile::tempdir()?;
+    let address = free_port()?;
+    let mut host = start_host(directory.path(), &address, &["--width", "0"])?;
+    let mut client = Client::connect(directory.path(), &mut host, &address).await?;
+    eprintln!(
+        "Scaled portal initially reported {}x{}, expected video {width}x{height}",
+        client.desktop.native_width, client.desktop.native_height
+    );
+    client.display(width, height, 60_000)?;
+    let floor = client
+        .until("full pixel resolution", |update| match update {
+            protocol::Update::Desktop { desktop }
+                if (desktop.width, desktop.height) == (width, height)
+                    && (desktop.native_width, desktop.native_height) == (width, height) =>
+            {
+                Some(desktop.video_start_group)
+            }
+            _ => None,
+        })
+        .await?;
+    client.frame(floor).await
+}
+
+#[tokio::test]
+#[ignore = "runs a nested headless KWin with its own portal"]
 async fn virtual_displays_follow_the_client_take_input_and_go_away() -> Result<()> {
     if let Some(result) = nested(
         "virtual_displays_follow_the_client_take_input_and_go_away",

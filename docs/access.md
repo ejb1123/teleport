@@ -1,8 +1,14 @@
-# Host settings and persistent login
+# Host settings and sign-in
 
-For the host's existing Linux username/password instead of a separate Teleport
-account, see [Linux system login](system-login.md). It is opt-in and grants one
-session, not saved-device trust.
+**Teleport account** is the default sign-in method. Each host has one local
+Teleport account. Use it on your own computers to save revocable device access.
+
+| Client choice | Host setup | Access |
+|---|---|---|
+| **Teleport account** | Set a local Teleport password | Saved owner device |
+| **Quick Support** | Open a support code and approve the guest | One guest session, up to an hour |
+| **More options → Linux login** | Enable [PAM login](system-login.md) | One owner session |
+| **More options → Pair device** | Open an [owner pairing code](pairing.md) | Saved owner device |
 
 These features require the updated host and client. They do not change the Linux
 login password, unlock a logged-out graphical session, or replace portal consent.
@@ -18,8 +24,9 @@ On Linux, choose **Host settings** in the native launcher, or run:
 teleport host-manager
 ```
 
-The native settings window manages the local host's Teleport account, one-time
-pairing window, and enrolled devices. Service start/stop controls target
+Enter a username and passphrase, confirm the passphrase and choose **Save password**.
+The settings window also manages Quick Support, guest requests and enrolled devices.
+Service start/stop controls target
 `teleport-desktop.service`; they do not install that service or edit NixOS config.
 The default identity directory is `$HOME/.local/state/teleport/host`.
 
@@ -32,8 +39,8 @@ teleport host-admin set-password work
 
 Enter a new Teleport passphrase twice at the hidden prompts. Do not pass secrets
 in command arguments, chat, or environment variables. The username is case
-sensitive; a passphrase must have at least 12 characters. This is one Teleport
-account per host, not integration with Linux accounts/PAM.
+sensitive; a passphrase must have at least 12 characters. Each host manages its Teleport
+account separately from Linux login.
 For optional YubiKey NEO password-plus-touch enrollment, see [U2F setup](yubikey-neo.md).
 For a custom identity directory, put `--identity-dir PATH` after `host-admin`
 and before its subcommand. Administration uses a private same-user Unix socket,
@@ -49,9 +56,12 @@ nix build
 ```
 
 Choose **Add desktop**, save a name and `HOST:4443`, then **Connect**.
-Select **Teleport account**, enter the username and passphrase, and **Continue**.
-On first contact verify and approve the displayed host fingerprint; the native
-session opens automatically. The client saves a device credential and the
+Enter the host's Teleport username and passphrase under **Teleport account**
+and choose **Continue**. For a previously enrolled desktop use **••• → Sign in again**
+to choose another method.
+On first contact, compare the displayed SHA-256 fingerprint with **Host settings**
+or a trusted `teleport host-admin status` response. Approve a match to start the session.
+The client saves a device credential and the
 host's certificate fingerprint, not your passphrase. Subsequent connections use
 that saved identity without another password prompt.
 
@@ -63,19 +73,51 @@ teleport login HOST:4443 --username work --device-name work-linux
 
 Allow TCP on the host's listening port for enrollment and UDP for streaming,
 restricted to the intended network. With a password configured, enrollment TCP
-stays available. Disabling password login closes it unless a code window is open.
+stays available. Other enabled sign-in methods can keep TCP open after password login is disabled.
 A host using a relay also accepts password enrollment through it, with no
 reachable port: `teleport login HOST:4443 --username work --relay-host ID --relay ...`
 (see [enrollment through the relay](relay.md#enrollment-through-the-relay)).
 
-To use another address for the same host (for example LAN versus ZeroTier), select
-the saved host, edit its address and click **Use saved identity**. This explicitly
-copies the pinned credential to the new address; it never trusts an IP address or
-VPN membership. A different server certificate still fails verification.
+When adding another address for the same host, verify the fingerprint again.
+A familiar address or VPN membership alone cannot establish host identity.
+
+## Quick Support
+
+Use this when someone needs temporary control. Stay at the host to review
+the request. The helper needs direct TCP access to the host's usual sign-in
+port (default 4443) and UDP for direct streaming. Quick Support codes have
+no relay pairing link.
+
+1. On the running persistent host choose **Host settings → Quick Support** or
+   run `teleport host-admin open-support`. Use a private screen.
+   The native window requires no connected or waiting guests.
+   A new code replaces any existing support or owner pairing code.
+2. Share the host address and six digits privately with the intended helper.
+   The code permits one successful exchange within five minutes and at most
+   five attempts. **Close code** or `teleport host-admin close-pairing`
+   cancels an unused code.
+3. The helper chooses **Add desktop**, saves the address, then chooses
+   **Connect → Quick Support**, enters the code and chooses **Continue**.
+   Compare the first-contact fingerprint with the host. The temporary
+   credential expires if unused for 60 seconds after the code exchange.
+4. Check that the request is expected, then select it in **Host settings** and
+   choose **Allow** or **Deny**. Quick Support always requires live approval.
+   From a trusted host terminal use `teleport host-admin sessions` and
+   `teleport host-admin approve ID` or `teleport host-admin deny ID`.
+
+The guest can see the desktop and use the keyboard and mouse. Clipboard,
+microphone and gamepad forwarding are disabled. Close sensitive windows
+before approving. Use **Kick** to end access early. The session lasts at
+most one hour. No reusable credential is saved. After disconnection the
+helper needs a new code and fresh approval. The launcher can keep the desktop
+address and fingerprint for future verification.
 
 ## Pairing and revocation
 
-One-time code pairing remains available without restarting the host:
+For your own devices, choose **More options → Pair device** on the client.
+Generate an owner code with `--pair` at startup or use `open-pairing` while
+the host runs. Keep owner codes private. Anyone who redeems one gets saved
+owner access. The following commands perform separate administrative actions.
 
 ```sh
 teleport host-admin open-pairing
@@ -86,7 +128,7 @@ teleport host-admin disable-password
 ```
 
 Treat an opened pairing code as secret. Codes expire after five minutes, have a
-bounded attempt count, and enroll one device. New code and password enrollments
+limit of five attempts, and enroll one device. New code and password enrollments
 on persistent hosts get individual credentials. Revoking a managed device also
 disconnects its active session at once (within a second at most). Opening
 pairing is refused while a guest is connected: a code shown on the shared
@@ -94,11 +136,12 @@ screen would let the guest enroll an owner device.
 
 ## Owners and guests
 
-Devices enrolled by code, password or Linux login (and the host pairing
-file) are **owners**. Devices enrolled through an invite are **guests**:
-they get only the permissions the owner granted, wait for approval each
-time they connect, and several sessions share the desktop. See
-[guests and shared sessions](guests.md):
+Owner pairing and Teleport password enrollment grant **owner** access.
+Linux login grants one owner session. Legacy host credentials also grant
+owner access. Quick Support and invites grant **guest** access. Invited devices
+receive the permissions specified by the owner and wait for approval by
+default. See [guests and shared sessions](guests.md) for details on these
+administrative commands.
 
 ```sh
 teleport host-admin create-invite --name Alice --uses 1 --minutes 60 --permissions view,gamepad

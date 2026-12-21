@@ -1,5 +1,147 @@
 # Teleport vs Parsec: feature catalogue and gap analysis
 
+## Remaining gaps on 2026-12-20
+
+This review covers the work on PR #24, including changes since `e9ff6e7`.
+The table distinguishes what the code supports from what still needs testing
+on real devices. The October catalogue below retains its original status labels.
+
+**First priority — keep high refresh rates stable over real connections.**
+Teleport can stream at 240 FPS. In the [GPU benchmark](performance.md#high-refresh-gpu-loopback),
+1080p240 reached 3.87 ms median and 4.59 ms p95 from capture to offscreen
+swap on one RTX 3080. [Parsec’s 240 FPS demonstration](https://parsec.app/blog/parsec-game-streaming-total-latency-at-240-frames-per-second-c0818cc0daa5)
+used two computers, a LAN and a high-speed camera. The two results measure
+different intervals. No head-to-head result is available.
+
+### Status of the 14 requested comparisons
+
+| Area | Verified progress | Still to prove or build |
+|---|---|---|
+| High ping and video quality | No 240→60 FPS switches in the [24 retests](parsec-ping-retest.csv) or the [24 higher-bitrate trials](clarity-ping.csv). All [20 network scenarios](parsec-network-results.csv) passed their checks. | The startup retest reduced 5 Mbps queueing. Very narrow links still stall. Measure moving text and detail over a real WAN. |
+| Input to display | A synthetic flash test saw 26.9/52.8 ms median/p95 click-to-frame across 25 presses. The [camera analyzer](click-to-photon.md) has synthetic fixture tests. | Film real input and display scanout on both products. |
+| Windows host and client | The [Windows preview](windows.md) passed 234 checks under Wine, including GDI capture, H.264 encode and decode, input, clipboard and WASAPI loopback. The host now offers opt-in control, text clipboard, playback audio and local accounts. The viewer can transfer D3D11VA frames on the GPU. | Native networking, GPU drivers and host input. Wine rejected the QUIC socket options. |
+| macOS hosting | The [direct host](../README.md#direct-host-preview) supports primary-screen sharing, input, clipboard, system audio and local accounts. The shared host protocol passed a Linux synthetic stream test. | Screen Recording consent, capture and streaming on a physical Mac. Check Accessibility, clipboard and system audio permissions. |
+| Mac GPU rendering | Automatic [VideoToolbox to Metal](hdr-presentation.md) path for supported SDR, with direct FFmpeg fallback to SDL. | Verify IOSurface import and frame pacing on a Mac. |
+| AMD acceleration | Per-device VA-API probing, explicit device selection and a strict AMD check. Intel and NVIDIA passed hardware checks. | A physical AMD encode, decode and presentation run. |
+| Android | The [installable web app](../web/client/README.md) passed Chromium phone and tablet checks with a live host and relay. | Physical Android playback, mobile keyboards and native packaging. |
+| Browser control and audio | Authorized keyboard, pointer, touch and stereo playback passed Chromium session tests. | Wider browser and keyboard-layout coverage. |
+| Monitor hotplug and mappings | Saved layouts and reconnect logic, local display events and X11 refresh. | Physical docking, mixed DPI and portal reauthorization. |
+| Controller mapping | Saved global and per-model button profiles, including disabled buttons. | Physical reconnect tests and analog remapping. |
+| Pen pressure and tilt | Browser events to opt-in Linux virtual tablet. | Physical drawing, native pen events, rotation and display mapping. |
+| 5.1 and 7.1 sound | Opus and PCM round trips with stereo compatibility passed. | Physical speaker routing and latency. |
+| Application-limited guests | Single-window capture disables control, audio and other displays. | Safely restricted interactive control within an application. |
+| Enterprise access | The optional [OIDC issuer](issuer.md) checks host and group rules and records ticket decisions. Offline tests used the real signer. | Live identity-provider integration, central policy rollout and audit retention. |
+
+### What to address first
+
+| Priority | Gap and evidence | Next acceptance test |
+| --- | --- | --- |
+| 1 | **High-RTT startup.** At 40–60 ms of simulated ping, some 1080p240 sessions switched to 60 FPS with and without inline inspection. The source stayed at 1080p. | Repeat cold starts on abundant bandwidth, then on a constrained link. Check that a short startup queue cannot trigger a sustained downgrade and genuine congestion still reduces the rate. |
+| 2 | **Real image quality and input latency.** Offscreen benchmarks exclude display scanout, physical input and a separate network. The simple pattern compresses easily. | Run Teleport and Parsec on the same displays and network. Use the closest available host configurations, document OS differences and compare scrolling text, fast games and click-to-photon p50/p95. Include jitter, loss and relay routes. |
+| 3 | **Platform coverage.** Linux offers full hosting. Windows and macOS offer one-viewer H.264 host previews. The [Windows x64 preview](windows.md) has passed tests under Wine. [Parsec](https://parsec.app/downloads) also supports Windows and macOS hosting and native Android viewing. | Install the Windows client on a clean physical machine. Verify pairing, hardware decode, input, sound and reconnect against a Linux host before listing it as supported. Test playback, remote input, account enrollment and reconnect on native Windows and Mac hosts. |
+| 4 | **GPU offload.** Linux now [probes VA-API devices individually](ffmpeg.md#amd-and-multi-gpu-hosts) and supports pinning a render node. On macOS, eligible H.264 and H.265 sessions automatically try [VideoToolbox-to-Metal presentation](../src/client.rs) with direct FFmpeg for 8-bit 4:2:0 SDR. Windows can transfer compatible D3D11VA textures on the GPU. Both need physical-device testing. | Run `tools/check-gpu.sh amd` on AMD hardware. On a Mac, compare CPU use, frame age and scrolling with Metal on and off. Verify fallback on a failed surface, VRR and mixed-DPI reconnects. Hardware AV1 encoding still needs a supporting device. |
+| 5 | **Displays.** [Paired desktops remember monitor choices](multi-monitor.md). The client rebuilds windows after local hotplug and restores multi-display fullscreen on reconnect. X11 hosts poll RandR. Wayland follows the outputs authorized when the portal session reopens. KDE still allows one extra Teleport virtual monitor alongside physical outputs. | Dock and undock real Linux and Mac clients during a drag. Reorder monitors, cancel a portal request and reconnect with a missing display. Confirm pointer targeting and aggregate bitrate. Independent quality controls per display and more [virtual displays](https://support.parsec.app/hc/en-us/articles/32381733729044-Multiple-Monitors-and-Virtual-Displays) remain open. |
+| 6 | **Browser and pen input.** The [browser client](../web/client/README.md) starts muted and view-only. Authorized users can enable keyboard, mouse and touch controls and play stereo desktop audio. Compatible Linux hosts with `--pen` can receive stylus pressure and tilt. The virtual tablet acts across the desktop. | Test permission revocation while a key or stylus is down, two-finger scrolling on mobile, and audio recovery on actual browsers. Check physical tablets in drawing applications. Pen rotation, general mobile text entry and microphone forwarding remain gaps. |
+| 7 | **Controllers and surround.** The launcher saves [SDL button mappings](gamepad.md#remap-buttons) globally or per controller model. Native [5.1 and 7.1 playback](audio.md#surround-playback) supports Opus and PCM alongside a stereo downmix for browsers and older clients. | Verify physical speaker order, latency and downmix levels. Test controller reconnects, disabled buttons and multiple buttons mapped to one action. Analog axis remapping remains open. |
+| 8 | **Sharing and support.** [Single-window sharing](guests.md#share-one-window-on-linux) uses a local portal selection and makes every session view-only. [Quick Support](../src/host_ui.rs) issues a single-use code on one host, valid for five minutes. A locally approved guest receives keyboard and mouse access for up to one hour. | Test code expiry, denial, reuse and revocation. Close the selected window and confirm the session ends without switching to the desktop. Interactive [approved-app control](https://support.parsec.app/hc/en-us/articles/32381776666388-Configure-Approved-Apps) and centrally managed support sessions remain open. |
+| 9 | **Administration.** The [host audit tool](host-audit.md) summarizes a local status snapshot and session events. The [OIDC ticket issuer](issuer.md) offers group-based access rules, native ticket downloads and one-use web codes. | Check reports against partial and rotated logs. Managed deployments still need [central audit retention](https://support.parsec.app/hc/en-us/articles/32381584005268-Team-Audit-Logs), live identity-provider testing and active-session deprovisioning. |
+
+### Scrolling clarity and high refresh
+
+The [scrolling benchmark](ffmpeg.md#automatic-bitrate-and-scrolling-detail)
+found a 1.11 dB gain in luma PSNR at 4K60 and a 1.06 dB gain at 1440p120.
+The native toolbar's **1:1** button also lets users center an image at its
+original pixel size. It avoids stretching a small stream on a larger display.
+
+The [24 additional trials](clarity-ping.csv) used the same network setup
+described below with a 44.79 Mbps host target at 1080p240. Each ping ran
+once directly and twice with the IPS. There were no adaptive resolution or
+frame-rate reductions and no netem drops. Direct sessions presented
+239.5–240.6 FPS. The first IPS runs at 5, 10 and 15 ms presented 167.0,
+160.7 and 210.3 FPS while parallel builds were running. All three reached
+240.2 FPS on repeat. Across all eight repeated IPS trials, the range was
+233.0–240.8 FPS. The CSV retains both sets of results. Competing workloads
+and offscreen presentation limit how closely these timings predict a real
+session. Both IPS instances blocked the control packet.
+
+### Why high ping comes first
+
+The [24 trial results](parsec-ping-results.csv) cover 5, 10, 15, 20, 30, 40,
+50 and 60 ms target RTT. Each mode ran once per target, then repeated
+30–60 ms in reverse order. Each session presented 1,440 GPU frames at
+1920×1080 with a 240 FPS target, H.264 NVENC and default adaptation.
+Linux netem added half the requested delay in each direction inside an
+isolated namespace with a 1,500-byte MTU. No bandwidth cap, jitter or loss
+was configured. Netem reported zero drops.
+
+The inspection path queued both directions through nftables and Suricata
+8.0.3 in inline mode with 53,233 rules, including Emerging Threats Open
+signatures and a benign control rule. Each engine blocked its control packet
+and accepted the rest. QUIC payloads remained encrypted. This measures one
+software configuration on the same computer, excluding a physical appliance
+and real WAN traffic.
+
+All 12 trials at 5–30 ms held approximately 240 FPS. Seven of 12 trials at
+40–60 ms stepped down to 60 FPS, four direct and three with inspection.
+The mixed-rate averages in the CSV include the initial 240 FPS period.
+Tail latency varied substantially between repeats. The sample is too small
+to rank firewalls or establish a universal RTT cutoff.
+
+The [rate controller](../src/congestion.rs) can retain an early capacity
+estimate for five seconds. Its quality ladder can step down after four seconds
+below the target's bitrate floor. In the first direct 40 ms run the host
+estimated 133 ms of queueing and reduced the target from 29.86 to 11.40 Mbps.
+Subsequent delay reports fell to about 1 ms, yet the [host](../src/host.rs)
+switched from 240 to 60 FPS around 4.4 seconds after connection. The source
+of the initial queue remains unconfirmed. Measure it before changing rate
+thresholds globally.
+
+### Startup recovery retest
+
+The host still cuts bitrate immediately on overflow. A first cut during the
+initial second now permits faster probing after the queue clears. Sustained
+delay, another cut or heavy loss ends that recovery mode. An automated test
+replays the initial 133 ms queue and checks the stream stays at 1080p240.
+
+The [24 retests](parsec-ping-retest.csv) used the same baseline client and a
+host built from the baseline plus the rate change alone. None of the 12
+high-RTT retests switched to 60 FPS, down from seven in the baseline. No
+retest had a netem drop. Across the 40–60 ms runs, presented rates ranged
+from 206.2 to 239.9 FPS. Both inline engines dropped the test packet only.
+Concurrent builds on this machine affected scheduling during the retest.
+Some lower-RTT runs were slower than the original sample, so these runs
+establish the absence of the observed downgrade in this sample, without
+establishing a general latency or throughput improvement.
+
+### Narrow-link startup
+
+The 20-profile run predates a subsequent startup change. A passing FPS
+check on the 5 Mbps link masked a 1.23 s p95 capture-to-ready delay.
+With the same 16 Mbps target, a paired baseline measured 1,436.8 ms p95,
+and the new startup probe measured 63.6 ms at 30 FPS with zero freezes.
+The final part of the run used 3.35 Mbps instead of 3.82 Mbps, so lower
+latency came with reduced link use. These are separate software-encoder
+trials from the 240 FPS GPU tests. At 1.2 Mbps, the new trial still
+had 17 freezes and a 1,099 ms longest gap. It stepped down to 960 pixels
+wide and delivered 24.6 FPS. That profile needs further work.
+
+When an adaptive x264 or NVENC session has at least twice the initial
+bitrate budget available in its requested target, the encoder starts
+lower. It can grow on clear feedback without waiting for a queue to form.
+The initial target for the 1080p240 GPU tests bypasses this probe. Retests
+at 40, 50 and 60 ms delivered 233.2, 235.4 and 234.7 FPS respectively,
+without a resolution or refresh change.
+
+### Already implemented or deliberate
+
+Current builds negotiate up to 240 FPS, support encoder presets and still-frame
+refinement, adapt bitrate and resolution, and handle portal cursor metadata,
+automatic pointer lock and Ctrl/Cmd swapping. Linux hosting, optional
+self-hosted relays and explicit clipboard transfers are deliberate product
+choices. Preserve these while closing the gaps above.
+
+## Historical comparison from October 2026
+
 Date: 2026-10-16. Teleport state: `integration/2026-10-16b` at `6b2c2a9` (main
 plus the H7/H9/M2 merges). Parsec state: support site as of 2026-10-16 and
 changelog up to 150-105c (2026-10-08).

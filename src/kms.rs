@@ -464,6 +464,13 @@ fn caps_for(format: &Format, dmabuf: bool, rate: u32) -> Option<gst::Caps> {
 
 fn feed(source: &gstreamer_app::AppSrc, path: &Path, crtc: u32) -> Result<()> {
     let device = Device::open(path)?;
+    feed_frames(source, || device.grab(crtc))
+}
+
+fn feed_frames(
+    source: &gstreamer_app::AppSrc,
+    mut grab: impl FnMut() -> Result<Option<Frame>>,
+) -> Result<()> {
     let (dmabuf, rate) = mode(source)?;
     // Attached before the pipeline starts; an appsrc refuses buffers until
     // it is at least paused.
@@ -479,8 +486,10 @@ fn feed(source: &gstreamer_app::AppSrc, path: &Path, crtc: u32) -> Result<()> {
     let mut next = Instant::now();
     let mut negotiated: Option<Format> = None;
     let mut unreadable: Option<Format> = None;
-    loop {
-        if let Some(frame) = device.grab(crtc)? {
+    // A CPU pipeline may skip every frame after a switch to a tiled
+    // framebuffer. It must still stop without relying on push_buffer.
+    while source.current_state() >= gst::State::Paused {
+        if let Some(frame) = grab()? {
             let format = frame.format();
             if negotiated != Some(format) {
                 match caps_for(&format, dmabuf, rate) {
@@ -506,9 +515,6 @@ fn feed(source: &gstreamer_app::AppSrc, path: &Path, crtc: u32) -> Result<()> {
             {
                 return Ok(());
             }
-        } else if source.current_state() < gst::State::Paused {
-            // Stopped while the display showed nothing.
-            return Ok(());
         }
         next += period;
         let now = Instant::now();
@@ -517,6 +523,7 @@ fn feed(source: &gstreamer_app::AppSrc, path: &Path, crtc: u32) -> Result<()> {
         }
         std::thread::sleep(next.saturating_duration_since(now));
     }
+    Ok(())
 }
 
 struct Allocator(*mut gst::ffi::GstAllocator);
@@ -582,6 +589,36 @@ mod tests {
             );
             assert!(dmabuf_source(&description).is_some());
         }
+    }
+
+    #[test]
+    fn stopped_source_ends_capture_even_when_every_frame_is_unreadable() -> Result<()> {
+        gst::init()?;
+        let caps = caps_for(&format(b"XR24", MOD_LINEAR), false, 60).unwrap();
+        let source = gstreamer_app::AppSrc::builder()
+            .is_live(true)
+            .caps(&caps)
+            .build();
+        source.set_state(gst::State::Paused)?;
+        let mut grabs = 0;
+        feed_frames(&source, || {
+            grabs += 1;
+            ensure!(grabs == 1, "worker continued after shutdown");
+            source.set_state(gst::State::Null)?;
+            Ok(Some(Frame(RawFrame {
+                fds: [-1; 4],
+                source_plane: [0; 4],
+                offsets: [0; 4],
+                pitches: [0; 4],
+                planes: 0,
+                fourcc: u32::from_le_bytes(*b"XR24"),
+                modifier: 0x0100_0000_0000_0002,
+                width: 1920,
+                height: 1080,
+            })))
+        })?;
+        assert_eq!(grabs, 1);
+        Ok(())
     }
 
     #[test]

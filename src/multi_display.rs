@@ -1,6 +1,9 @@
 //! Additional independently decoded remote monitors on local fullscreen displays.
 use super::*;
 use std::{ptr::NonNull, sync::Arc};
+#[path = "display_layout.rs"]
+mod layout;
+pub(super) use layout::Layout;
 
 struct Texture(NonNull<sdl2::sys::SDL_Texture>);
 impl Drop for Texture {
@@ -13,12 +16,16 @@ struct Screen {
     // Textures and Metal views must be destroyed before the SDL renderer/window.
     texture: Option<Texture>,
     presenter: Option<crate::hdr_present::HdrPresenter>,
+    #[cfg(target_os = "linux")]
+    zero_copy: Option<ZeroCopy>,
     canvas: sdl2::render::Canvas<sdl2::video::Window>,
     local: i32,
+    local_name: String,
     remote: usize,
     desktop: Option<Desktop>,
     chrome: crate::fullscreen::Chrome,
     wheel: crate::scroll::Scroller,
+    scroll_queue: ScrollQueue,
     pipeline: Option<media::Pipeline>,
     worker: Option<Network>,
     image: Option<media::LatestImage>,
@@ -28,12 +35,15 @@ struct Screen {
     ready: bool,
     dirty: bool,
     error: Option<String>,
-    started: Instant,
+    startup: Startup,
     pointer: Option<(i32, i32)>,
     buttons: u32,
 }
 
-pub(super) struct Displays {
+pub(super) struct Displays<'a> {
+    layout: &'a mut Layout,
+    rebuild: Option<Instant>,
+    host_changed: bool,
     screens: Vec<Screen>,
     remote: moq_net::broadcast::Consumer,
     options: Options,
@@ -46,15 +56,19 @@ pub(super) struct Displays {
     events: mpsc::Sender<Event>,
 }
 
-impl Displays {
+impl<'a> Displays<'a> {
     /// `desktop` is the session's (its codec is the one in use).
     pub fn new(
         remote: moq_net::broadcast::Consumer,
         options: &Options,
         desktop: &Desktop,
         events: mpsc::Sender<Event>,
+        layout: &'a mut Layout,
     ) -> Self {
         Self {
+            layout,
+            rebuild: None,
+            host_changed: false,
             screens: Vec::new(),
             remote,
             options: options.clone(),
@@ -64,8 +78,76 @@ impl Displays {
             events,
         }
     }
+    pub fn set_pixel_perfect(&mut self, enabled: bool) {
+        self.options.pixel_perfect = enabled;
+        for screen in &mut self.screens {
+            screen.chrome.pixel_perfect = enabled;
+            screen.dirty = true;
+        }
+    }
+
     pub fn active(&self) -> bool {
         !self.screens.is_empty()
+    }
+    pub fn wanted(&self) -> bool {
+        self.layout.all
+    }
+
+    pub fn reconnect(
+        &mut self,
+        video: &sdl2::VideoSubsystem,
+        primary: &mut sdl2::video::Window,
+    ) -> Result<()> {
+        let names = layout::local_names(video)?;
+        let local = names
+            .iter()
+            .find(|(_, name)| self.layout.primary_local.as_ref() == Some(name))
+            .map(|(i, _)| *i)
+            .unwrap_or(primary.display_index().map_err(anyhow::Error::msg)?);
+        crate::fullscreen::enter(primary, video, local)?;
+        // Let any saved primary monitor request receive its acknowledgement
+        // before assigning the remaining local displays.
+        self.schedule();
+        Ok(())
+    }
+
+    pub fn remember_primary(&mut self, desktop: &Desktop) {
+        self.layout
+            .remember(None, &desktop.monitors, desktop.active_monitor);
+    }
+
+    pub fn remote_change(&mut self, old: &Desktop, next: &Desktop) {
+        let changed = old
+            .monitors
+            .iter()
+            .map(|m| (&m.name, m.virtual_display))
+            .ne(next.monitors.iter().map(|m| (&m.name, m.virtual_display)));
+        if changed || self.host_changed || old.active_monitor != next.active_monitor {
+            self.host_changed = false;
+            self.schedule();
+        }
+    }
+
+    fn schedule(&mut self) {
+        if self.wanted() {
+            self.close_screens();
+            self.rebuild = Some(Instant::now() + Duration::from_millis(500));
+        }
+    }
+
+    pub fn rebuild_if_due(
+        &mut self,
+        video: &sdl2::VideoSubsystem,
+        primary: &sdl2::video::Window,
+        desktop: &Desktop,
+        runtime: &Runtime,
+    ) -> Result<()> {
+        if self.rebuild.is_some_and(|when| Instant::now() >= when) {
+            self.rebuild = None;
+            let local = primary.display_index().map_err(anyhow::Error::msg)?;
+            self.start(video, local, desktop, runtime)?;
+        }
+        Ok(())
     }
     pub fn owns_keyboard_focus(&self, primary: &sdl2::video::Window) -> bool {
         self.focused_window(primary).is_some()
@@ -112,17 +194,14 @@ impl Displays {
         }
     }
     pub fn stopped(&mut self, index: usize, reason: String) {
+        self.host_changed |= reason == "Host display changed";
         for screen in &mut self.screens {
             if screen.remote == index {
                 if screen.error.is_none() {
                     screen.error = Some(reason.clone());
                 }
                 screen.ready = false;
-                screen.worker = None;
-                screen.pipeline = None;
-                screen.image = None;
-                screen.frame = None;
-                screen.texture = None;
+                screen.clear_video();
                 screen.dirty = true;
             }
         }
@@ -130,14 +209,53 @@ impl Displays {
     /// Coalesced trackpad deltas and gesture ends of every monitor window.
     pub fn poll_scroll(&mut self, now: Instant) -> Result<()> {
         for screen in &mut self.screens {
-            send_scroll(&self.events, screen.remote, screen.wheel.poll(now))?;
+            screen
+                .scroll_queue
+                .send_scroll(&self.events, screen.remote, screen.wheel.poll(now))?;
         }
         Ok(())
     }
-    /// A platform gesture phase (macOS) after the batch's last wheel event.
-    pub fn scroll_marker(&mut self, marker: crate::scroll::Marker, now: Instant) -> Result<()> {
+    pub fn scroll_deadline(&self) -> Option<Instant> {
+        self.screens
+            .iter()
+            .filter_map(|screen| screen.wheel.deadline())
+            .min()
+    }
+    pub fn flush_scroll(&mut self, now: Instant) -> Result<()> {
         for screen in &mut self.screens {
-            send_scroll(
+            screen.scroll_queue.send_scroll(
+                &self.events,
+                screen.remote,
+                screen.wheel.before_key(now),
+            )?;
+        }
+        Ok(())
+    }
+    pub fn reset_scroll(&mut self, window: u32) -> Result<()> {
+        if let Some(screen) = self
+            .screens
+            .iter_mut()
+            .find(|s| s.canvas.window().id() == window)
+        {
+            screen
+                .scroll_queue
+                .send_scroll(&self.events, screen.remote, screen.wheel.reset())?;
+        }
+        Ok(())
+    }
+    /// macOS phases apply only to the monitor receiving the gesture.
+    pub fn scroll_marker(
+        &mut self,
+        window: u32,
+        marker: crate::scroll::Marker,
+        now: Instant,
+    ) -> Result<()> {
+        if let Some(screen) = self
+            .screens
+            .iter_mut()
+            .find(|s| s.canvas.window().id() == window)
+        {
+            screen.scroll_queue.send_scroll(
                 &self.events,
                 screen.remote,
                 screen.wheel.marker(marker, now),
@@ -146,10 +264,27 @@ impl Displays {
         Ok(())
     }
     pub fn stop(&mut self) {
+        self.layout.all = false;
+        self.rebuild = None;
+        self.close_screens();
+    }
+
+    fn close_screens(&mut self) {
+        if self.screens.is_empty() {
+            return;
+        }
+        for screen in &mut self.screens {
+            let _ =
+                screen
+                    .scroll_queue
+                    .send_scroll(&self.events, screen.remote, screen.wheel.reset());
+        }
         let _ = self.events.try_send(Event::ReleaseAll);
-        for screen in self.screens.drain(..) {
+        let indices: std::collections::BTreeSet<_> =
+            self.screens.drain(..).map(|s| s.remote).collect();
+        for index in indices {
             let _ = self.events.try_send(Event::MonitorStream {
-                index: screen.remote,
+                index,
                 enabled: false,
             });
         }
@@ -161,18 +296,21 @@ impl Displays {
         desktop: &Desktop,
         runtime: &Runtime,
     ) -> Result<()> {
-        self.stop();
+        self.close_screens();
+        self.rebuild = None;
         ensure!(
             desktop.multimonitor,
             "host does not support independent monitor streams"
         );
-        let monitors: Vec<_> = (0..desktop.monitors.len())
-            .filter(|i| *i != desktop.active_monitor)
-            .collect();
-        for (local, remote) in (0..video.num_video_displays().map_err(anyhow::Error::msg)?)
-            .filter(|i| *i != primary)
-            .zip(monitors)
-            .take(4)
+        self.layout.all = true;
+        let locals = layout::local_names(video)?;
+        self.layout.primary_local = locals
+            .iter()
+            .find(|(i, _)| *i == primary)
+            .map(|(_, name)| name.clone());
+        for (local, local_name, remote) in
+            self.layout
+                .mappings(&locals, primary, desktop.active_monitor, &desktop.monitors)
         {
             let window = video
                 .window("Teleport - Additional Display", 1280, 720)
@@ -188,19 +326,25 @@ impl Displays {
             crate::fullscreen::enter(canvas.window_mut(), video, local)?;
             let mut chrome = crate::fullscreen::Chrome::new();
             chrome.set_fullscreen(true);
+            chrome.pixel_perfect = self.options.pixel_perfect;
             let mut screen = Screen {
                 texture: None,
                 presenter: None,
+                #[cfg(target_os = "linux")]
+                zero_copy: None,
                 canvas,
                 local,
+                local_name,
                 remote,
                 desktop: None,
                 chrome,
+                scroll_queue: ScrollQueue::default(),
                 wheel: crate::scroll::Scroller::new(
                     self.smooth_scroll,
                     self.options.scroll_speed,
                     self.options.scroll_direction,
-                ),
+                )
+                .with_device(self.options.scroll_device),
                 pipeline: None,
                 worker: None,
                 image: None,
@@ -210,7 +354,7 @@ impl Displays {
                 ready: false,
                 dirty: true,
                 error: None,
-                started: Instant::now(),
+                startup: Startup::default(),
                 pointer: None,
                 buttons: 0,
             };
@@ -230,12 +374,26 @@ impl Displays {
         );
         for screen in &mut self.screens {
             if screen.remote == index {
+                // Encoder-only changes preserve the current gesture. A
+                // resized virtual desktop changes the pointer mapping.
+                if screen.desktop.as_ref().is_some_and(|old| {
+                    (old.native_width, old.native_height)
+                        != (desktop.native_width, desktop.native_height)
+                }) {
+                    screen.scroll_queue.send_scroll(
+                        &self.events,
+                        screen.remote,
+                        screen.wheel.reset(),
+                    )?;
+                }
                 screen.desktop = Some(desktop.clone());
+                screen
+                    .startup
+                    .restart(&screen.stats, desktop.fps, Instant::now());
                 screen.ready = false;
                 screen.dirty = true;
                 screen.frame = None;
                 screen.texture = None;
-                send_scroll(&self.events, screen.remote, screen.wheel.reset())?;
             }
         }
         Ok(())
@@ -246,6 +404,7 @@ impl Displays {
         event: &SdlEvent,
         desktop: &Desktop,
         runtime: &Runtime,
+        device: Option<crate::scroll::Device>,
     ) -> Result<bool> {
         if matches!(
             event,
@@ -258,7 +417,7 @@ impl Displays {
             return Ok(false);
         }
         if matches!(event, SdlEvent::Display { .. }) {
-            self.stop();
+            self.schedule();
             return Ok(false);
         }
         let Some(id) = event.get_window_id() else {
@@ -287,7 +446,11 @@ impl Displays {
             } => {
                 screen.pointer = None;
                 screen.buttons = 0;
-                send_scroll(&self.events, screen.remote, screen.wheel.reset())?;
+                screen.scroll_queue.send_scroll(
+                    &self.events,
+                    screen.remote,
+                    screen.wheel.reset(),
+                )?;
             }
             SdlEvent::Window {
                 win_event: WindowEvent::Leave,
@@ -300,7 +463,11 @@ impl Displays {
             } => {
                 screen.pointer = Some((x, y));
                 screen.buttons = mousestate.to_sdl_state();
-                screen.chrome.update(screen.pointer, screen.buttons != 0);
+                screen.chrome.update(
+                    screen.canvas.window().size().0,
+                    screen.pointer,
+                    screen.buttons != 0,
+                );
             }
             SdlEvent::MouseButtonDown { x, y, .. } => {
                 screen.pointer = Some((x, y));
@@ -319,10 +486,20 @@ impl Displays {
             ..
         } = *event
             && screen.chrome.visible()
-            && (0..TOOLBAR_HEIGHT as i32).contains(&y)
+            && screen
+                .chrome
+                .blocks_pointer(x, y, screen.canvas.window().size().0)
         {
+            screen
+                .scroll_queue
+                .send_scroll(&self.events, screen.remote, screen.wheel.reset())?;
             send(&self.events, Event::ReleaseAll)?;
-            if x < 260 && desktop.monitors.len() > 1 && screen.ready {
+            let bar = crate::fullscreen::toolbar(screen.canvas.window().size().0);
+            let local_x = x - bar.x();
+            if local_x < 245
+                && desktop.monitors.len() > 1
+                && (screen.ready || screen.error.is_some())
+            {
                 let old = screen.remote;
                 let mappings: Vec<_> = self.screens.iter().map(|s| s.remote).collect();
                 let shared = mapping_shared(&mappings, position);
@@ -339,18 +516,29 @@ impl Displays {
                     }
                     screen.remote = next;
                     screen.start(&self.remote, &self.options, &self.events, runtime, desktop)?;
+                    self.layout
+                        .remember(Some(&screen.local_name), &desktop.monitors, next);
                 }
-            } else if x >= 260 {
+            } else if (245..415).contains(&local_x) {
                 self.stop();
             }
             return Ok(true);
         }
         let screen = &mut self.screens[position];
-        if !screen.ready {
+        // A stream restart can span a key or mouse release.
+        if !screen.ready
+            && !matches!(
+                event,
+                SdlEvent::KeyUp { .. } | SdlEvent::MouseButtonUp { .. }
+            )
+        {
             return Ok(true);
         }
         let window = screen.canvas.window().size();
         let motion = |x, y| {
+            if !screen.ready {
+                return None;
+            }
             screen
                 .chrome
                 .pointer(x, y, window, screen.size)
@@ -367,7 +555,7 @@ impl Displays {
                 | SdlEvent::MouseButtonDown { .. }
                 | SdlEvent::MouseButtonUp { .. }
         ) {
-            send_scroll(
+            screen.scroll_queue.send_scroll(
                 &self.events,
                 screen.remote,
                 screen.wheel.flush(Instant::now()),
@@ -386,7 +574,7 @@ impl Displays {
                 x, y, mouse_btn, ..
             } => {
                 if let Some(event_motion) = motion(x, y) {
-                    send(&self.events, event_motion)?;
+                    send_pointer_input(&self.events, event_motion)?;
                     if let Some(button) = button(mouse_btn, self.extra_mouse_buttons) {
                         send(
                             &self.events,
@@ -411,14 +599,6 @@ impl Displays {
                 ..
             } => {
                 let now = Instant::now();
-                let (markers, device) = crate::scroll::platform::take(true);
-                for marker in markers {
-                    send_scroll(
-                        &self.events,
-                        screen.remote,
-                        screen.wheel.marker(marker, now),
-                    )?;
-                }
                 let target = screen
                     .chrome
                     .pointer(mouse_x, mouse_y, window, screen.size)
@@ -433,7 +613,9 @@ impl Displays {
                     device,
                     now,
                 )?;
-                send_scroll(&self.events, screen.remote, batch)?;
+                screen
+                    .scroll_queue
+                    .send_scroll(&self.events, screen.remote, batch)?;
             }
             SdlEvent::KeyDown {
                 scancode: Some(code),
@@ -456,27 +638,28 @@ impl Displays {
         }
         Ok(true)
     }
-    pub fn draw(&mut self, runtime: &Runtime, font: &mut SessionFonts<'_>) -> Result<()> {
+    pub fn draw(
+        &mut self,
+        runtime: &Runtime,
+        font: &mut SessionFonts<'_>,
+        theme: crate::appearance::Theme,
+    ) -> Result<()> {
         if self
             .screens
             .iter()
             .any(|screen| screen.canvas.window().display_index().is_err())
         {
-            self.stop();
+            self.schedule();
             return Ok(());
         }
         let mut failed = Vec::new();
         for screen in &mut self.screens {
-            if let Err(error) = screen.draw(runtime, font) {
+            if let Err(error) = screen.draw(runtime, font, theme) {
                 tracing::warn!(monitor=screen.remote,%error,"additional monitor stopped");
                 screen.error = Some(error.to_string());
                 screen.ready = false;
-                screen.worker = None;
-                screen.pipeline = None;
-                screen.image = None;
+                screen.clear_video();
                 screen.dirty = true;
-                screen.frame = None;
-                screen.texture = None;
                 screen.chrome.set_fullscreen(true);
                 failed.push(screen.remote);
             }
@@ -498,30 +681,70 @@ impl Displays {
 }
 /// Scroll events of a monitor window: its pointer positions are that
 /// monitor's.
-fn send_scroll(events: &mpsc::Sender<Event>, remote: usize, batch: Vec<Event>) -> Result<()> {
-    for event in batch {
-        send(
+impl ScrollQueue {
+    fn send_scroll(
+        &mut self,
+        events: &mpsc::Sender<Event>,
+        remote: usize,
+        batch: Vec<Event>,
+    ) -> Result<()> {
+        self.send(
             events,
-            match event {
+            batch.into_iter().map(|event| match event {
                 Event::Motion { x, y } => Event::MonitorMotion {
                     index: remote,
                     x,
                     y,
                 },
                 other => other,
-            },
-        )?;
+            }),
+        )
     }
-    Ok(())
 }
 
-impl Drop for Displays {
+impl Drop for Displays<'_> {
     fn drop(&mut self) {
-        self.stop();
+        self.close_screens();
+    }
+}
+
+// Each monitor stream generation has its own first-frame timeout. A
+// temporary Metal drawable miss after startup does not restart that timer.
+#[derive(Default)]
+struct Startup(Option<Instant>);
+
+impl Startup {
+    fn restart(&mut self, stats: &crate::stats::StreamStats, fps: u32, now: Instant) {
+        stats.stream_fps.store(fps.into(), Ordering::Relaxed);
+        self.0 = Some(now + Duration::from_secs(20));
+    }
+
+    fn check(&mut self, ready: bool, now: Instant) -> Result<()> {
+        if ready {
+            self.0 = None;
+        }
+        ensure!(
+            self.0.is_none_or(|deadline| now < deadline),
+            "additional monitor produced no confirmed video"
+        );
+        Ok(())
     }
 }
 
 impl Screen {
+    fn clear_video(&mut self) {
+        self.worker = None;
+        #[cfg(target_os = "linux")]
+        {
+            self.zero_copy = None;
+        }
+        self.pipeline = None;
+        self.texture = None;
+        self.presenter = None;
+        self.frame = None;
+        self.image = None;
+    }
+
     fn start(
         &mut self,
         remote: &moq_net::broadcast::Consumer,
@@ -530,39 +753,42 @@ impl Screen {
         runtime: &Runtime,
         desktop: &Desktop,
     ) -> Result<()> {
-        self.worker = None;
-        self.pipeline = None;
-        self.texture = None;
-        self.presenter = None;
-        self.frame = None;
-        self.image = None;
+        self.clear_video();
         self.desktop = None;
         self.ready = false;
         self.error = None;
-        self.started = Instant::now();
         self.stats = Arc::default();
-        let native = cfg!(target_os = "macos")
-            && std::env::var("TELEPORT_MAC_GPU_VIDEO").as_deref() == Ok("1")
-            && !options.software_decoder
-            && !options.software_renderer
-            && desktop.dynamic_range == protocol::DynamicRange::Sdr;
-        let nv12 = supports_nv12(&self.canvas);
-        let (pipeline, source, image) = media::decoder_with_stats_presentation(
-            options.software_decoder,
-            self.stats.clone(),
-            media::VideoFormat {
-                codec: desktop.codec,
-                dynamic_range: desktop.dynamic_range,
-                chroma444: desktop.chroma_444,
-                ten_bit: desktop.ten_bit,
-            },
-            nv12,
-            native,
-        )?;
+        self.startup
+            .restart(&self.stats, desktop.fps, Instant::now());
+        let format = media::VideoFormat {
+            codec: desktop.codec,
+            dynamic_range: desktop.dynamic_range,
+            chroma444: desktop.chroma_444,
+            ten_bit: desktop.ten_bit,
+        };
+        let native = native_surface_enabled(options, format)?;
+        let nv12 =
+            desktop.dynamic_range == protocol::DynamicRange::Sdr && supports_nv12(&self.canvas);
+        let uploaded = || {
+            media::decoder_with_stats_presentation(
+                options.software_decoder,
+                self.stats.clone(),
+                format,
+                nv12,
+                native,
+            )
+        };
+        #[cfg(target_os = "linux")]
+        let (pipeline, source, image) = {
+            self.zero_copy = ZeroCopy::new(&self.canvas, options, nv12);
+            self.zero_copy.as_ref().map_or_else(uploaded, |presenter| {
+                media::decoder_with_gpu_frames(self.stats.clone(), format, &presenter.decoder)
+            })?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (pipeline, source, image) = uploaded()?;
         self.presenter = if native {
-            Some(crate::hdr_present::HdrPresenter::new_sdr(
-                self.canvas.window(),
-            )?)
+            sdr_presenter(self.canvas.window(), &pipeline)?
         } else if desktop.dynamic_range == protocol::DynamicRange::Hdr10 {
             Some(crate::hdr_present::HdrPresenter::new(self.canvas.window())?)
         } else {
@@ -594,22 +820,27 @@ impl Screen {
         self.dirty = true;
         Ok(())
     }
-    fn draw(&mut self, runtime: &Runtime, font: &mut SessionFonts<'_>) -> Result<()> {
+    fn draw(
+        &mut self,
+        runtime: &Runtime,
+        font: &mut SessionFonts<'_>,
+        theme: crate::appearance::Theme,
+    ) -> Result<()> {
         if let Some(worker) = &mut self.worker {
             check_network(worker, runtime)?;
         }
         if let Some(pipeline) = &self.pipeline {
             pipeline.error()?;
         }
-        if self.error.is_none() && !self.ready {
-            ensure!(
-                self.started.elapsed() < Duration::from_secs(20),
-                "additional monitor produced no confirmed video"
-            );
-        }
-        self.dirty |= self.chrome.update(self.pointer, self.buttons != 0);
+        self.dirty |= self.chrome.update(
+            self.canvas.window().size().0,
+            self.pointer,
+            self.buttons != 0,
+        );
         let frame = self.image.as_ref().and_then(|i| i.lock().unwrap().take());
+        let mut new_frame = false;
         if let Some(frame) = frame
+            && (frame.surface.is_none() || self.presenter.is_some())
             && self.desktop.as_ref().is_some_and(|d| {
                 video_generation_matches(d.video_start_group, frame.video_group)
                     && frame.width == d.width
@@ -622,25 +853,52 @@ impl Screen {
                     .load(std::sync::atomic::Ordering::Relaxed)
         {
             protocol::validate_video_size(frame.width, frame.height)?;
+            new_frame = true;
             self.size = (frame.width, frame.height);
-            self.ready = frame.surface.is_none() && frame.hdr.is_none();
+            self.ready = frame.surface.is_none() && frame.hdr.is_none() && frame.gpu.is_none();
+            if self.ready {
+                self.presenter = None;
+            }
+            #[cfg(target_os = "linux")]
+            if frame.gpu.is_none() {
+                self.zero_copy = None;
+            }
             self.frame = Some(frame);
             self.dirty = true;
         }
         if !self.dirty {
-            return Ok(());
+            return self
+                .startup
+                .check(self.ready || self.error.is_some(), Instant::now());
         }
         self.dirty = false;
         let window = self.canvas.window().size();
-        self.canvas
-            .set_logical_size(window.0.max(1), window.1.max(1))?;
+        let output = self.canvas.output_size().map_err(anyhow::Error::msg)?;
+        self.canvas.set_logical_size(0, 0)?;
         self.canvas
             .set_draw_color(sdl2::pixels::Color::RGB(12, 15, 20));
         self.canvas.clear();
-        let dest = self.chrome.rect(window, self.size);
+        let dest = self.chrome.video_rect(output, self.size);
+        #[cfg(target_os = "linux")]
+        if let Some(gpu) = self.frame.as_ref().and_then(|frame| frame.gpu.as_ref()) {
+            self.ready = ZeroCopy::draw_or_download(
+                &mut self.zero_copy,
+                &mut self.canvas,
+                gpu,
+                dest,
+                self.pipeline.as_ref().context("missing monitor decoder")?,
+            )?;
+            if !self.ready {
+                self.canvas
+                    .set_logical_size(window.0.max(1), window.1.max(1))?;
+                self.frame = None;
+                return self.startup.check(false, Instant::now());
+            }
+        }
         if let Some(frame) = &self.frame
             && frame.surface.is_none()
             && frame.hdr.is_none()
+            && frame.gpu.is_none()
         {
             validate_frame(frame)?;
             // Reuse a renderer-owned streaming texture. Explicit RAII destroys it
@@ -680,7 +938,14 @@ impl Screen {
                     ));
                 }
                 let texture = self.texture.as_ref().unwrap().0.as_ptr();
-                let result = if let Some(nv) = &frame.nv12 {
+                let result = if !new_frame
+                    && old_format == format as u32
+                    && width == frame.width as i32
+                    && height == frame.height as i32
+                {
+                    // The previous video is already uploaded on a UI-only redraw.
+                    0
+                } else if let Some(nv) = &frame.nv12 {
                     sdl2::sys::SDL_UpdateNVTexture(
                         texture,
                         std::ptr::null(),
@@ -714,76 +979,50 @@ impl Screen {
                 );
             }
         }
-        let reveal = Rect::new(
-            window.0.saturating_sub(160) as i32 / 2,
-            0,
-            window.0.min(160),
-            crate::fullscreen::REVEAL_HEIGHT,
-        );
+        self.canvas
+            .set_logical_size(window.0.max(1), window.1.max(1))?;
+        let reveal = reveal_rect(window.0);
+        let bar = crate::fullscreen::toolbar(window.0);
         if self.chrome.visible() {
-            self.canvas
-                .set_draw_color(sdl2::pixels::Color::RGB(21, 27, 38));
-            self.canvas
-                .fill_rect(Rect::new(0, 0, window.0, TOOLBAR_HEIGHT))
-                .map_err(anyhow::Error::msg)?;
+            crate::appearance::rounded(&mut self.canvas, bar, theme.background, 14)?;
             let creator = self.canvas.texture_creator();
             let mut cache = std::collections::HashMap::new();
-            session_text(
-                &mut self.canvas,
-                &creator,
-                font,
-                &mut cache,
-                &format!(
-                    "Local {} / Remote {} - Next",
-                    self.local + 1,
-                    self.remote + 1
-                ),
-                Rect::new(12, 12, 245, 32),
-                sdl2::pixels::Color::WHITE,
-            )?;
-            session_text(
-                &mut self.canvas,
-                &creator,
-                font,
-                &mut cache,
-                "Single display",
-                Rect::new(270, 12, 200, 32),
-                sdl2::pixels::Color::WHITE,
-            )?;
-            if let Some(error) = &self.error {
+            let title = format!(
+                "Local {} / Remote {} · Next",
+                self.local + 1,
+                self.remote + 1
+            );
+            for (x, width, label) in [(0, 245, title.as_str()), (245, 170, "Single display")] {
+                let rect = Rect::new(bar.x() + x, bar.y(), width, bar.height());
+                if self.pointer.is_some_and(|p| rect.contains_point(p)) {
+                    crate::appearance::rounded(&mut self.canvas, rect, theme.hover, 14)?;
+                }
                 session_text(
                     &mut self.canvas,
                     &creator,
                     font,
                     &mut cache,
-                    error,
-                    Rect::new(12, 48, window.0.saturating_sub(24), 26),
-                    sdl2::pixels::Color::RGB(255, 160, 160),
-                )?;
-            } else {
-                session_text(
-                    &mut self.canvas,
-                    &creator,
-                    font,
-                    &mut cache,
-                    "Ctrl+Alt+K: bind/release keyboard | Ctrl+Alt+Q: disconnect",
-                    Rect::new(12, 48, window.0.saturating_sub(24), 26),
-                    sdl2::pixels::Color::RGB(160, 223, 212),
+                    label,
+                    Rect::new(rect.x() + 14, bar.y() + 17, width - 20, 20),
+                    theme.ink,
                 )?;
             }
+            session_text(
+                &mut self.canvas,
+                &creator,
+                font,
+                &mut cache,
+                self.error.as_deref().unwrap_or("Ctrl+Alt+K · Bind keys"),
+                Rect::new(bar.x() + 429, bar.y() + 17, 196, 20),
+                theme.ink,
+            )?;
         } else {
-            self.canvas
-                .set_draw_color(sdl2::pixels::Color::RGB(71, 196, 172));
-            self.canvas.fill_rect(reveal).map_err(anyhow::Error::msg)?;
+            crate::appearance::rounded(&mut self.canvas, reveal, theme.accent, 2)?;
         }
         if let (Some(presenter), Some(frame)) = (&mut self.presenter, &self.frame) {
             let ui = Some(read_hdr_overlay(
                 &mut self.canvas,
-                if self.chrome.visible() {
-                    Rect::new(0, 0, window.0, TOOLBAR_HEIGHT)
-                } else {
-                    reveal
-                },
+                if self.chrome.visible() { bar } else { reveal },
                 window,
             )?);
             let overlays: Vec<_> = ui
@@ -798,7 +1037,19 @@ impl Screen {
                 .collect();
             self.canvas.present();
             let outcome = if let Some(surface) = &frame.surface {
-                presenter.present_surface(surface, dest, &overlays, window)?
+                match presenter.present_surface(surface, dest, &overlays, output) {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        fallback_from_metal(
+                            self.pipeline.as_ref().context("missing monitor decoder")?,
+                            error,
+                        )?;
+                        self.presenter = None;
+                        self.frame = None;
+                        self.ready = false;
+                        return self.startup.check(false, Instant::now());
+                    }
+                }
             } else {
                 let hdr = frame.hdr.as_ref().context("native planes missing")?;
                 presenter.present(
@@ -812,7 +1063,7 @@ impl Screen {
                     },
                     dest,
                     &overlays,
-                    window,
+                    output,
                 )?
             };
             self.ready = matches!(
@@ -823,7 +1074,8 @@ impl Screen {
         } else {
             self.canvas.present();
         }
-        Ok(())
+        self.startup
+            .check(self.ready || self.error.is_some(), Instant::now())
     }
 }
 
@@ -884,6 +1136,81 @@ fn validate_frame(frame: &media::Image) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auxiliary_restart_gets_a_fresh_deadline_and_decoder_rate() -> Result<()> {
+        let mut startup = Startup::default();
+        let stats = crate::stats::StreamStats::default();
+        let now = Instant::now();
+        startup.restart(&stats, 60, now);
+        startup.check(true, now)?;
+        let later = now + Duration::from_secs(30);
+        startup.check(false, later)?;
+        startup.restart(&stats, 180, later);
+        assert_eq!(stats.stream_fps.load(Ordering::Relaxed), 180);
+        startup.check(false, later)?;
+        let deadline = later + Duration::from_secs(20);
+        assert!(startup.check(false, deadline).is_err());
+        startup.check(true, deadline)?;
+        Ok(())
+    }
+
+    #[test]
+    fn auxiliary_scroll_flushes_to_its_monitor_before_modifier_release() -> Result<()> {
+        use crate::scroll::{Direction, Scroller, Target};
+        let start = Instant::now();
+        let mut wheel = Scroller::new(true, 1., Direction::Auto);
+        let mut queue = ScrollQueue::default();
+        let (sender, mut receiver) = mpsc::channel(8);
+        for ms in [0, 1] {
+            let batch = wheel.wheel(
+                (0, 0),
+                (0., 0.25),
+                false,
+                Target::Desktop(0.25, 0.5),
+                None,
+                start + Duration::from_millis(ms),
+            )?;
+            queue.send_scroll(&sender, 1, batch)?;
+        }
+        queue.send_scroll(
+            &sender,
+            1,
+            wheel.before_key(start + Duration::from_millis(2)),
+        )?;
+        send(
+            &sender,
+            Event::Key {
+                code: 29,
+                down: false,
+            },
+        )?;
+        queue.send_scroll(&sender, 1, wheel.reset())?;
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::MonitorMotion { index: 1, .. })
+        ));
+        for _ in 0..2 {
+            assert!(matches!(
+                receiver.try_recv(),
+                Ok(Event::ScrollSmooth {
+                    dy: 2.5,
+                    finish: false,
+                    ..
+                })
+            ));
+        }
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::Key { down: false, .. })
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::ScrollSmooth { finish: true, .. })
+        ));
+        Ok(())
+    }
+
     #[test]
     fn monitor_remapping_wraps_and_shared_tracks_remain_live() {
         assert_eq!(next_monitor(0, 2), Some(1));

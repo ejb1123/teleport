@@ -17,17 +17,20 @@
 #include <string.h>
 #ifdef __linux__
 #include "dmabuf_encode.h"
+#include <libavutil/hwcontext_vaapi.h>
 #endif
 
 typedef struct {
     AVCodecContext *ctx;
     AVPacket *packet;
     AVFrame *frame, *download, *converted, *dithered;
+    /* Borrowed from the frames above until the next receive. */
+    const AVFrame *decoded;
     struct SwsContext *sws, *sws_dithered;
     /* input_format: what tp_send_frame takes; upload_format: the encoder's
      * hardware frames' software format (VA-API and QSV take 4:4:4 packed). */
     enum AVPixelFormat hw_format, input_format, upload_format;
-    int encoder, hdr, output_format, width, height, fps, kbps;
+    int encoder, hdr, width, height, fps, kbps;
     int live_bitrate; /* encoder applies bitrate changes in place */
     /* Encoders opened for GPU input (NVENC on CUDA frames, VA-API on an
      * explicit render node): the DMA-BUF importer of dmabuf_encode.c. */
@@ -39,12 +42,29 @@ typedef struct {
     const uint8_t *data;
     int size, width, height, key;
     int64_t pts;
-    /* Output 3: a reference to the decoded CUDA or VA-API frame (no download). The
+    /* Output 3: a reference to the decoded hardware frame (no download). The
      * caller owns it and releases it with tp_gpu_frame_free. */
     AVFrame *gpu;
 } TpOutput;
 
 void tp_gpu_frame_free(AVFrame *frame) { av_frame_free(&frame); }
+
+/* AV_PIX_FMT_VIDEOTOOLBOX stores a CVPixelBufferRef in data[3]. The
+ * owning frame is kept alive through Metal command completion. Never
+ * hand an unrecognized colour space or siting to the BT.709 shader. */
+#ifdef __APPLE__
+void *tp_videotoolbox_image(const AVFrame *frame, int *width, int *height, int *cosited) {
+    if (!frame || frame->format != AV_PIX_FMT_VIDEOTOOLBOX ||
+        frame->color_range != AVCOL_RANGE_MPEG || frame->colorspace != AVCOL_SPC_BT709 ||
+        frame->color_primaries != AVCOL_PRI_BT709 || frame->color_trc != AVCOL_TRC_BT709 ||
+        (frame->chroma_location != AVCHROMA_LOC_LEFT && frame->chroma_location != AVCHROMA_LOC_CENTER))
+        return NULL;
+    *width = frame->width;
+    *height = frame->height;
+    *cosited = frame->chroma_location == AVCHROMA_LOC_LEFT;
+    return frame->data[3];
+}
+#endif
 
 void tp_codec_free(TpCodec *codec) {
     if (!codec) return;
@@ -160,16 +180,20 @@ int tp_codec_available(int encoder, const char *name) {
  * ten_bit (encoders, H.265/AV1 SDR): take P010 and encode Main 10 with
  * BT.709 tags, as HDR does with BT.2020/PQ.
  * output: 0 RGB24,
- * 1 NV12, 2 P010, 3 GPU frame reference (CUDA or VA-API, no download).
+ * 1 NV12, 2 P010, 3 GPU frame reference (CUDA, VA-API or VideoToolbox).
  * gpu_input (NVENC, VA-API encoders): also accept DMA-BUF frames
- * (tp_send_dmabuf); NVENC then takes CUDA frames and VA-API opens the first
- * render node with a VA driver, as FFmpeg's default does.
+ * (tp_send_dmabuf); NVENC then takes CUDA frames. VA-API encoders use
+ * "codec_vaapi@/dev/dri/renderDN" to import on the chosen render node.
  * preset (encoders): 0 lowest latency (the historical settings), 1 balanced,
  * 2 quality; see apply_preset.
  * refresh: intra-refresh period in frames (0: off; see intra_refresh_options). */
-TpCodec *tp_codec_open(int encoder, const char *name, int codec_id, int hdr, int chroma444, int ten_bit,
+static TpCodec *open_codec(int encoder, const char *name, int codec_id, int hdr, int chroma444, int ten_bit,
                        int width, int height, int fps, int kbps, int output, int gop,
-                       int gpu_input, int preset, int refresh, int *error) {
+                       int gpu_input, int preset, int refresh, const char *va_node, int try_vdenc, int *error) {
+#ifndef __linux__
+    (void)try_vdenc;
+#endif
+    int vdenc = 0;
     int result = AVERROR(ENOMEM);
     AVDictionary *opts = NULL;
     int hevc = codec_id == 1, av1 = codec_id == 2;
@@ -191,7 +215,7 @@ TpCodec *tp_codec_open(int encoder, const char *name, int codec_id, int hdr, int
     codec->dithered = av_frame_alloc();
     if (!codec->ctx || !codec->packet || !codec->frame || !codec->download || !codec->converted
         || !codec->dithered) goto fail;
-    codec->encoder = encoder; codec->hdr = hdr; codec->output_format = output;
+    codec->encoder = encoder; codec->hdr = hdr;
     codec->width = width; codec->height = height; codec->fps = fps; codec->kbps = kbps;
     codec->live_bitrate = encoder && (strstr(name, "nvenc") || !strcmp(name, "libx264"));
     codec->hw_format = AV_PIX_FMT_NONE;
@@ -270,17 +294,15 @@ TpCodec *tp_codec_open(int encoder, const char *name, int codec_id, int hdr, int
             }
         } else if (strstr(name, "vaapi") || strstr(name, "qsv")) {
             enum AVHWDeviceType type = strstr(name, "vaapi") ? AV_HWDEVICE_TYPE_VAAPI : AV_HWDEVICE_TYPE_QSV;
-            if (type == AV_HWDEVICE_TYPE_VAAPI && gpu_input) {
-                /* A known node, so DMA-BUF formats are queried on the same GPU. */
+            if (type == AV_HWDEVICE_TYPE_VAAPI && va_node) {
+                /* Query DMA-BUF modifiers on the exact device that encodes. */
+                if (!*va_node || strlen(va_node) >= sizeof codec->node) { result = AVERROR(EINVAL); goto fail; }
+                strcpy(codec->node, va_node);
+            } else if (type == AV_HWDEVICE_TYPE_VAAPI && gpu_input) {
                 result = AVERROR(ENODEV);
-                for (int minor = 128; minor < 144 && result < 0; minor++) {
-                    snprintf(codec->node, sizeof codec->node, "/dev/dri/renderD%d", minor);
-                    result = av_hwdevice_ctx_create(&ctx->hw_device_ctx, type, codec->node, NULL, 0);
-                }
-                if (result < 0) codec->node[0] = '\0';
-            } else {
-                result = av_hwdevice_ctx_create(&ctx->hw_device_ctx, type, NULL, NULL, 0);
+                goto fail;
             }
+            result = av_hwdevice_ctx_create(&ctx->hw_device_ctx, type, va_node, NULL, 0);
             if (result < 0) goto fail;
             codec->hw_format = type == AV_HWDEVICE_TYPE_VAAPI ? AV_PIX_FMT_VAAPI : AV_PIX_FMT_QSV;
             ctx->pix_fmt = codec->hw_format;
@@ -294,8 +316,31 @@ TpCodec *tp_codec_open(int encoder, const char *name, int codec_id, int hdr, int
             frames->width = width; frames->height = height; frames->initial_pool_size = 12;
             result = av_hwframe_ctx_init(ctx->hw_frames_ctx);
             if (result < 0) goto fail;
-            if (type == AV_HWDEVICE_TYPE_VAAPI)
+            if (type == AV_HWDEVICE_TYPE_VAAPI) {
                 av_dict_set(&opts, "rc_mode", "CBR", 0);
+#ifdef __linux__
+                AVHWDeviceContext *device = (void *)ctx->hw_device_ctx->data;
+                AVVAAPIDeviceContext *va = device->hwctx;
+                const char *vendor = vaQueryVendorString(va->display);
+                /* Intel's fixed-function VDEnc avoids the legacy encoder's
+                 * render work. Keep the requested slice count and CBR limits. */
+                if (try_vdenc && !av1 && !chroma444 && !depth10 && vendor && strstr(vendor, "Intel iHD")) {
+                    vdenc = 1;
+                    av_dict_set(&opts, "low_power", "1", 0);
+                    if (!preset) ctx->compression_level = 7;
+                }
+                /* Respect each AMD VCN generation's reported slice limit.
+                 * Preserve the requested count if the driver gives no limit. */
+                if (!av1 && !chroma444 && vendor && (strstr(vendor, "AMD") || strstr(vendor, "radeonsi"))) {
+                    VAProfile profile = hevc ? (depth10 ? VAProfileHEVCMain10 : VAProfileHEVCMain)
+                                             : VAProfileH264High;
+                    VAConfigAttrib limit = {.type = VAConfigAttribEncMaxSlices};
+                    if (vaGetConfigAttributes(va->display, profile, VAEntrypointEncSlice, &limit, 1)
+                            == VA_STATUS_SUCCESS && limit.value > 0 && limit.value < (unsigned)ctx->slices)
+                        ctx->slices = (int)limit.value;
+                }
+#endif
+            }
             av_dict_set(&opts, "async_depth", "1", 0);
             if (type == AV_HWDEVICE_TYPE_QSV) {
                 av_dict_set(&opts, "look_ahead", "0", 0);
@@ -325,6 +370,10 @@ TpCodec *tp_codec_open(int encoder, const char *name, int codec_id, int hdr, int
         result = av_hwdevice_ctx_create(&codec->ctx->hw_device_ctx, type, device, NULL, 0);
         if (result < 0) goto fail;
         codec->ctx->get_format = choose_hw;
+        /* Without this QSV buffers three frames, so the low-delay probe
+         * finishes before the first frame is returned. */
+        if (type == AV_HWDEVICE_TYPE_QSV)
+            av_dict_set(&opts, "async_depth", "1", 0);
         /* GPU presentation holds the newest frame until it is drawn. */
         if (output == 3) codec->ctx->extra_hw_frames = 3;
     }
@@ -333,6 +382,13 @@ TpCodec *tp_codec_open(int encoder, const char *name, int codec_id, int hdr, int
     if (encoder) intra_refresh_options(codec->ctx, name, refresh, &opts);
     result = avcodec_open2(codec->ctx, implementation, &opts);
     av_dict_free(&opts);
+    if (result < 0 && vdenc) {
+        /* Older GPUs and systems without HuC firmware can lack VDEnc CBR.
+         * Retry once with a fresh context and the regular VA-API entrypoint. */
+        tp_codec_free(codec);
+        return open_codec(encoder, name, codec_id, hdr, chroma444, ten_bit, width, height,
+                          fps, kbps, output, gop, gpu_input, preset, refresh, va_node, 0, error);
+    }
     if (result < 0) goto fail;
     *error = 0;
     return codec;
@@ -341,6 +397,26 @@ fail:
     tp_codec_free(codec);
     *error = result;
     return NULL;
+}
+
+TpCodec *tp_codec_open(int encoder, const char *name, int codec_id, int hdr, int chroma444, int ten_bit,
+                       int width, int height, int fps, int kbps, int output, int gop,
+                       int gpu_input, int preset, int refresh, int *error) {
+    const char *va_node = encoder ? strchr(name, '@') : NULL;
+    char base[32];
+    if (va_node) {
+        size_t length = (size_t)(va_node - name);
+        if (length >= sizeof base || length < 6 || memcmp(va_node - 6, "_vaapi", 6)) {
+            *error = AVERROR(EINVAL);
+            return NULL;
+        }
+        memcpy(base, name, length);
+        base[length] = '\0';
+        name = base;
+        va_node++;
+    }
+    return open_codec(encoder, name, codec_id, hdr, chroma444, ten_bit, width, height,
+                      fps, kbps, output, gop, gpu_input, preset, refresh, va_node, 1, error);
 }
 
 int tp_send_packet(TpCodec *codec, const uint8_t *data, int size, int64_t pts) {
@@ -448,7 +524,27 @@ static void dither_p010(const AVFrame *p010, AVFrame *nv12) {
     }
 }
 
-int tp_receive_frame(TpCodec *codec, TpOutput *output) {
+/* Copy directly from FFmpeg's (possibly padded) planes into Rust's final
+ * packed buffer. No temporary AVPacket or intermediate full-frame copy. */
+int tp_copy_frame(const TpCodec *codec, uint8_t *data, int size) {
+    const AVFrame *frame = codec->decoded;
+    if (!frame || !data || size <= 0) return AVERROR(EINVAL);
+    return av_image_copy_to_buffer(data, size, (const uint8_t *const *)frame->data,
+        frame->linesize, frame->format, frame->width, frame->height, 1);
+}
+
+static int cpu_output(TpCodec *codec, TpOutput *output, const AVFrame *frame, int64_t pts) {
+    int size = av_image_get_buffer_size(frame->format, frame->width, frame->height, 1);
+    if (size < 0) return size;
+    codec->decoded = frame;
+    *output = (TpOutput){.size = size, .width = frame->width, .height = frame->height, .pts = pts};
+    return 1;
+}
+
+/* Presentation may switch from GPU interop to CPU upload while keeping
+ * the same compressed stream, hardware decoder and reference frames. */
+int tp_receive_frame(TpCodec *codec, TpOutput *output, int output_format) {
+    codec->decoded = NULL;
     av_frame_unref(codec->frame);
     int result = avcodec_receive_frame(codec->ctx, codec->frame);
     if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) return 0;
@@ -456,8 +552,10 @@ int tp_receive_frame(TpCodec *codec, TpOutput *output) {
     AVFrame *frame = codec->frame;
     if (!dimensions(frame->width, frame->height)) return AVERROR(EINVAL);
     int64_t pts = frame->pts;
-    if (codec->output_format == 3) {
-        if (frame->format != AV_PIX_FMT_CUDA && frame->format != AV_PIX_FMT_VAAPI) return AVERROR(EINVAL);
+    if (output_format == 3) {
+        if (frame->format != AV_PIX_FMT_CUDA && frame->format != AV_PIX_FMT_VAAPI &&
+            frame->format != AV_PIX_FMT_VIDEOTOOLBOX && frame->format != AV_PIX_FMT_D3D11)
+            return AVERROR(EINVAL);
         AVFrame *reference = av_frame_clone(frame);
         if (!reference) return AVERROR(ENOMEM);
         *output = (TpOutput){.width = frame->width, .height = frame->height, .pts = pts, .gpu = reference};
@@ -476,8 +574,12 @@ int tp_receive_frame(TpCodec *codec, TpOutput *output) {
     if (!description) return AVERROR(EINVAL);
     if (codec->hdr && (description->comp[0].depth < 10 || frame->color_primaries != AVCOL_PRI_BT2020
         || frame->color_trc != AVCOL_TRC_SMPTE2084 || frame->colorspace != AVCOL_SPC_BT2020_NCL)) return AVERROR(EINVAL);
-    enum AVPixelFormat target = codec->output_format == 2 ? AV_PIX_FMT_P010LE
-        : codec->output_format == 1 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_RGB24;
+    enum AVPixelFormat target = output_format == 2 ? AV_PIX_FMT_P010LE
+        : output_format == 1 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_RGB24;
+    /* Hardware downloads are commonly already in the requested format. */
+    if (frame->format == target && frame->color_range != AVCOL_RANGE_JPEG &&
+        frame->colorspace == (codec->hdr ? AVCOL_SPC_BT2020_NCL : AVCOL_SPC_BT709))
+        return cpu_output(codec, output, frame, pts);
     /* 10-bit SDR shown at 8 bits: through P010 and an ordered dither. */
     int dither = !codec->hdr && description->comp[0].depth > 8 && target != AV_PIX_FMT_P010LE;
     enum AVPixelFormat final_target = target;
@@ -506,7 +608,6 @@ int tp_receive_frame(TpCodec *codec, TpOutput *output) {
         if (result < 0) return result;
         dither_p010(codec->converted, codec->dithered);
         done = codec->dithered;
-        target = AV_PIX_FMT_NV12;
         if (final_target == AV_PIX_FMT_RGB24) {
             av_frame_unref(codec->converted);
             codec->converted->format = AV_PIX_FMT_RGB24;
@@ -522,19 +623,9 @@ int tp_receive_frame(TpCodec *codec, TpOutput *output) {
                 0, frame->height, codec->converted->data, codec->converted->linesize);
             if (result != frame->height) return AVERROR(EINVAL);
             done = codec->converted;
-            target = AV_PIX_FMT_RGB24;
         }
     }
-    int size = av_image_get_buffer_size(target, frame->width, frame->height, 1);
-    av_packet_unref(codec->packet);
-    result = av_new_packet(codec->packet, size);
-    if (result < 0) return result;
-    result = av_image_copy_to_buffer(codec->packet->data, size,
-        (const uint8_t *const *)done->data, done->linesize, target, frame->width, frame->height, 1);
-    if (result < 0) return result;
-    *output = (TpOutput){.data = codec->packet->data, .size = size,
-        .width = frame->width, .height = frame->height, .pts = pts};
-    return 1;
+    return cpu_output(codec, output, done, pts);
 }
 
 void tp_codec_flush(TpCodec *codec) { avcodec_flush_buffers(codec->ctx); }

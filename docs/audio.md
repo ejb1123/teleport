@@ -2,36 +2,83 @@
 
 ## Desktop audio
 
-Off by default. Start the host with `--audio-source YOUR_OUTPUT.monitor`
+Desktop audio is off by default. On Linux, start the host with `--audio-source YOUR_OUTPUT.monitor`
 (`pactl list short sources` lists them; only `.monitor` names are accepted,
-never a microphone). The host sends 10 ms Opus packets, one per MoQ group;
-the client times them by sequence number with an adaptive playout delay and
-conceals missing ones (docs/review-2026-10.md, M8). **Audio** in the session
+never a microphone). By default the host sends 10 ms stereo Opus packets,
+one per MoQ group. The client times them by sequence number with an adaptive
+playout delay and conceals missing ones (docs/review-2026-10.md, M8). **Audio** in the session
 toolbar or `--mute` mutes playback.
 
-### Quality (G21)
+### Windows and macOS direct hosts
+
+Add `--audio` to the [direct host command](../README.md#direct-host-preview)
+to share system playback, including notifications, with the authenticated
+viewer. Windows uses WASAPI loopback on the default multimedia output.
+macOS 13 or later uses ScreenCaptureKit and requires Screen & System Audio
+Recording permission. Allow access and reconnect if the first attempt
+times out. Neither host opens a microphone for desktop audio.
+
+Direct hosts send 48 kHz stereo Opus at 128 kbit/s in 10 ms packets.
+To check playback, play a test tone in another application on the host
+and listen on the viewer. Disconnect, restart the host without `--audio`
+and verify the viewer no longer hears the tone.
+
+### Linux host quality (G21)
 
 | Option | Host (default for clients) | Client (this session) |
 | --- | --- | --- |
 | Opus bitrate | `--audio-bitrate 64\|96\|128\|192\|256\|510` (128) | `--audio-bitrate`, launcher **Audio:** |
 | Uncompressed | `--audio-format pcm` (opus) | `--audio-format pcm`, launcher **Audio: PCM** |
+| Speaker layout | `--audio-channels 2\|6\|8` (2) | `--audio-channels` |
 
-PCM is 48 kHz stereo S16LE, about 1.5 Mbit/s: one 10 ms frame of 1920 bytes
-per MoQ group on the host's `pcm` track. It uses the same sequence-timed
-playout as Opus, but a lost or late frame becomes silence (Opus conceals
-it), so use it only on fast, clean links. F8 shows the session's audio.
-Clients from before these options, and these clients with older hosts, get
-Opus at 128 kbit/s (older clients: at the host's bitrate).
+F8 shows the negotiated audio format. The Opus bitrate applies to the
+whole stream. PCM carries uncompressed 48 kHz interleaved S16LE samples,
+with one 10 ms frame per MoQ group. A late or missing PCM packet becomes
+silence, so PCM works best on clean links.
 
-Measured (`pcm_and_opus_end_to_end_latency`, tests/audio_latency.rs, two
-interleaved runs): clean link Opus 66.6–74.6 ms, PCM 64.5–71.1 ms, no
-dropouts; 10 ms delay and 2% loss Opus 78.1–85.8 ms with no dropouts, PCM
-79.1–81.4 ms with 11–22 dropouts in 12 s.
+| Layout | `--audio-channels` values | PCM bytes per 10 ms | PCM payload rate |
+| --- | --- | ---: | ---: |
+| Stereo | `2` or `stereo` | 1,920 | 1.536 Mbps |
+| 5.1 | `6` or `5.1` | 5,760 | 4.608 Mbps |
+| 7.1 | `8` or `7.1` | 7,680 | 6.144 Mbps |
 
-Stereo only. Surround (5.1) is not built: the host would capture a 5.1
-sink, raw Opus packets need multistream caps (stream and coupled counts,
-channel mapping) on both ends, and the client's output must be 5.1 as well.
-PCM 5.1 would be 4.6 Mbit/s.
+### Surround playback
+
+Select a host output monitor and client speaker configuration that match
+the content. For a 5.1 monitor, add `--audio-channels 6` to the client
+command. To set the default for compatible clients, use the same option
+on the host. A stereo source has no independent rear channels. The local
+audio system may downmix playback if the output device has fewer speakers.
+
+The first client chooses the session layout. For surround, the host
+captures the monitor once and publishes both the requested stream and
+a stereo downmix. Later native clients can select `--audio-channels 2`
+to hear the downmix. A viewer requesting a different surround layout gets
+the existing layout. Web and older clients keep using the stereo `opus`
+or `pcm` tracks. Older hosts without surround support always use stereo.
+
+Native surround uses the `opus-surround` or `pcm-surround` track.
+Opus uses channel mapping family 1. PCM channel order is front left,
+front right, center, LFE, rear left, rear right, then side left and side
+right for 7.1. The microphone remains mono.
+
+### Measurements and tests
+
+The stereo test `pcm_and_opus_end_to_end_latency` in
+`tests/audio_latency.rs` measured 66.6–74.6 ms for Opus and 64.5–71.1 ms
+for PCM over a clean link, with no dropouts in two interleaved runs.
+With 10 ms delay and 2% loss, Opus measured 78.1–85.8 ms with no dropouts
+and PCM measured 79.1–81.4 ms with 11–22 dropouts in 12 seconds.
+
+The test below uses a generated audio source and checks playback through
+MoQ and GStreamer for both surround formats and the stereo downmix.
+It checks sample rate, channel count, speaker mask and frame size.
+Physical speaker routing and surround latency need a listening test on
+the intended output device.
+
+```sh
+nix develop --command cargo test --locked --bin teleport surround_and_legacy_stereo_round_trip_from_one_capture -- --ignored
+```
 
 ## Microphone (G20)
 

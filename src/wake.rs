@@ -202,7 +202,29 @@ pub struct Interface {
     pub loopback: bool,
 }
 
+/// Every IPv4 interface address of this machine (`GetAdaptersAddresses`).
+#[cfg(windows)]
+pub fn interfaces() -> Vec<Interface> {
+    crate::windows::interface_addresses()
+        .into_iter()
+        .filter_map(|interface| match interface.address {
+            std::net::IpAddr::V4(address) => Some(Interface {
+                name: interface.name,
+                network: Ipv4Net {
+                    address,
+                    prefix: interface.prefix.min(32),
+                },
+                up: interface.up,
+                broadcast: interface.broadcast,
+                loopback: interface.loopback,
+            }),
+            std::net::IpAddr::V6(_) => None,
+        })
+        .collect()
+}
+
 /// Every IPv4 interface address of this machine (`getifaddrs`).
+#[cfg(not(windows))]
 pub fn interfaces() -> Vec<Interface> {
     let mut list = Vec::new();
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();

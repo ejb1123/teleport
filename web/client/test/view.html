@@ -2,8 +2,25 @@
 <meta charset="utf-8">
 <title>@teleport/web end-to-end check</title>
 <canvas id="screen" width="16" height="16"></canvas>
+<button id="control">Enable control</button>
+<button id="audio">Play host audio</button>
+<button id="keyboard">Keyboard</button>
 <script type="module">
   import { openSession } from "/dist/teleport-web.js";
+  window.connect = async redeemUrl => {
+    const errors = [];
+    window.errors = errors;
+    const session = await openSession(document.querySelector("canvas"), {
+      redeemUrl, onAudioError: e => errors.push(String(e)),
+      onState: (state, detail) => { if (state === "error") errors.push(detail); }
+    });
+    window.session = session;
+    document.querySelector("#control").onclick = () => {
+      try { session.setInputEnabled(true); } catch (e) { errors.push(String(e)); }
+    };
+    document.querySelector("#audio").onclick = () => session.setAudioEnabled(true).catch(e => errors.push(String(e)));
+    document.querySelector("#keyboard").onclick = () => session.showKeyboard();
+  };
   // Open a session from `redeemUrl`, wait for `want` decoded frames (or an
   // error, or `ms`), then report frames, states and how many distinct
   // colours the canvas shows.

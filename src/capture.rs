@@ -9,7 +9,7 @@ use ashpd::desktop::{
     screencast::{CursorMode, Screencast, SourceType},
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
     os::fd::{AsRawFd, OwnedFd},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -42,19 +42,39 @@ fn test_pattern(monitor: usize) -> String {
         .unwrap_or_else(|| if monitor == 0 { "ball" } else { "smpte" }.into())
 }
 
+/// Supplied only by the isolated GPU loopback benchmark.
+#[cfg(test)]
+pub struct TestGpuSource {
+    pub pipeline: String,
+    pub size: (u32, u32),
+}
+
+#[cfg(test)]
+pub static TEST_GPU_SOURCE: std::sync::Mutex<Option<TestGpuSource>> = std::sync::Mutex::new(None);
+
 pub struct Capture {
+    /// Active monitor's input coordinate space, in portal logical units.
     pub width: u32,
     pub height: u32,
     pub name: &'static str,
+    /// Video pixel dimensions, falling back to logical size until source caps arrive.
     pub monitors: Vec<Monitor>,
+    /// Saved once a physical screencast has reported its pixel dimensions.
+    logical_sizes: BTreeMap<usize, (u32, u32)>,
     pub active_monitor: usize,
     backend: Backend,
     keys: BTreeSet<u16>,
     buttons: BTreeSet<u8>,
     /// X11: smooth scroll pixels not yet a whole wheel notch.
     scroll_notches: crate::scroll::Notches,
+    /// The portal has received smooth deltas without a matching axis stop.
+    scrolling: bool,
+    #[cfg(test)]
+    fail_injection: bool,
     /// Virtual gamepads for this session (no-ops on the test backend).
     gamepads: crate::gamepad::Gamepads,
+    /// Opt-in virtual tablet owned by the current keyboard/mouse holder.
+    pen: Option<crate::pen::Tablet>,
     /// How this capture was opened, so a lost portal session can be recreated.
     source: String,
     restore_token_path: Option<std::path::PathBuf>,
@@ -128,6 +148,10 @@ fn monitor_failure(error: &anyhow::Error) -> MonitorFailure {
         Some(ashpd::Error::Response(ResponseError::Other)) => MonitorFailure::PortalError,
         _ => MonitorFailure::Other,
     }
+}
+
+pub fn portal_cancelled(error: &anyhow::Error) -> bool {
+    monitor_failure(error) == MonitorFailure::Cancelled
 }
 
 /// An open RemoteDesktop + ScreenCast portal session.
@@ -281,7 +305,8 @@ async fn start_portal(
                     "Virtual display".into()
                 } else {
                     stream
-                        .id()
+                        .mapping_id()
+                        .or_else(|| stream.id())
                         .map(str::to_owned)
                         .unwrap_or_else(|| format!("Monitor {}", id + 1))
                 },
@@ -400,6 +425,7 @@ async fn resize_output(output: &mut VirtualOutput, size: Size) {
 }
 
 enum Backend {
+    Window(crate::window_share::WindowShare),
     Portal {
         proxy: RemoteDesktop<'static>,
         session: Session<'static, RemoteDesktop<'static>>,
@@ -427,6 +453,69 @@ pub struct MonitorSource {
 }
 
 impl Capture {
+    fn input_size(&self, index: usize) -> Result<(u32, u32)> {
+        let monitor = self
+            .monitors
+            .get(index)
+            .context("monitor index is out of range")?;
+        Ok(self
+            .logical_sizes
+            .get(&index)
+            .copied()
+            .unwrap_or((monitor.width, monitor.height)))
+    }
+
+    /// A scaled desktop's portal size describes pointer input, not video.
+    /// Use the PipeWire source pad before any conversion or encoder scaling.
+    /// Reopening a portal creates a fresh Capture and invalidates these sizes.
+    pub fn learn_video_size(&mut self, index: usize, pipeline: &crate::media::Pipeline) -> bool {
+        use gstreamer::prelude::*;
+        if !self.is_portal()
+            || self.logical_sizes.contains_key(&index)
+            || self.monitors.get(index).is_none_or(|m| m.virtual_display)
+        {
+            return false;
+        }
+        let Some(caps) = pipeline
+            .0
+            .by_name(&crate::pw_cursor::source_name(index))
+            .and_then(|source| source.static_pad("src"))
+            .and_then(|pad| pad.current_caps())
+        else {
+            return false;
+        };
+        self.record_video_size(index, &caps)
+    }
+
+    fn record_video_size(&mut self, index: usize, caps: &gstreamer::CapsRef) -> bool {
+        let Some((width, height)) = caps.structure(0).and_then(|s| {
+            Some((
+                u32::try_from(s.get::<i32>("width").ok()?).ok()?,
+                u32::try_from(s.get::<i32>("height").ok()?).ok()?,
+            ))
+        }) else {
+            return false;
+        };
+        if crate::protocol::validate_video_size(width, height).is_err() {
+            return false;
+        }
+        let monitor = &mut self.monitors[index];
+        let logical = (monitor.width, monitor.height);
+        self.logical_sizes.entry(index).or_insert(logical);
+        if logical == (width, height) {
+            return false;
+        }
+        tracing::info!(
+            index,
+            ?logical,
+            width,
+            height,
+            "using PipeWire pixel dimensions for video"
+        );
+        (monitor.width, monitor.height) = (width, height);
+        true
+    }
+
     pub async fn monitor_source(
         &self,
         index: usize,
@@ -438,6 +527,7 @@ impl Capture {
             .context("monitor index is out of range")?;
         let mut fd = None;
         let mut pipeline = match &self.backend {
+            Backend::Window(_) => anyhow::bail!("window sharing has no additional streams"),
             Backend::Test => format!("videotestsrc is-live=true pattern={}", test_pattern(index)),
             Backend::Kms { outputs } => {
                 ensure!(
@@ -487,12 +577,9 @@ impl Capture {
 
     pub async fn monitor_motion(&self, index: usize, x: f64, y: f64) -> Result<()> {
         Event::MonitorMotion { index, x, y }.validate()?;
-        let monitor = self
-            .monitors
-            .get(index)
-            .context("monitor index is out of range")?;
-        let x = x * (monitor.width - 1) as f64;
-        let y = y * (monitor.height - 1) as f64;
+        let (width, height) = self.input_size(index)?;
+        let x = x * (width - 1) as f64;
+        let y = y * (height - 1) as f64;
         match &self.backend {
             Backend::Portal { .. } => {
                 let (proxy, session, node) = self
@@ -520,7 +607,7 @@ impl Capture {
                     )?
                     .check()?;
             }
-            Backend::Test | Backend::Kms { .. } => (),
+            Backend::Test | Backend::Window(_) | Backend::Kms { .. } => (),
         }
         Ok(())
     }
@@ -584,6 +671,7 @@ impl Capture {
             width: 1280,
             height: 720,
             name: "test",
+            logical_sizes: BTreeMap::new(),
             monitors: vec![
                 Monitor {
                     id: 0,
@@ -616,7 +704,11 @@ impl Capture {
             keys: BTreeSet::new(),
             buttons: BTreeSet::new(),
             scroll_notches: Default::default(),
+            scrolling: false,
+            #[cfg(test)]
+            fail_injection: false,
             gamepads: crate::gamepad::Gamepads::new(false),
+            pen: None,
             virtual_mode,
             virtual_available: false,
             privacy,
@@ -635,7 +727,47 @@ impl Capture {
             value => value,
         };
         match source {
-            "test" => ensure!(!privacy, "privacy mode needs a desktop portal"),
+            "test" => {
+                ensure!(!privacy, "privacy mode needs a desktop portal");
+                #[cfg(test)]
+                if let Some(source) = TEST_GPU_SOURCE.lock().unwrap().as_ref() {
+                    let (width, height) = source.size;
+                    (result.width, result.height) = (width, height);
+                    (result.monitors[0].width, result.monitors[0].height) = (width, height);
+                }
+            }
+            "window" => {
+                ensure!(
+                    !privacy
+                        && monitor == 0
+                        && restore_token_path.is_none()
+                        && virtual_mode != VirtualDisplay::Always,
+                    "window sharing requires a fresh selection and no other display"
+                );
+                register_portal_app().await;
+                let (window, (width, height)) = crate::window_share::WindowShare::open().await?;
+                result.closed_watch =
+                    watch_portal_closed(&window.session, result.portal_closed.clone()).await;
+                if result.closed_watch.is_none() {
+                    let _ = window.session.close().await;
+                    anyhow::bail!("could not monitor window sharing permission");
+                }
+                result.name = "Shared window (view only)";
+                result.monitors = vec![Monitor {
+                    id: 0,
+                    name: "Shared window".into(),
+                    width,
+                    height,
+                    refresh_mhz: 0,
+                    virtual_display: false,
+                }];
+                result.virtual_mode = VirtualDisplay::Never;
+                result.backend = Backend::Window(window);
+                (result.width, result.height) = (width, height);
+                // Keep the original authorized PipeWire socket. There is
+                // no monitor to select and no input device to initialize.
+                return Ok(result);
+            }
             "portal" => {
                 register_portal_app().await;
                 let virtual_available = Screencast::new()
@@ -756,7 +888,7 @@ impl Capture {
         }
         result.gamepads = crate::gamepad::Gamepads::new(!matches!(
             result.backend,
-            Backend::Test | Backend::Kms { .. }
+            Backend::Test | Backend::Window(_) | Backend::Kms { .. }
         ));
         if let Err(error) = result.select_monitor(monitor).await {
             // Never leave a portal session (and a virtual output) behind.
@@ -768,12 +900,27 @@ impl Capture {
 
     /// Switching updates capture and input coordinates; callers must rebuild the video pipeline.
     pub async fn select_monitor(&mut self, index: usize) -> Result<()> {
-        let monitor = self
-            .monitors
-            .get(index)
-            .context("monitor index is out of range")?;
-        let (width, height) = (monitor.width, monitor.height);
+        let (width, height) = self.input_size(index)?;
         self.release_all().await;
+        self.refresh_source(index).await?;
+        self.active_monitor = index;
+        self.width = width;
+        self.height = height;
+        Ok(())
+    }
+
+    /// Restart video on the current monitor without interrupting held input.
+    pub async fn refresh_monitor(&mut self) -> Result<()> {
+        self.refresh_source(self.active_monitor).await
+    }
+
+    async fn refresh_source(&mut self, index: usize) -> Result<()> {
+        if self.window_only() {
+            ensure!(index == 0 && !self.is_lost(), "shared window unavailable");
+            if let Backend::Window(window) = &mut self.backend {
+                return window.refresh().await;
+            }
+        }
         // A new GStreamer pipeline creates a new PipeWire core. Obtain a fresh
         // authorized socket rather than replaying the core handshake on a socket
         // whose previous core has already disconnected.
@@ -786,13 +933,16 @@ impl Capture {
                 *fd = remote;
             }
         }
-        self.active_monitor = index;
-        self.width = width;
-        self.height = height;
         Ok(())
     }
 
     pub fn pipeline_source(&self) -> String {
+        #[cfg(test)]
+        if matches!(self.backend, Backend::Test)
+            && let Some(source) = TEST_GPU_SOURCE.lock().unwrap().as_ref()
+        {
+            return source.pipeline.clone();
+        }
         match &self.backend {
             Backend::Test => format!(
                 "videotestsrc is-live=true pattern={}",
@@ -802,6 +952,12 @@ impl Capture {
                 let (output, format) = &outputs[self.active_monitor];
                 crate::kms::description(output, format)
             }
+            Backend::Window(window) => format!(
+                "pipewiresrc name={} fd={} path={} do-timestamp=true keepalive-time={KEEPALIVE_MS} ! {PIPEWIRE_SYSTEM_MEMORY}",
+                crate::pw_cursor::source_name(0),
+                window.fd.as_raw_fd(),
+                window.node
+            ),
             Backend::Portal { fd, .. } => format!(
                 "pipewiresrc name={} fd={} path={} do-timestamp=true keepalive-time={KEEPALIVE_MS} ! {PIPEWIRE_SYSTEM_MEMORY}",
                 crate::pw_cursor::source_name(self.active_monitor),
@@ -841,6 +997,8 @@ impl Capture {
     }
 
     async fn key(&self, code: u16, down: bool) -> Result<()> {
+        #[cfg(test)]
+        ensure!(!self.fail_injection, "simulated key injection failure");
         match &self.backend {
             Backend::Portal { proxy, session, .. } => {
                 proxy
@@ -866,12 +1024,14 @@ impl Capture {
                     )?
                     .check()?;
             }
-            Backend::Test | Backend::Kms { .. } => (),
+            Backend::Test | Backend::Window(_) | Backend::Kms { .. } => (),
         }
         Ok(())
     }
 
     async fn button(&self, button: u8, down: bool) -> Result<()> {
+        #[cfg(test)]
+        ensure!(!self.fail_injection, "simulated button injection failure");
         match &self.backend {
             Backend::Portal { proxy, session, .. } => {
                 let code = evdev_button(button).context("unsupported button")?;
@@ -898,7 +1058,7 @@ impl Capture {
                     )?
                     .check()?;
             }
-            Backend::Test | Backend::Kms { .. } => (),
+            Backend::Test | Backend::Window(_) | Backend::Kms { .. } => (),
         }
         Ok(())
     }
@@ -906,7 +1066,7 @@ impl Capture {
     /// Host injects `Event::ScrollSmooth` as pixels (portal); X11 turns it
     /// into whole notches, so clients keep their own notch path there.
     pub fn smooth_scroll(&self) -> bool {
-        !matches!(self.backend, Backend::X11 { .. })
+        matches!(self.backend, Backend::Portal { .. } | Backend::Test)
     }
 
     /// Whole wheel notches, SDL signs (+y up, +x right).
@@ -940,7 +1100,7 @@ impl Capture {
                     }
                 }
             }
-            Backend::Test | Backend::Kms { .. } => {
+            Backend::Test | Backend::Window(_) | Backend::Kms { .. } => {
                 if (x, y) != (0, 0) {
                     tracing::info!(x, y, "test host scroll");
                 }
@@ -949,13 +1109,66 @@ impl Capture {
         Ok(())
     }
 
+    async fn smooth_axis(&mut self, dx: f64, dy: f64, finish: bool) -> Result<()> {
+        #[cfg(test)]
+        ensure!(!self.fail_injection, "simulated scroll injection failure");
+        match &self.backend {
+            Backend::Portal { proxy, session, .. } => {
+                // The portal's positive vertical direction is down.
+                proxy.notify_pointer_axis(session, dx, -dy, finish).await?;
+            }
+            Backend::Test => tracing::info!(dx, dy, finish, "test host smooth scroll"),
+            Backend::X11 { .. } => {
+                for (x, y) in self.scroll_notches.add(dx, dy, finish) {
+                    self.scroll_notches(x, y).await?;
+                }
+                return Ok(());
+            }
+            Backend::Window(_) | Backend::Kms { .. } => return Ok(()),
+        }
+        self.scrolling = !finish;
+        Ok(())
+    }
+
+    /// Verify device setup before offering pen input instead of a mouse.
+    pub fn start_pen(&mut self) {
+        let real = match self.backend {
+            Backend::Portal { .. } | Backend::X11 { .. } => true,
+            Backend::Test => false,
+            Backend::Kms { .. } | Backend::Window(_) => return,
+        };
+        if self.pen.is_none() {
+            match crate::pen::Tablet::new(real, self.width, self.height) {
+                Ok(pen) => self.pen = Some(pen),
+                Err(error) => {
+                    tracing::warn!(%error, "virtual pen unavailable; using ordinary pointer input")
+                }
+            }
+        }
+    }
+
+    pub fn pen_available(&self) -> bool {
+        self.pen.is_some()
+    }
+
     pub async fn input(&mut self, event: Event) -> Result<()> {
+        ensure!(!self.window_only(), "window sharing is view-only");
         event.validate()?;
         match event {
+            Event::Pen(sample) => {
+                if let Some(pen) = &mut self.pen
+                    && let Err(error) = pen.input(sample)
+                {
+                    // A partial report may leave tip contact set.
+                    self.pen = None;
+                    return Err(error);
+                }
+            }
             Event::Key { code, down } => {
                 if down {
-                    if self.keys.insert(code) {
+                    if !self.keys.contains(&code) {
                         self.key(code, true).await?;
+                        self.keys.insert(code);
                     }
                 } else if self.keys.contains(&code) {
                     self.key(code, false).await?;
@@ -964,8 +1177,9 @@ impl Capture {
             }
             Event::Button { button, down } => {
                 if down {
-                    if self.buttons.insert(button) {
+                    if !self.buttons.contains(&button) {
                         self.button(button, true).await?;
+                        self.buttons.insert(button);
                     }
                 } else if self.buttons.contains(&button) {
                     self.button(button, false).await?;
@@ -1002,7 +1216,7 @@ impl Capture {
                             )?
                             .check()?;
                     }
-                    Backend::Test | Backend::Kms { .. } => (),
+                    Backend::Test | Backend::Window(_) | Backend::Kms { .. } => (),
                 }
             }
             Event::RelativeMotion { dx, dy } => match &self.backend {
@@ -1027,24 +1241,10 @@ impl Capture {
                         )?
                         .check()?;
                 }
-                Backend::Test | Backend::Kms { .. } => (),
+                Backend::Test | Backend::Window(_) | Backend::Kms { .. } => (),
             },
             Event::Scroll { x, y } => self.scroll_notches(x, y).await?,
-            Event::ScrollSmooth { dx, dy, finish } => match &self.backend {
-                // Portal pixels: +dy scrolls down. `finish` ends the gesture
-                // (compositors that implement it start kinetic scrolling).
-                Backend::Portal { proxy, session, .. } => {
-                    proxy.notify_pointer_axis(session, dx, -dy, finish).await?
-                }
-                // XTest has wheel buttons only: whole notches.
-                Backend::X11 { .. } => {
-                    let (x, y) = self.scroll_notches.add(dx, dy, finish);
-                    self.scroll_notches(x, y).await?;
-                }
-                Backend::Test | Backend::Kms { .. } => {
-                    tracing::info!(dx, dy, finish, "test host smooth scroll");
-                }
-            },
+            Event::ScrollSmooth { dx, dy, finish } => self.smooth_axis(dx, dy, finish).await?,
             Event::ReleaseAll => self.release_all().await,
             Event::GamepadConnected { .. }
             | Event::GamepadDisconnected { .. }
@@ -1077,6 +1277,7 @@ impl Capture {
 
     /// A `Gamepad*` event from the session owning pad `block` (docs/guests.md).
     pub fn gamepad_input(&mut self, block: u8, event: &Event) -> Result<()> {
+        ensure!(!self.window_only(), "window sharing is view-only");
         self.gamepads.input_block(block, event)
     }
 
@@ -1093,29 +1294,37 @@ impl Capture {
     /// Release held keys and mouse buttons (they belong to the session that
     /// held keyboard and mouse control), not gamepads.
     pub async fn release_keyboard_mouse(&mut self) {
-        for code in std::mem::take(&mut self.keys) {
+        if let Some(pen) = &mut self.pen
+            && let Err(error) = pen.release()
+        {
+            tracing::warn!(%error, "pen release failed; removing virtual tablet");
+            self.pen = None;
+        }
+        self.scroll_notches = Default::default();
+        if self.scrolling
+            && let Err(error) = self.smooth_axis(0.0, 0.0, true).await
+        {
+            tracing::warn!(%error, "scroll stop failed");
+        }
+        // Keep failed releases pending for the next release or teardown.
+        for code in self.keys.clone() {
             if let Err(error) = self.key(code, false).await {
                 tracing::warn!(%error, "key release failed");
+            } else {
+                self.keys.remove(&code);
             }
         }
-        for button in std::mem::take(&mut self.buttons) {
+        for button in self.buttons.clone() {
             if let Err(error) = self.button(button, false).await {
                 tracing::warn!(%error, "button release failed");
+            } else {
+                self.buttons.remove(&button);
             }
         }
     }
 
     pub async fn release_all(&mut self) {
-        for code in std::mem::take(&mut self.keys) {
-            if let Err(error) = self.key(code, false).await {
-                tracing::warn!(%error, "key release failed");
-            }
-        }
-        for button in std::mem::take(&mut self.buttons) {
-            if let Err(error) = self.button(button, false).await {
-                tracing::warn!(%error, "button release failed");
-            }
-        }
+        self.release_keyboard_mouse().await;
         // Pads stay attached (a game would see an unplug on every focus loss
         // or toolbar click); every button is released and every axis centred.
         self.gamepads.neutralise();
@@ -1125,6 +1334,7 @@ impl Capture {
     /// its virtual monitor.
     pub async fn end_session(&mut self) {
         self.release_all().await;
+        self.pen = None;
         self.gamepads.destroy_all();
         self.remove_virtual_monitor().await;
     }
@@ -1339,6 +1549,10 @@ impl Capture {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    pub fn window_only(&self) -> bool {
+        matches!(self.backend, Backend::Window(_))
+    }
+
     /// Whether input and capture go through the desktop portal (Wayland).
     pub fn is_portal(&self) -> bool {
         matches!(self.backend, Backend::Portal { .. })
@@ -1351,7 +1565,7 @@ impl Capture {
         match self.backend {
             Backend::X11 { .. } => true,
             Backend::Portal { .. } => self.allow_cursor_metadata && self.cursor_metadata_available,
-            Backend::Test | Backend::Kms { .. } => false,
+            Backend::Test | Backend::Window(_) | Backend::Kms { .. } => false,
         }
     }
 
@@ -1386,13 +1600,61 @@ impl Capture {
         self.reopen_with(self.cursor_metadata).await
     }
 
+    pub fn x11_layout_changed(&self) -> bool {
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        let Backend::X11 {
+            connection,
+            root,
+            origins,
+        } = &self.backend
+        else {
+            return false;
+        };
+        let Ok(reply) = connection.get_geometry(*root) else {
+            return false;
+        };
+        let Ok(size) = reply.reply() else {
+            return false;
+        };
+        let (monitors, positions) =
+            x11_monitors(connection, *root, size.width.into(), size.height.into());
+        positions != *origins
+            || monitors.iter().zip(&self.monitors).any(|(a, b)| {
+                a.name != b.name
+                    || a.width != b.width
+                    || a.height != b.height
+                    || a.refresh_mhz != b.refresh_mhz
+            })
+    }
+
+    pub fn monitor_slots(&self) -> usize {
+        // Tracks must exist before the MoQ broadcast is announced. Reserve
+        // room for up to four new displays without starting their encoders.
+        let extra = if matches!(self.backend, Backend::Portal { .. } | Backend::X11 { .. }) {
+            4
+        } else {
+            0
+        };
+        (self.monitors.len() + extra + usize::from(self.virtual_monitors_available())).min(64)
+    }
+
     async fn reopen_with(&mut self, metadata: bool) -> Result<()> {
-        let monitor = self.active_monitor;
+        ensure!(
+            !self.window_only(),
+            "shared window closed; restart the host to choose a new window"
+        );
+        let selected = self
+            .monitors
+            .get(self.active_monitor)
+            .map(|m| m.name.clone());
         // A portal recreation mid-session keeps the session's (neutralised)
         // pads: uinput does not depend on the portal.
+        self.release_keyboard_mouse().await;
+        let pen = self.pen.take();
         let gamepads = std::mem::replace(&mut self.gamepads, crate::gamepad::Gamepads::new(false));
         self.close().await;
         self.gamepads = gamepads;
+        self.pen = pen;
         self.lost = true;
         // A primary virtual output keeps its size (the client's display).
         let size = self
@@ -1400,30 +1662,30 @@ impl Capture {
             .as_ref()
             .map(|output| output.size)
             .or(self.virtual_size);
-        let open = |monitor| {
-            Self::open_inner(
-                &self.source,
-                self.restore_token_path.as_deref(),
-                monitor,
-                metadata,
-                self.virtual_mode,
-                self.privacy,
-                size,
-            )
-        };
-        let mut fresh = match open(monitor).await {
-            Ok(capture) => capture,
-            // The monitor may be gone after an output change; start on the first.
-            Err(error) if monitor != 0 => {
-                tracing::warn!(%error, monitor, "previous monitor unavailable; reopening on the first");
-                open(0).await?
-            }
-            Err(error) => return Err(error),
-        };
+        // Open the authorized set once. A missing index must never trigger
+        // a second chooser or accidentally select a different output.
+        let mut fresh = Self::open_inner(
+            &self.source,
+            self.restore_token_path.as_deref(),
+            0,
+            metadata,
+            self.virtual_mode,
+            self.privacy,
+            size,
+        )
+        .await?;
+        if let Some(name) = selected
+            && let Some(index) = fresh.monitors.iter().position(|m| m.name == name)
+            && index != 0
+            && fresh.monitors.iter().filter(|m| m.name == name).count() == 1
+        {
+            fresh.select_monitor(index).await?;
+        }
         fresh.local_cursor = self.local_cursor;
         fresh.allow_cursor_metadata = self.allow_cursor_metadata;
         std::mem::swap(self, &mut fresh);
         std::mem::swap(&mut self.gamepads, &mut fresh.gamepads);
+        std::mem::swap(&mut self.pen, &mut fresh.pen);
         Ok(())
     }
 
@@ -1433,6 +1695,9 @@ impl Capture {
             watch.abort();
         }
         self.end_session().await;
+        if let Backend::Window(window) = &self.backend {
+            let _ = window.session.close().await;
+        }
         if let Backend::Portal { session, .. } = &self.backend {
             let _ = session.close().await;
         }
@@ -1662,7 +1927,7 @@ pub fn portal_session_lost(error: &anyhow::Error) -> bool {
 /// next client would find a dead session; with the flag, `is_lost` makes
 /// the host recreate it first (and the idle check does it sooner).
 async fn watch_portal_closed(
-    session: &Session<'static, RemoteDesktop<'static>>,
+    session: &impl serde::Serialize,
     flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     use futures_util::StreamExt;
@@ -1680,12 +1945,11 @@ async fn watch_portal_closed(
     let mut closed = proxy.receive_signal("Closed").await.ok()?;
     Some(tokio::spawn(async move {
         let _proxy = proxy;
-        if closed.next().await.is_some() {
-            flag.store(true, std::sync::atomic::Ordering::Relaxed);
-            tracing::warn!(
-                "the desktop portal closed its session (displays changed or access revoked); recreating it before the next client"
-            );
-        }
+        // Loss of the signal stream also ends our ability to verify
+        // continued access. Our own close aborts this watcher first.
+        let _ = closed.next().await;
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        tracing::warn!("desktop portal session closed or its signal stream ended");
     }))
 }
 
@@ -1725,6 +1989,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reopening_follows_the_selected_output_after_renumbering() -> Result<()> {
+        let mut capture = Capture::open("test").await?;
+        capture.monitors.swap(0, 1);
+        capture.select_monitor(0).await?;
+        assert_eq!(capture.monitors[0].name, "Test portrait");
+        capture.reopen().await?;
+        assert_eq!(capture.active_monitor, 1);
+        assert_eq!((capture.width, capture.height), (720, 1280));
+        capture.monitors[1].name = "disconnected".into();
+        capture.reopen().await?;
+        assert_eq!(capture.active_monitor, 0);
+        assert_eq!(capture.monitor_slots(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pen_is_opt_in_and_released_on_control_handoff_and_teardown() -> Result<()> {
+        let mut capture = Capture::open("test").await?;
+        let stroke = Event::Pen(crate::protocol::PenInput {
+            x: 0.5,
+            y: 0.5,
+            pressure: 0.8,
+            tilt_x: 10,
+            tilt_y: -20,
+            proximity: true,
+            contact: true,
+            ..Default::default()
+        });
+        capture.input(stroke.clone()).await?;
+        assert!(!capture.pen_available());
+        capture.start_pen();
+        capture.input(stroke.clone()).await?;
+        assert!(capture.pen.as_ref().unwrap().in_range());
+        capture.release_keyboard_mouse().await;
+        assert!(!capture.pen.as_ref().unwrap().in_range());
+        capture.input(stroke).await?;
+        capture.end_session().await;
+        assert!(!capture.pen_available());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn portal_pixels_drive_video_while_input_stays_logical() -> Result<()> {
+        gstreamer::init()?;
+        let mut capture = Capture::open("test").await?;
+        capture.monitors[0].width = 1920;
+        capture.monitors[0].height = 1080;
+        capture.select_monitor(0).await?;
+        let missing: gstreamer::Caps = "video/x-raw".parse()?;
+        assert!(!capture.record_video_size(0, &missing));
+        let invalid: gstreamer::Caps = "video/x-raw,width=-1,height=2160".parse()?;
+        assert!(!capture.record_video_size(0, &invalid));
+        assert!(capture.logical_sizes.is_empty());
+        let caps: gstreamer::Caps =
+            "video/x-raw(memory:DMABuf),format=DMA_DRM,width=3840,height=2160".parse()?;
+        assert!(capture.record_video_size(0, &caps));
+        assert!(!capture.record_video_size(0, &caps));
+        let monitor = &capture.monitors[0];
+        assert_eq!((monitor.width, monitor.height), (3840, 2160));
+        let choice = crate::protocol::negotiate(
+            &crate::protocol::ClientDisplay {
+                width: 3840,
+                height: 2160,
+                refresh_mhz: 60_000,
+                ..Default::default()
+            },
+            (monitor.width, monitor.height),
+            monitor.refresh_mhz,
+            crate::protocol::MAX_FPS,
+        );
+        assert_eq!((choice.width, choice.bitrate), (0, 44_789));
+        assert_eq!((capture.width, capture.height), (1920, 1080));
+        capture.select_monitor(1).await?;
+        assert_eq!(capture.input_size(0)?, (1920, 1080));
+        assert_eq!((capture.width, capture.height), (720, 1280));
+        capture.select_monitor(0).await?;
+        assert_eq!((capture.width, capture.height), (1920, 1080));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn the_test_source_has_no_virtual_displays() {
         let mut capture = Capture::open("test").await.unwrap();
         assert!(!capture.virtual_monitors_available());
@@ -1751,6 +2096,89 @@ mod tests {
             "Portal request failed: timeout"
         )));
         assert!(!portal_session_lost(&anyhow::anyhow!("unsupported key")));
+    }
+
+    #[tokio::test]
+    async fn failed_presses_and_releases_can_be_retried() {
+        let mut capture = Capture::open("test").await.unwrap();
+        let key = Event::Key {
+            code: 42,
+            down: true,
+        };
+        let button = Event::Button {
+            button: 1,
+            down: true,
+        };
+        capture.fail_injection = true;
+        assert!(capture.input(key.clone()).await.is_err());
+        assert!(capture.input(button.clone()).await.is_err());
+        assert!(capture.keys.is_empty() && capture.buttons.is_empty());
+
+        capture.fail_injection = false;
+        capture.input(key).await.unwrap();
+        capture.input(button).await.unwrap();
+        capture.smooth_axis(1.0, -2.0, false).await.unwrap();
+        capture.fail_injection = true;
+        capture.release_keyboard_mouse().await;
+        assert!(capture.keys.contains(&42) && capture.buttons.contains(&1));
+        assert!(capture.scrolling);
+
+        capture.fail_injection = false;
+        capture.release_all().await;
+        assert!(capture.keys.is_empty() && capture.buttons.is_empty());
+        assert!(!capture.scrolling);
+    }
+
+    #[tokio::test]
+    async fn video_refresh_preserves_input_until_control_changes() {
+        let mut capture = Capture::open("test").await.unwrap();
+        capture
+            .input(Event::Key {
+                code: 42,
+                down: true,
+            })
+            .await
+            .unwrap();
+        capture
+            .input(Event::Button {
+                button: 1,
+                down: true,
+            })
+            .await
+            .unwrap();
+        capture.smooth_axis(0.0, 4.0, false).await.unwrap();
+        assert!(
+            capture
+                .scroll_notches
+                .add(0.0, 30.0, false)
+                .next()
+                .is_none()
+        );
+        capture.refresh_monitor().await.unwrap();
+        assert!(capture.keys.contains(&42) && capture.buttons.contains(&1));
+        assert!(capture.scrolling);
+        capture.release_keyboard_mouse().await;
+        assert!(capture.keys.is_empty() && capture.buttons.is_empty());
+        assert!(!capture.scrolling);
+        assert!(
+            capture
+                .scroll_notches
+                .add(0.0, 20.0, false)
+                .next()
+                .is_none()
+        );
+        capture.smooth_axis(0.0, 4.0, false).await.unwrap();
+        capture.end_session().await;
+        assert!(!capture.scrolling);
+    }
+
+    #[tokio::test]
+    async fn kms_does_not_advertise_or_start_smooth_scrolling() {
+        let mut capture = Capture::open("test").await.unwrap();
+        capture.backend = Backend::Kms { outputs: vec![] };
+        assert!(!capture.smooth_scroll());
+        capture.smooth_axis(0.0, 1.0, false).await.unwrap();
+        assert!(!capture.scrolling);
     }
 
     #[tokio::test]

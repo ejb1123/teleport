@@ -7,6 +7,59 @@ needs to be turned on in the client: once the host supports gamepads,
 connected controllers are forwarded automatically. The session notice shows
 "Gamepad N connected: …" when a controller is attached.
 
+## Session controls
+
+The **gamepad icon** beside the mouse appears when the client can read
+controllers, the host offers gamepads and the session permits them. Hover
+to see the forwarding setting, current mode and detected controller or
+count. The icon lights up when a pad is forwarded.
+
+- Click to stop or resume forwarding. Stopping removes the virtual pads
+  from the host. Input made while forwarding is off stays local.
+- Right-click to switch between **Xbox 360** and the configured layout
+  (normally **Auto**). This preserves the on/off setting. Only pads that
+  need a different virtual device reconnect.
+- Choose **Gamepad: off** in Connection settings or pass
+  `--gamepad-type off` to start with forwarding disabled.
+
+Pair the physical controller with the client computer first. On macOS,
+pair [supported Xbox controllers](https://support.apple.com/en-us/111101)
+in Bluetooth settings. Selecting Xbox mode changes what the host sees.
+It does not pair the physical controller with a USB receiver.
+
+## Xbox Wireless Adapter on macOS
+
+The original Xbox Elite (1698) has no Bluetooth. Its Microsoft USB receiver
+can feed Teleport through the optional [xow-mac driver](https://github.com/aberguecio/xow-mac).
+This is a per-user input path for a native Teleport session. It does not
+create a system-wide gamepad, install a kernel extension or require changes
+to macOS security settings. The receiver path supports buttons, sticks,
+D-pad and triggers. It does not return rumble to the controller.
+
+1. Install the Xcode command line tools, Homebrew, `libusb` and `cabextract`.
+2. Review and run `tools/macos-xbox-adapter.sh install` as your login user.
+   The installer fetches a pinned GPL-2.0 xow-mac source tree, downloads
+   Microsoft's firmware from Windows Update and checks the firmware digest
+   before building the driver. The firmware is subject to
+   [Microsoft's terms](https://www.microsoft.com/en-us/legal/terms-of-use).
+   Neither driver nor firmware is bundled in Teleport.
+3. Plug in the adapter. Press its pairing button or run
+   `tools/macos-xbox-adapter.sh pair`, then hold the controller's sync
+   button until the Xbox light flashes. Open a session and move a stick.
+   The first input report also attaches a previously paired controller.
+
+The login agent `local.teleport.xow-mac` waits for the receiver. Its log,
+driver sources and private PadLink socket are in
+`~/.local/share/teleport-xow`. Only one session at a time owns this socket.
+The session uses SDL virtual controllers, so the same forwarding toggle
+and button remaps apply. To pause or resume the agent use
+`tools/macos-xbox-adapter.sh stop` or `tools/macos-xbox-adapter.sh start`.
+To uninstall, stop the agent, then remove its plist from
+`~/Library/LaunchAgents/local.teleport.xow-mac.plist` and the driver
+directory. Leave the Teleport pairing files in place.
+
+## Supported controllers
+
 - The client reads controllers through SDL2's GameController API. Any
   controller SDL knows (Xbox, PlayStation, Switch Pro, 8BitDo, Steam
   Controller, …) is forwarded using the Xbox layout. SDL's mapping decides
@@ -25,7 +78,7 @@ connected controllers are forwarded automatically. The session notice shows
   evdev nodes, lightbar and player LEDs, force feedback and a hidraw node.
   Games see a PlayStation controller with PlayStation button prompts, and
   Steam Input or SDL can use the touchpad and gyro.
-- Which pad: `--gamepad-type auto|xbox|ds4|dualsense` on the client
+- Which pad: `--gamepad-type auto|xbox|ds4|dualsense|off` on the client
   (launcher: **Gamepad:** in Connection settings). `auto` (the default)
   picks the DualShock 4 for controllers SDL reports as PS4 and the DualSense
   for PS5 ones, the Xbox pad otherwise. A host without uhid access, or an
@@ -44,6 +97,24 @@ connected controllers are forwarded automatically. The session notice shows
   touchpad finger lifted. The pads stay attached, so a game does not see a
   controller unplug. Unplugging a controller removes its pad. Ending the
   session (disconnect, reconnect, host shutdown) removes every pad.
+
+## Remap buttons
+
+Open **Stream settings → Input → Remap buttons** in the native launcher.
+Choose the default layout or a connected controller model. Pick the host
+button for each physical control, or choose **Disabled**. For example, to
+swap A and B, set A to B and B to A. Several buttons can also send the same
+input. It stays pressed until you release the last one.
+
+**Save** applies the layouts to new native sessions, including command-line
+connections. **Cancel** discards unsaved changes. **Reset to SDL** restores
+the original button assignments for the selected layout. **Use default**
+removes a model override. Reopen the editor after connecting a new model.
+Controllers with the same SDL name share a layout.
+
+The launcher stores layouts locally in `gamepad-buttons.json` in Teleport's
+profile directory. A missing or invalid file falls back to SDL assignments
+when streaming. The editor reports invalid files without overwriting them.
 
 ## Host setup
 
@@ -190,14 +261,18 @@ into that desktop.
 - An Xbox or Switch controller forced to `ds4`/`dualsense` gets PlayStation
   prompts and the motion sensors SDL reports for it (none for most Xbox
   controllers), but no touchpad.
-- No per-controller mapping beyond SDL's own database. SDL's
-  `SDL_GAMECONTROLLERCONFIG` environment variable on the client can add
-  mappings.
+- Remapping covers SDL buttons only. Analog axes, trigger travel, motion
+  and touch coordinates keep their original behavior. A virtual pad ignores
+  destinations it cannot emulate. SDL's `SDL_GAMECONTROLLERCONFIG` environment
+  variable can add support for other physical controllers.
 - Gamepad events share the reliable input track with keys, so heavy packet
   loss delays them the same way.
 
 ## Verification
 
+- `cargo test --bin teleport virtual_xbox_input -- --ignored` exercises
+  SDL hotplug, a face button, stick, trigger, live Xbox selection, disabling
+  forwarding, resuming without replaying input and unplugging.
 - Unit tests: protocol bounds and serde (`protocol::tests::gamepad_*`), SDL →
   evdev mapping, hat/d-pad, neutralise, test-backend no-ops
   (`gamepad::tests`), client slotting, coalescing and retry after a full

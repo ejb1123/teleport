@@ -96,6 +96,10 @@ let
             dst = "/usr/share/applications/dev.teleport.Teleport.desktop";
           }
           {
+            src = "${bundle}/usr/share/applications/dev.teleport.Open.desktop";
+            dst = "/usr/share/applications/dev.teleport.Open.desktop";
+          }
+          {
             src = "${system}/dev.teleport.Host.desktop";
             dst = "/usr/share/applications/dev.teleport.Host.desktop";
           }

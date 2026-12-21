@@ -26,6 +26,7 @@ pub struct Options {
 pub enum AdminCommand {
     Status,
     OpenPairing,
+    OpenSupport,
     ClosePairing,
     SetPassword {
         username: String,
@@ -92,6 +93,7 @@ pub enum AdminCommand {
 pub enum Request {
     Status,
     OpenPairing,
+    OpenSupport,
     ClosePairing,
     SetPassword {
         username: String,
@@ -191,6 +193,7 @@ pub fn default_directory() -> Result<PathBuf> {
 pub fn run(options: Options) -> Result<()> {
     let mut request = match options.command {
         AdminCommand::Status => Request::Status,
+        AdminCommand::OpenSupport => Request::OpenSupport,
         AdminCommand::OpenPairing => Request::OpenPairing,
         AdminCommand::ClosePairing => Request::ClosePairing,
         AdminCommand::SetPassword { username } => {
@@ -335,6 +338,7 @@ pub fn call(directory: &Path, request: &Request) -> Result<Response> {
 
 #[derive(Clone)]
 struct Code {
+    support: bool,
     value: String,
     deadline: tokio::time::Instant,
     attempts: u8,
@@ -437,6 +441,9 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Rewind<S> {
 
 impl Control {
     pub async fn open_pairing(self: &Arc<Self>) -> Result<OpenedPairing> {
+        self.open_code(false).await
+    }
+    async fn open_code(self: &Arc<Self>, support: bool) -> Result<OpenedPairing> {
         let mut network = self.network.lock().await;
         self.bind(&mut network).await?;
         let value = format!("{:06}", rand::random_range(0..1_000_000u32));
@@ -445,7 +452,7 @@ impl Control {
         let generation = self.epoch.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         // A new code always replaces the previous rendezvous.
         network.rendezvous = None;
-        let relay_link = if let Some(endpoint) = &self.relay {
+        let relay_link = if !support && let Some(endpoint) = &self.relay {
             let invite = crate::relay_enroll::Invite::new(&value)?;
             let task = tokio::spawn(self.clone().rendezvous(
                 endpoint.clone(),
@@ -460,6 +467,7 @@ impl Control {
             None
         };
         network.code = Some(Code {
+            support,
             value,
             deadline,
             attempts: 5,
@@ -611,7 +619,7 @@ impl Control {
             )
             .await
             .context("invite exchange timed out")?,
-            b"TPPAIR01" | b"TPPAIR02" => {
+            b"TPPAIR01" | b"TPPAIR02" | b"TPHELP01" => {
                 let attempt = {
                     let mut network = self.network.lock().await;
                     let code = network.code.as_mut().context("pairing closed")?;
@@ -619,6 +627,7 @@ impl Control {
                         code.attempts > 0 && code.deadline > tokio::time::Instant::now(),
                         "pairing expired"
                     );
+                    ensure!(code.support == (&magic == b"TPHELP01"), "wrong code type");
                     code.attempts -= 1;
                     code.clone()
                 };
@@ -635,6 +644,7 @@ impl Control {
                             access: &self.access,
                             epoch: &self.epoch,
                             generation: attempt.generation,
+                            support: attempt.support,
                         }),
                     ),
                 )
@@ -700,14 +710,16 @@ impl Control {
             Request::TakeControl => self.hub.command(Command::TakeControl)?,
             Request::ReleaseControl => self.hub.command(Command::ReleaseControl)?,
             Request::Status => (),
-            Request::OpenPairing => {
+            Request::OpenPairing | Request::OpenSupport => {
                 // A pairing code enrolls an owner device; guests watch the
                 // screen it would be shown on.
                 ensure!(
                     !self.hub.guest_connected(),
                     "a guest is connected and could read the pairing code off the screen; disconnect guests before pairing"
                 );
-                let opened = self.open_pairing().await?;
+                let opened = self
+                    .open_code(matches!(request, Request::OpenSupport))
+                    .await?;
                 code = Some(opened.code);
                 relay_pairing = opened.relay_link;
             }
@@ -960,6 +972,52 @@ pub async fn start_with_system(
 mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quick_support_is_one_guest_lease_and_never_pairs_an_owner() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
+        let pairing = crate::protocol::Pairing {
+            token: "a".repeat(64),
+            fingerprint: "b".repeat(64),
+            device_key: None,
+        };
+        let access = crate::access::ServerState::open(directory.path(), pairing.clone())?;
+        access.set_ticket_issuers(vec![], true)?;
+        let reservation = TcpListener::bind("127.0.0.1:0").await?;
+        let address = reservation.local_addr()?;
+        drop(reservation);
+        let (_service, control) = start(directory.path(), address, pairing, access.clone()).await?;
+        let address = address.to_string();
+        let code = control.request(Request::OpenSupport).await?.code.unwrap();
+        assert!(crate::pairing::pair(&address, &code).await.is_err());
+        let guest = crate::pairing::quick_support(&address, &code).await?;
+        assert!(
+            crate::pairing::quick_support(&address, &code)
+                .await
+                .is_err()
+        );
+        let lease = access.begin_session(&guest.token)?;
+        let role = lease.access().unwrap();
+        assert!(!role.is_owner() && !role.preapproved && !role.trusted);
+        assert!(role.permissions.keyboard_mouse);
+        assert!(
+            !role.permissions.clipboard
+                && !role.permissions.microphone
+                && !role.permissions.gamepad
+        );
+        assert!(access.begin_session(&guest.token).is_err());
+        drop(lease);
+        assert!(access.begin_session(&guest.token).is_err());
+        assert!(access.status().devices.is_empty());
+        let owner = control.request(Request::OpenPairing).await?.code.unwrap();
+        assert!(
+            crate::pairing::quick_support(&address, &owner)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn local_admin_and_revocable_code_enrollment() -> Result<()> {

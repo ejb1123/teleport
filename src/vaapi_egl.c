@@ -111,9 +111,9 @@ static int render_node_for(const char *path, char *out, size_t length) {
     return found;
 }
 
-void tp_vaapi_egl_free(TpVaapiEgl *g) {
+void tp_vaapi_egl_free(TpVaapiEgl *g, int context_current) {
     if (!g) return;
-    tp_nv12_gl_destroy(&g->nv12);
+    if (context_current) tp_nv12_gl_destroy(&g->nv12);
     free(g);
 }
 
@@ -146,7 +146,7 @@ TpVaapiEgl *tp_vaapi_egl_new(TpGetProc get) {
     if (!g->image_target || tp_nv12_gl_init(&g->nv12, get) != 0) goto fail;
     return g;
 fail:
-    tp_vaapi_egl_free(g);
+    tp_vaapi_egl_free(g, 1);
     return NULL;
 }
 
@@ -259,7 +259,7 @@ static int draw_vaapi(void *context, TpGetProc get) {
         finish();
         if (i > 0) test->draw_ns += now_ns() - start;
     }
-    tp_vaapi_egl_free(g);
+    tp_vaapi_egl_free(g, 1);
     /* Reference: what the CPU path pays just to download the same surface. */
     for (int i = 0; result == 0 && i < test->iterations; i++) {
         AVFrame *download = av_frame_alloc();

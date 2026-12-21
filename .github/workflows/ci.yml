@@ -34,6 +34,9 @@ jobs:
       TELEPORT_TEST_SKIP_UNAVAILABLE: '1'
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Check Flatpak offline sources against Cargo.lock
+        if: runner.os == 'Linux'
+        run: python3 tools/check-flatpak-sources.py
       - uses: cachix/install-nix-action@b85815f71a6de0ddee80b8a80a98d43f4bcc66c7 # v31
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
@@ -85,7 +88,10 @@ jobs:
         run: nix develop --command env TELEPORT_TEST_BINARY=./result/bin/teleport cargo test --locked --test package_env -- --ignored --nocapture
       - name: Check Linux desktop entry
         if: runner.os == 'Linux'
-        run: test -f result/share/applications/teleport.desktop
+        run: |
+          test -f result/share/applications/teleport.desktop
+          grep -Fx 'MimeType=x-scheme-handler/teleport;' result/share/applications/teleport-open.desktop
+          grep -Fx "Exec=$(readlink -f result)/bin/teleport open %u" result/share/applications/teleport-open.desktop
       - name: Check Nix-dependent Mac application launcher
         if: runner.os == 'macOS'
         run: test -x result/Applications/Teleport.app/Contents/MacOS/teleport

@@ -1,6 +1,6 @@
 [package]
 name = "teleport"
-version = "0.7.0"
+version = "0.8.0"
 license = "MIT"
 edition = "2024"
 rust-version = "1.95"
@@ -10,14 +10,17 @@ description = "Native Linux desktop sharing over Media over QUIC"
 cc = "1"
 pkg-config = "0.3"
 
+[profile.dev.package.egui_software_backend]
+opt-level = 3
+
 [dependencies]
+egui = "0.34"
+egui-winit = { version = "0.34", default-features = false, features = ["clipboard"] }
+egui_software_backend = "0.0.3"
 anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
-gstreamer = { version = "0.24", features = ["v1_24"] }
-gstreamer-app = { version = "0.24", features = ["v1_24"] }
-gstreamer-video = { version = "0.24", features = ["v1_24"] }
 sdl2 = { version = "0.38", features = ["ttf", "hidapi"] }
 subtle = "2"
 spake2 = "0.4"
@@ -46,6 +49,13 @@ tempfile = "3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+# Linux and macOS: audio, capture and the legacy video pipelines. The Windows
+# client decodes video with FFmpeg directly and plays audio through SDL.
+[target.'cfg(not(windows))'.dependencies]
+gstreamer = { version = "0.24", features = ["v1_24"] }
+gstreamer-app = { version = "0.24", features = ["v1_24"] }
+gstreamer-video = { version = "0.24", features = ["v1_24"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.11", default-features = false, features = ["tokio"] }
 x11rb = { version = "0.13", features = ["xtest", "randr", "xfixes"] }
@@ -57,6 +67,7 @@ objc2-foundation = "0.3.2"
 objc2-metal = "0.3.2"
 objc2-quartz-core = "0.3.2"
 objc2-core-graphics = "0.3.2"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSPasteboard", "NSEvent"] }
 
 # moq-net 0.2.20 plus three patches for relays without namespace discovery
 # (Cloudflare's), branch teleport/moq-net-0.2.20 of the fork; see
@@ -68,3 +79,17 @@ moq-net = { git = "https://github.com/ejb1123/moq", rev = "a9f1502854b60c2ee3b8c
 # everything else shares.
 [patch."https://github.com/ejb1123/moq"]
 kio = "0.5.9"
+[target.'cfg(windows)'.dependencies]
+# MinGW builds find SDL2 and SDL2_ttf through pkg-config (nix/windows.nix).
+sdl2 = { version = "0.38", features = ["use-pkgconfig"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Console",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+] }

@@ -39,6 +39,7 @@ fn teleport(display: &str) -> Command {
         }
     }
     command
+        .env("TELEPORT_THEME", "light")
         .env_remove("WAYLAND_DISPLAY")
         .env("SDL_VIDEODRIVER", "x11")
         .env("DISPLAY", display)
@@ -87,7 +88,7 @@ fn desktop_window(
                         // Stable titles appear before SDL's first paint (and
                         // before a failed accelerated window is recreated).
                         if title_fragment == "Teleport - Remote Desktop"
-                            && !rendered_pixel(connection, window, 5, 5, 0x151b26)
+                            && !toolbar_visible(connection, window, 1280)
                         {
                             continue;
                         }
@@ -108,6 +109,13 @@ fn desktop_window(
 }
 
 fn click(connection: &RustConnection, root: u32, window: u32, x: i16, y: i16) {
+    // Xvfb has no window manager to focus a clicked window. egui needs
+    // keyboard focus to paint the active field, including after a restart.
+    connection
+        .set_input_focus(xproto::InputFocus::PARENT, window, x11rb::CURRENT_TIME)
+        .unwrap()
+        .check()
+        .unwrap();
     let position = connection
         .translate_coordinates(window, root, x, y)
         .unwrap()
@@ -232,15 +240,32 @@ fn rendered_pixel(connection: &RustConnection, window: u32, x: i16, y: i16, rgb:
     rendered_rgb(connection, window, x, y) == Some(rgb)
 }
 
+// Sample the connection LED against the launcher palette, away from
+// changing video, text, button states, and rounded corners.
+fn toolbar_visible(connection: &RustConnection, window: u32, width: i16) -> bool {
+    let left = width / 2 - 320;
+    matches!(
+        (
+            rendered_rgb(connection, window, left + 18, 40),
+            rendered_rgb(connection, window, left + 60, 20)
+        ),
+        (Some(0x007e57), Some(0xffffff)) | (Some(0x47d3a2), Some(0x1f2024))
+    )
+}
+
 fn wait_field_focus(connection: &RustConnection, window: u32, y: i16) {
+    wait_blue(connection, window, 24, y, "focused field");
+}
+
+fn wait_blue(connection: &RustConnection, window: u32, x: i16, y: i16, expected: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !rendered_pixel(connection, window, 304, y, 0x5bdfc9) {
+    while !rendered_pixel(connection, window, x, y, 0x2463e8) {
         if Instant::now() >= deadline {
             dump_window(connection, window);
         }
         assert!(
             Instant::now() < deadline,
-            "launcher never rendered focused field at y={y}"
+            "launcher never rendered {expected} at ({x}, {y})"
         );
         std::thread::sleep(Duration::from_millis(30));
     }
@@ -282,21 +307,18 @@ fn dump_window(connection: &RustConnection, window: u32) {
 }
 
 fn add_desktop(connection: &RustConnection, root: u32, window: u32, name: &str, address: &str) {
-    click(connection, root, window, 100, 615);
-    wait_field_focus(connection, window, 220);
+    click(connection, root, window, 550, 28);
+    wait_field_focus(connection, window, 120);
     type_ascii(connection, root, window, name);
-    click(connection, root, window, 400, 320);
-    wait_field_focus(connection, window, 300);
+    click(connection, root, window, 200, 200);
+    wait_field_focus(connection, window, 200);
     type_ascii(connection, root, window, address);
-    click(connection, root, window, 500, 410);
+    click(connection, root, window, 200, 262);
 }
 
 fn wait_host_approval(connection: &RustConnection, window: u32) {
     let deadline = Instant::now() + Duration::from_secs(20);
-    while !(rendered_pixel(connection, window, 304, 460, 0x141e2b)
-        && (rendered_pixel(connection, window, 304, 560, 0x5bdfc9)
-            || rendered_pixel(connection, window, 304, 560, 0x6defd9)))
-    {
+    while !rendered_pixel(connection, window, 55, 375, 0x2463e8) {
         if Instant::now() >= deadline {
             dump_window(connection, window);
         }
@@ -310,8 +332,8 @@ fn wait_host_approval(connection: &RustConnection, window: u32) {
 
 fn wait_authentication_form(connection: &RustConnection, window: u32) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !(rendered_pixel(connection, window, 304, 340, 0x5bdfc9)
-        && rendered_pixel(connection, window, 304, 460, 0x5bdfc9))
+    while !(rendered_pixel(connection, window, 24, 175, 0x2463e8)
+        && rendered_pixel(connection, window, 55, 310, 0x2463e8))
     {
         if Instant::now() >= deadline {
             dump_window(connection, window);
@@ -328,13 +350,25 @@ fn wait_authentication_form(connection: &RustConnection, window: u32) {
 #[test]
 #[ignore = "requires Xvfb, TCP/UDP and GStreamer runtime plugins"]
 fn native_launcher_pairs_with_code_and_connects_saved_host() {
-    launcher_authentication(false);
+    launcher_authentication(LauncherAuthentication::Pairing);
 }
 
 #[test]
 #[ignore = "requires Xvfb, TCP/UDP and GStreamer runtime plugins"]
 fn native_launcher_password_login_and_saved_identity_alias() {
-    launcher_authentication(true);
+    launcher_authentication(LauncherAuthentication::Password);
+}
+
+#[test]
+#[ignore = "requires Xvfb, TCP/UDP and GStreamer runtime plugins"]
+fn native_launcher_quick_support_requires_approval_and_leaves_no_credentials() {
+    launcher_authentication(LauncherAuthentication::Support);
+}
+
+enum LauncherAuthentication {
+    Pairing,
+    Password,
+    Support,
 }
 
 /// No user SDL flags: a Wayland session with XWayland must have a CPU-only
@@ -392,8 +426,8 @@ fn local_windows_start_without_gpu_or_sdl_workarounds() {
                 process.0.try_wait().unwrap().is_none(),
                 "UI exited after window creation"
             );
-            // Both windows paint a navy background away from controls.
-            if rendered_pixel(&connection, window, 900, 5, 0x0c121b) {
+            // Check the shared light theme away from controls.
+            if rendered_pixel(&connection, window, 410, 5, 0xffffff) {
                 break;
             }
             assert!(Instant::now() < deadline, "UI never painted its background");
@@ -402,8 +436,10 @@ fn local_windows_start_without_gpu_or_sdl_workarounds() {
     }
 }
 
-fn launcher_authentication(password_mode: bool) {
+fn launcher_authentication(mode: LauncherAuthentication) {
     use std::os::unix::fs::PermissionsExt;
+    let password_mode = matches!(mode, LauncherAuthentication::Password);
+    let support_mode = matches!(mode, LauncherAuthentication::Support);
     // A pathname Unix socket must fit sockaddr_un even inside a deeply nested
     // Nix development shell's TMPDIR.
     let temp = tempfile::tempdir_in("/tmp").unwrap();
@@ -472,17 +508,14 @@ fn launcher_authentication(password_mode: bool) {
         .recv_timeout(Duration::from_secs(15))
         .expect("host did not display a code");
     const PASSWORD: &str = "Work test passphrase 2468";
-    if password_mode {
+    let admin = |request: serde_json::Value| {
         use std::io::{Read, Write};
         let mut admin =
             std::os::unix::net::UnixStream::connect(identity.join("admin.sock")).unwrap();
         admin
             .set_read_timeout(Some(Duration::from_secs(15)))
             .unwrap();
-        let request = serde_json::to_vec(
-            &serde_json::json!({"SetPassword": {"username": "work", "password": PASSWORD}}),
-        )
-        .unwrap();
+        let request = serde_json::to_vec(&request).unwrap();
         admin
             .write_all(&(request.len() as u32).to_be_bytes())
             .unwrap();
@@ -494,8 +527,22 @@ fn launcher_authentication(password_mode: bool) {
         let mut response = vec![0; length];
         admin.read_exact(&mut response).unwrap();
         let response: serde_json::Value = serde_json::from_slice(&response).unwrap();
-        assert!(response["error"].is_null(), "host password setup failed");
+        assert!(response["error"].is_null(), "host admin request failed");
+        response
+    };
+    if password_mode {
+        admin(serde_json::json!({"SetPassword": {"username": "work", "password": PASSWORD}}));
     }
+    let sessions = || admin(serde_json::json!("Sessions"));
+    let code = if support_mode {
+        // Replace the startup owner code with a one-time guest code.
+        admin(serde_json::json!("OpenSupport"))["code"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    } else {
+        code
+    };
     let mut launcher = Process(
         teleport(&display_name)
             .arg("launcher")
@@ -511,7 +558,7 @@ fn launcher_authentication(password_mode: bool) {
     let deadline = Instant::now() + Duration::from_secs(15);
     let window = loop {
         let window = desktop_window(&connection, root, &mut launcher, "Teleport", None);
-        if rendered_pixel(&connection, window, 1030, 820, 0x0c121b) {
+        if rendered_pixel(&connection, window, 410, 5, 0xffffff) {
             break window;
         }
         assert!(
@@ -538,6 +585,7 @@ fn launcher_authentication(password_mode: bool) {
         teleport(&display_name)
             .arg("launcher")
             .env("XDG_CONFIG_HOME", &config)
+            .env("TMPDIR", temp.path())
             .env("SDL_RENDER_DRIVER", "software")
             .env("SDL_IM_MODULE", "none")
             .env("XMODIFIERS", "@im=none")
@@ -558,98 +606,132 @@ fn launcher_authentication(password_mode: bool) {
         }
     });
     let window = desktop_window(&connection, root, &mut launcher, "Teleport", None);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !rendered_pixel(&connection, window, 304, 272, 0x5bdfc9) {
-        assert!(
-            Instant::now() < deadline,
-            "saved desktop was not selectable after restart"
-        );
-        std::thread::sleep(Duration::from_millis(30));
-    }
-    click(&connection, root, window, 500, 294);
+    wait_blue(&connection, window, 485, 95, "saved desktop Connect button");
+    click(&connection, root, window, 520, 97);
     wait_authentication_form(&connection, window);
+    let select_mode = |x| {
+        click(&connection, root, window, x, 98);
+        wait_blue(&connection, window, x, 86, "selected sign-in mode");
+    };
     let sign_in = || {
-        click(
-            &connection,
-            root,
-            window,
-            if password_mode { 560 } else { 740 },
-            238,
-        );
         if password_mode {
-            click(&connection, root, window, 400, 320);
-            wait_field_focus(&connection, window, 300);
-            type_ascii(&connection, root, window, "work");
+            select_mode(110);
+        } else if support_mode {
+            select_mode(320);
+        } else {
+            // Teleport account and Linux login both highlight the left tab.
+            // Start from Quick Support so a blue left tab proves that More
+            // options has painted before we click the new middle button.
+            select_mode(320);
+            click(&connection, root, window, 540, 98);
+            wait_blue(
+                &connection,
+                window,
+                110,
+                86,
+                "Linux login under More options",
+            );
+            select_mode(320);
         }
-        click(&connection, root, window, 400, 400);
-        wait_field_focus(&connection, window, 380);
+        if password_mode {
+            wait_field_focus(&connection, window, 175);
+            type_ascii(&connection, root, window, "work");
+            click(&connection, root, window, 300, 250);
+        }
+        wait_field_focus(&connection, window, 250);
         type_ascii(
             &connection,
             root,
             window,
             if password_mode { PASSWORD } else { &code },
         );
-        click(&connection, root, window, 500, 480);
+        click(&connection, root, window, 220, 315);
     };
     sign_in();
     wait_host_approval(&connection, window);
     // A queued/repeated click at the previous Continue position cannot approve
     // a certificate, even if authentication completes between click edges.
-    click(&connection, root, window, 500, 480);
-    click(&connection, root, window, 500, 480);
+    click(&connection, root, window, 220, 315);
+    click(&connection, root, window, 220, 315);
     std::thread::sleep(Duration::from_millis(100));
     let before_approval: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
     assert!(before_approval[0]["pairing_file"].is_null());
     assert!(before_approval[0]["fingerprint"].is_null());
+    if support_mode {
+        let status = sessions();
+        assert_eq!(status["sessions"], serde_json::json!([]));
+        assert_eq!(status["approvals"], serde_json::json!([]));
+        assert_eq!(status["pairing_open"], false);
+    }
     if password_mode {
         // Rejecting first contact never writes a pin or returned credential.
-        click(&connection, root, window, 870, 580);
+        click(&connection, root, window, 550, 375);
         std::thread::sleep(Duration::from_millis(100));
         let rejected: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
         assert!(rejected[0]["pairing_file"].is_null());
         assert!(rejected[0]["fingerprint"].is_null());
         // Username is retained, but the password was cleared on cancellation.
-        click(&connection, root, window, 400, 400);
-        wait_field_focus(&connection, window, 380);
+        click(&connection, root, window, 300, 250);
+        wait_field_focus(&connection, window, 250);
         type_ascii(&connection, root, window, PASSWORD);
-        click(&connection, root, window, 500, 480);
+        click(&connection, root, window, 220, 315);
         wait_host_approval(&connection, window);
     }
-    click(&connection, root, window, 500, 580);
+    click(&connection, root, window, 220, 375);
     let deadline = Instant::now() + Duration::from_secs(15);
-    let profiles: serde_json::Value = loop {
-        let profiles: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
-        if profiles[0]["pairing_file"].is_string() {
-            break profiles;
+    let saved_pairing = if support_mode {
+        // Approving the host's fingerprint cannot admit a guest by itself.
+        let approval = loop {
+            let status = sessions();
+            assert_eq!(status["sessions"], serde_json::json!([]));
+            assert_eq!(status["devices"], serde_json::json!([]));
+            let approvals = status["approvals"].as_array().unwrap();
+            if !approvals.is_empty() {
+                assert_eq!(approvals.len(), 1);
+                assert_eq!(approvals[0]["name"], "Quick Support");
+                break approvals[0]["id"].as_u64().unwrap();
+            }
+            assert!(Instant::now() < deadline, "no guest approval request");
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        admin(serde_json::json!({"AnswerGuest": {"id": approval, "allow": true}}));
+        serde_json::Value::Null
+    } else {
+        let profiles: serde_json::Value = loop {
+            let profiles: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
+            if profiles[0]["pairing_file"].is_string() {
+                break profiles;
+            }
+            assert!(
+                launcher.0.try_wait().unwrap().is_none(),
+                "launcher exited during pairing"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "approved host access was not saved"
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        assert_eq!(profiles[0]["address"], address);
+        let saved = profiles[0]["pairing_file"].as_str().unwrap();
+        for file in [index.as_path(), std::path::Path::new(saved)] {
+            assert_eq!(
+                std::fs::metadata(file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
-        assert!(
-            launcher.0.try_wait().unwrap().is_none(),
-            "launcher exited during pairing"
-        );
-        assert!(
-            Instant::now() < deadline,
-            "approved host access was not saved"
-        );
-        std::thread::sleep(Duration::from_millis(30));
+        let saved_pairing: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(saved).unwrap()).unwrap();
+        let legacy: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(identity.join("pairing.json")).unwrap()).unwrap();
+        assert_eq!(saved_pairing["fingerprint"], legacy["fingerprint"]);
+        // Persistent hosts issue separately revocable credentials after code proof.
+        assert_ne!(saved_pairing["token"], legacy["token"]);
+        saved_pairing
     };
-    assert_eq!(profiles[0]["address"], address);
-    let saved = profiles[0]["pairing_file"].as_str().unwrap();
-    for file in [index.as_path(), std::path::Path::new(saved)] {
-        assert_eq!(
-            std::fs::metadata(file).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-    }
-    let saved_pairing: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(saved).unwrap()).unwrap();
-    let legacy: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(identity.join("pairing.json")).unwrap()).unwrap();
-    assert_eq!(saved_pairing["fingerprint"], legacy["fingerprint"]);
-    // Persistent hosts issue separately revocable credentials after code proof.
-    assert_ne!(saved_pairing["token"], legacy["token"]);
     let window = desktop_window(&connection, root, &mut launcher, "Teleport", None);
     let desktop = desktop_window(
         &connection,
@@ -672,6 +754,39 @@ fn launcher_authentication(password_mode: bool) {
         );
         acknowledged |= line.contains("host acknowledged video configuration");
     }
+    let session_tickets = || {
+        std::fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path().join("session.json"))
+            .filter(|path| path.is_file())
+            .collect::<Vec<_>>()
+    };
+    let check_support_profile = |status: &serde_json::Value| {
+        let profiles: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
+        assert_eq!(profiles[0]["fingerprint"], status["fingerprint"]);
+        assert!(profiles[0]["pairing_file"].is_null());
+        assert_eq!(status["devices"], serde_json::json!([]));
+        assert_eq!(status["approvals"], serde_json::json!([]));
+    };
+    if support_mode {
+        let status = sessions();
+        check_support_profile(&status);
+        let tickets = session_tickets();
+        assert_eq!(tickets.len(), 1);
+        assert_eq!(
+            std::fs::metadata(&tickets[0]).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let active = status["sessions"].as_array().unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0]["role"], "guest");
+        assert!(active[0]["device"].as_str().unwrap().starts_with("ticket:"));
+        assert_eq!(active[0]["permissions"]["keyboard_mouse"], true);
+        for permission in ["gamepad", "clipboard", "microphone"] {
+            assert_eq!(active[0]["permissions"][permission], false);
+        }
+    }
     // The launcher's disconnect control owns and reaps the streaming child.
     connection
         .configure_window(
@@ -681,7 +796,7 @@ fn launcher_authentication(password_mode: bool) {
         .unwrap()
         .check()
         .unwrap();
-    click(&connection, root, window, 870, 294);
+    click(&connection, root, window, 520, 97);
     let deadline = Instant::now() + Duration::from_secs(10);
     while connection
         .query_tree(root)
@@ -697,20 +812,44 @@ fn launcher_authentication(password_mode: bool) {
         );
         std::thread::sleep(Duration::from_millis(30));
     }
+    if support_mode {
+        loop {
+            let status = sessions();
+            if status["sessions"].as_array().unwrap().is_empty() {
+                check_support_profile(&status);
+                break;
+            }
+            assert!(Instant::now() < deadline, "guest remained connected");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        // The saved identity pin alone cannot reconnect the guest.
+        wait_blue(&connection, window, 485, 95, "Connect after Quick Support");
+        assert!(
+            session_tickets().is_empty(),
+            "guest ticket was left on disk"
+        );
+        click(&connection, root, window, 520, 97);
+        wait_authentication_form(&connection, window);
+    }
     if password_mode {
-        // An alias is an ordinary saved desktop; explicitly importing an
-        // already trusted private file still shows first-contact approval.
+        // The child window can disappear before the launcher reaps it
+        // and makes Add desktop available again.
+        wait_blue(
+            &connection,
+            window,
+            485,
+            95,
+            "Connect button after disconnect",
+        );
+        // An alias requires first-contact approval and its own device credential.
         let alias = format!("127.0.0.1:0{}", address.rsplit(':').next().unwrap());
         add_desktop(&connection, root, window, "Work alias", &alias);
-        click(&connection, root, window, 500, 294);
+        wait_blue(&connection, window, 485, 177, "alias Connect button");
+        click(&connection, root, window, 520, 179);
         wait_authentication_form(&connection, window);
-        click(&connection, root, window, 915, 238);
-        click(&connection, root, window, 400, 400);
-        wait_field_focus(&connection, window, 380);
-        type_ascii(&connection, root, window, saved);
-        click(&connection, root, window, 500, 480);
+        sign_in();
         wait_host_approval(&connection, window);
-        click(&connection, root, window, 500, 580);
+        click(&connection, root, window, 220, 375);
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let profiles: serde_json::Value =
@@ -721,7 +860,8 @@ fn launcher_authentication(password_mode: bool) {
                     &std::fs::read(profiles[1]["pairing_file"].as_str().unwrap()).unwrap(),
                 )
                 .unwrap();
-                assert_eq!(aliased, saved_pairing);
+                assert_eq!(aliased["fingerprint"], saved_pairing["fingerprint"]);
+                assert_ne!(aliased["token"], saved_pairing["token"]);
                 break;
             }
             assert!(
@@ -746,7 +886,7 @@ fn launcher_authentication(password_mode: bool) {
             .unwrap()
             .check()
             .unwrap();
-        click(&connection, root, window, 870, 294);
+        click(&connection, root, window, 520, 179);
     }
 }
 
@@ -818,6 +958,7 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
             // Force accelerated creation to fail. The connecting UI must
             // ignore this hint; the stream must retry software presentation.
             .env("SDL_RENDER_DRIVER", "opengl")
+            .env("TELEPORT_THEME", "dark")
             .env("SDL_OPENGL_LIBRARY", "/nonexistent/libGL.so")
             .spawn()
             .unwrap(),
@@ -829,15 +970,54 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
         "Teleport - Remote Desktop",
         None,
     );
-    // Stats is rendered locally; opening it must not disrupt the session.
+    assert!(rendered_pixel(&connection, first, 380, 20, 0x1f2024));
+    // The 640x360 stream should cover the 1280x720 window by default.
+    // In 1:1 mode its first physical column must land at x=320, with no
+    // rescaling. Probe across the exact left edge, below any notices.
+    let wait_actual_pixels = |actual: bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let outside = rendered_rgb(&connection, first, 319, 360);
+            let inside = rendered_rgb(&connection, first, 320, 360);
+            if outside.is_some_and(|rgb| (rgb == 0x0c0f14) == actual)
+                && inside.is_some_and(|rgb| rgb != 0x0c0f14)
+            {
+                break;
+            }
+            if Instant::now() >= deadline {
+                dump_window(&connection, first);
+                panic!("expected 1:1 = {actual}, edge pixels {outside:?} and {inside:?}");
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+    wait_actual_pixels(false);
+    click(&connection, root, first, 494, 40);
+    wait_actual_pixels(true);
+    click(&connection, root, first, 494, 40);
+    wait_actual_pixels(false);
+    // A windowed session can hide the bar independently of fullscreen.
+    click(&connection, root, first, 932, 40);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !rendered_pixel(&connection, first, 640, 1, 0x2d69e0) {
+        assert!(Instant::now() < deadline, "windowed toolbar did not hide");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    click(&connection, root, first, 640, 1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !toolbar_visible(&connection, first, 1280) {
+        assert!(Instant::now() < deadline, "windowed toolbar did not reopen");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    // Keyboard capture still owns a real X11 grab while enabled.
     connection
         .set_input_focus(xproto::InputFocus::PARENT, first, x11rb::CURRENT_TIME)
         .unwrap()
         .check()
         .unwrap();
-    click(&connection, root, first, 250, 64);
+    click(&connection, root, first, 702, 40);
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !rendered_pixel(&connection, first, 196, 53, 0x1b444b) {
+    while !rendered_pixel(&connection, first, 693, 28, 0x2b2c31) {
         assert!(
             Instant::now() < deadline,
             "keyboard binding did not activate"
@@ -860,9 +1040,9 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
         xproto::GrabStatus::ALREADY_GRABBED,
         "client must own an actual X11 keyboard grab"
     );
-    click(&connection, root, first, 250, 64);
+    click(&connection, root, first, 702, 40);
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !rendered_pixel(&connection, first, 196, 53, 0x1e303e) {
+    while !rendered_pixel(&connection, first, 693, 28, 0x373941) {
         assert!(
             Instant::now() < deadline,
             "keyboard binding did not release"
@@ -886,20 +1066,20 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
         .unwrap()
         .check()
         .unwrap();
-    click(&connection, root, first, 955, 28);
+    click(&connection, root, first, 664, 40);
     let stats_deadline = Instant::now() + Duration::from_secs(10);
-    while !rendered_pixel(&connection, first, 760, 100, 0x101721) {
+    while !rendered_pixel(&connection, first, 750, 140, 0x101721) {
         assert!(
             Instant::now() < stats_deadline,
             "stats overlay did not render"
         );
         std::thread::sleep(Duration::from_millis(30));
     }
-    click(&connection, root, first, 955, 28);
+    click(&connection, root, first, 664, 40);
     // Fullscreen fills the local display. Chrome overlays the video and hides
     // after the pointer leaves it; returning to the top reveals local controls.
     let original = connection.get_geometry(first).unwrap().reply().unwrap();
-    click(&connection, root, first, 1030, 28);
+    click(&connection, root, first, 830, 40);
     let deadline = Instant::now() + Duration::from_secs(10);
     let fullscreen_width = loop {
         let geometry = connection.get_geometry(first).unwrap().reply().unwrap();
@@ -935,7 +1115,7 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
     };
     move_pointer(500, 500);
     let deadline = Instant::now() + Duration::from_secs(10);
-    while rendered_pixel(&connection, first, 5, 5, 0x151b26) {
+    while !rendered_pixel(&connection, first, fullscreen_width as i16 / 2, 1, 0x2d69e0) {
         assert!(
             Instant::now() < deadline,
             "fullscreen toolbar did not collapse"
@@ -944,11 +1124,17 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
     }
     move_pointer(800, 1);
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !rendered_pixel(&connection, first, 5, 5, 0x151b26) {
+    while !toolbar_visible(&connection, first, fullscreen_width as i16) {
         assert!(Instant::now() < deadline, "top edge did not reveal toolbar");
         std::thread::sleep(Duration::from_millis(30));
     }
-    click(&connection, root, first, fullscreen_width as i16 - 250, 28);
+    click(
+        &connection,
+        root,
+        first,
+        fullscreen_width as i16 / 2 + 190,
+        40,
+    );
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let geometry = connection.get_geometry(first).unwrap().reply().unwrap();
@@ -961,7 +1147,7 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
         );
         std::thread::sleep(Duration::from_millis(30));
     }
-    click(&connection, root, first, 56, 28);
+    click(&connection, root, first, 568, 40);
     // Monitor 1 is a grayscale ball; monitor 2 is SMPTE color bars. Validate
     // actual switched video, not a changing window title. The center top bar
     // is green; tolerate codec/color-conversion rounding rather than exact RGB.
@@ -1002,7 +1188,7 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
         .unwrap()
         .check()
         .unwrap();
-    click(&connection, root, first, 1122, 28);
+    click(&connection, root, first, 868, 40);
     // SDL may reuse the same X resource ID after rebuilding its video context.
     // Observe actual destruction, then wait for a newly connected desktop title.
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -1026,7 +1212,7 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
         "Teleport - Remote Desktop",
         None,
     );
-    click(&connection, root, second, 1219, 28);
+    click(&connection, root, second, 900, 40);
     wait_exit(&mut client);
 
     let mut launcher = Process(
@@ -1083,6 +1269,7 @@ fn press_keysym(connection: &RustConnection, root: u32, keysym: u32) {
     std::thread::sleep(Duration::from_millis(60));
 }
 
+#[track_caller]
 fn wait_profiles(
     index: &std::path::Path,
     ready: impl Fn(&serde_json::Value) -> bool,
@@ -1146,7 +1333,7 @@ fn native_launcher_edits_relay_settings() {
     let deadline = Instant::now() + Duration::from_secs(15);
     let window = loop {
         let window = desktop_window(&connection, root, &mut launcher, "Teleport", None);
-        if rendered_pixel(&connection, window, 1030, 820, 0x0c121b) {
+        if rendered_pixel(&connection, window, 410, 5, 0xffffff) {
             break window;
         }
         assert!(
@@ -1159,21 +1346,29 @@ fn native_launcher_edits_relay_settings() {
     let index = config.join("teleport/profiles.json");
     wait_profiles(&index, |value| value[0]["name"] == "Away");
 
-    // Open the relay form; the URL field takes focus.
-    click(&connection, root, window, 880, 360);
-    wait_field_focus(&connection, window, 220);
+    // The second item in the row menu opens relay settings.
+    let open_relay = || {
+        // The profile write can finish before the launcher returns to its
+        // home view. Wait for that view before clicking the row menu.
+        wait_blue(&connection, window, 485, 95, "saved desktop Connect button");
+        click(&connection, root, window, 600, 97);
+        std::thread::sleep(Duration::from_millis(200));
+        click(&connection, root, window, 510, 170);
+    };
+    open_relay();
+    wait_field_focus(&connection, window, 120);
     type_ascii(&connection, root, window, "moqt://relay.example:4444");
-    click(&connection, root, window, 400, 320);
-    wait_field_focus(&connection, window, 300);
+    click(&connection, root, window, 300, 200);
+    wait_field_focus(&connection, window, 200);
     let pin = "AB".repeat(32);
     type_ascii(&connection, root, window, &pin);
-    click(&connection, root, window, 400, 400);
-    wait_field_focus(&connection, window, 380);
+    click(&connection, root, window, 300, 275);
+    wait_field_focus(&connection, window, 275);
     type_ascii(&connection, root, window, "first-relay-key");
     // "Relay only", then save.
-    click(&connection, root, window, 870, 475);
-    std::thread::sleep(Duration::from_millis(100));
-    click(&connection, root, window, 500, 540);
+    click(&connection, root, window, 525, 340);
+    wait_blue(&connection, window, 535, 329, "Relay only route");
+    click(&connection, root, window, 220, 410);
     let saved = wait_profiles(&index, |value| !value[0]["relay"].is_null());
     let relay = &saved[0]["relay"];
     assert_eq!(relay["url"], "moqt://relay.example:4444");
@@ -1193,12 +1388,12 @@ fn native_launcher_edits_relay_settings() {
     );
 
     // Keyboard editing: reopen, Tab twice to the key, type, Enter saves.
-    click(&connection, root, window, 880, 360);
-    wait_field_focus(&connection, window, 220);
+    open_relay();
+    wait_field_focus(&connection, window, 120);
     press_keysym(&connection, root, 0xff09);
-    wait_field_focus(&connection, window, 300);
+    wait_field_focus(&connection, window, 200);
     press_keysym(&connection, root, 0xff09);
-    wait_field_focus(&connection, window, 380);
+    wait_field_focus(&connection, window, 275);
     type_ascii(&connection, root, window, "second-relay-key");
     press_keysym(&connection, root, 0xff0d);
     let saved = wait_profiles(&index, |value| {
@@ -1215,12 +1410,12 @@ fn native_launcher_edits_relay_settings() {
     assert!(!first_key.exists(), "replaced key file was left behind");
 
     // Clearing the URL removes the relay and its key.
-    click(&connection, root, window, 880, 360);
-    wait_field_focus(&connection, window, 220);
+    open_relay();
+    wait_field_focus(&connection, window, 120);
     for _ in 0.."moqt://relay.example:4444".len() {
         press_keysym(&connection, root, 0xff08);
     }
-    click(&connection, root, window, 500, 540);
+    click(&connection, root, window, 220, 410);
     wait_profiles(&index, |value| value[0].get("relay").is_none());
     assert!(!second_key.exists(), "removed relay kept its key file");
     drop(launcher);
@@ -1354,7 +1549,7 @@ fn native_launcher_shows_relay_presence() {
     // The presence dot of the first saved desktop.
     let wait_dot = |rgb: u32, what: &str, limit: Duration| {
         let deadline = Instant::now() + limit;
-        while !rendered_pixel(&connection, window, 231, 172, rgb) {
+        while !rendered_pixel(&connection, window, 379, 97, rgb) {
             if Instant::now() >= deadline {
                 dump_window(&connection, window);
             }
@@ -1362,10 +1557,10 @@ fn native_launcher_shows_relay_presence() {
             std::thread::sleep(Duration::from_millis(100));
         }
     };
-    wait_dot(0x62d678, "the desktop online", Duration::from_secs(20));
+    wait_dot(0x20b170, "the desktop online", Duration::from_secs(20));
     host.0.kill().unwrap();
     host.0.wait().unwrap();
-    wait_dot(0x606c7c, "the desktop offline", Duration::from_secs(40));
+    wait_dot(0x8d8d8d, "the desktop offline", Duration::from_secs(40));
     drop(launcher);
 }
 

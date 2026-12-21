@@ -111,7 +111,6 @@ pub fn validate_username(username: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", test))]
 pub fn validate_password(password: &str) -> Result<()> {
     ensure!(
         password.len() <= 1024 && password.chars().count() >= 12,
@@ -166,8 +165,19 @@ async fn read_packet(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result
 }
 
 /// How long a host waits for the device key a capable client announced.
-#[cfg(target_os = "linux")]
 const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Host: the device key a capable client sends before anything is issued
+/// (`crate::e2e::Registration`). Missing, late or forged fails enrollment.
+pub(crate) async fn read_device_key(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+    registration: &crate::e2e::Registration,
+) -> Result<[u8; crate::e2e::DEVICE_PUBLIC_KEY_LEN]> {
+    let packet = tokio::time::timeout(REGISTRATION_TIMEOUT, read_packet(stream))
+        .await
+        .context("device key timed out")??;
+    registration.open_request(&packet)
+}
 
 /// Client half of keyed enrollment (`crate::e2e::Registration`): a fresh
 /// device key, offered before the host issues the credential. Device keys are
@@ -447,7 +457,7 @@ where
     Ok(pairing)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct DeviceSummary {
     pub id: String,
@@ -462,7 +472,7 @@ pub struct DeviceSummary {
 }
 
 /// What a guest device was granted (docs/guests.md).
-#[cfg(target_os = "linux")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct GuestGrant {
     pub permissions: crate::protocol::Permissions,
@@ -473,7 +483,7 @@ pub struct GuestGrant {
 
 /// Who an authorized credential belongs to, looked up live (permission
 /// changes and revocation apply to running sessions).
-#[cfg(target_os = "linux")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionRole {
     pub role: crate::protocol::Role,
@@ -489,7 +499,7 @@ pub struct SessionRole {
     pub preapproved: bool,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl SessionRole {
     pub fn owner(name: &str, device: Option<String>) -> Self {
         Self {
@@ -508,7 +518,7 @@ impl SessionRole {
 }
 
 /// An open invite, without its secret.
-#[cfg(target_os = "linux")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct InviteSummary {
     pub id: String,
@@ -519,14 +529,14 @@ pub struct InviteSummary {
 }
 
 /// A newly created invite: share [`NewInvite::link`] with the guest.
-#[cfg(target_os = "linux")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct NewInvite {
     pub id: String,
     pub secret: String,
     pub expires_unix: u64,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl NewInvite {
     pub fn link(&self) -> String {
         crate::pairing::invite_link(&self.id, &self.secret)
@@ -534,16 +544,16 @@ impl NewInvite {
 }
 
 /// Most open invites per host.
-#[cfg(target_os = "linux")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const MAX_INVITES: usize = 16;
 /// Most uses one invite may grant.
-#[cfg(target_os = "linux")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const MAX_INVITE_USES: u32 = 50;
 /// Longest invite lifetime (a week).
-#[cfg(target_os = "linux")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const MAX_INVITE_LIFETIME: Duration = Duration::from_secs(7 * 24 * 3600);
 
-#[cfg(target_os = "linux")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct AccessStatus {
     pub username: Option<String>,
@@ -551,7 +561,7 @@ pub struct AccessStatus {
     pub u2f_required: bool,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod server {
     use super::*;
     use opaque_ke::{
@@ -562,9 +572,7 @@ mod server {
     use std::{
         collections::HashMap,
         fs,
-        io::Write,
         net::IpAddr,
-        os::unix::fs::{MetadataExt, OpenOptionsExt},
         path::{Path, PathBuf},
         sync::{Arc, Mutex},
         time::{SystemTime, UNIX_EPOCH},
@@ -673,6 +681,7 @@ mod server {
         used: HashMap<String, u64>,
     }
     struct TicketSession {
+        support: bool,
         name: String,
         sid: String,
         permissions: crate::protocol::Permissions,
@@ -806,13 +815,7 @@ mod server {
     impl ServerState {
         pub fn open(identity_dir: &Path, legacy_pairing: Pairing) -> Result<Arc<Self>> {
             legacy_pairing.validate()?;
-            let metadata = fs::symlink_metadata(identity_dir)?;
-            ensure!(
-                metadata.is_dir()
-                    && metadata.uid() == unsafe { libc::geteuid() }
-                    && metadata.mode() & 0o077 == 0,
-                "access identity directory must be owned by this user, private, and not a symlink"
-            );
+            crate::identity::private_directory(identity_dir)?;
             let path = identity_dir.join("access.json");
             let record = if path.try_exists()? {
                 crate::identity::private_file(&path)?;
@@ -886,14 +889,9 @@ mod server {
             let parent = self.path.parent().context("missing access directory")?;
             let temporary = parent.join(format!(".access-{}.tmp", crate::identity::token()));
             let result = (|| {
-                let mut file = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&temporary)?;
-                file.write_all(&serde_json::to_vec(record)?)?;
-                file.sync_all()?;
+                crate::identity::write_new(&temporary, &serde_json::to_vec(record)?)?;
                 fs::rename(&temporary, &self.path)?;
+                #[cfg(unix)]
                 fs::File::open(parent)?.sync_all()?;
                 Ok(())
             })();
@@ -1045,6 +1043,23 @@ mod server {
                 Ok(())
             })
         }
+        /// A direct portable host only opts in to its password-issued devices.
+        /// Legacy tokens, pairing devices, invites and other session kinds
+        /// must never become a second way into a password-only share.
+        #[cfg(any(windows, target_os = "macos", test))]
+        pub fn password_device(&self, token: &str) -> bool {
+            if !valid_hex(token, 64) {
+                return false;
+            }
+            let hash = token_hash(token);
+            self.record.lock().is_ok_and(|r| {
+                r.account.is_some()
+                    && matching_device(&r, &hash, &KeyProof::Token).is_some_and(|device| {
+                        device.summary.source == "password" && device.summary.guest.is_none()
+                    })
+            })
+        }
+
         pub fn authorized(&self, token: &str) -> bool {
             token.len() == 64
                 && token.bytes().all(|b| b.is_ascii_hexdigit())
@@ -1152,7 +1167,7 @@ mod server {
                     name: session.name.clone(),
                     permissions: session.permissions,
                     trusted: false,
-                    preapproved: tickets.preapproved,
+                    preapproved: !session.support && tickets.preapproved,
                 });
             }
             let record = self.record.lock().ok()?;
@@ -1400,6 +1415,43 @@ mod server {
             self.tickets.lock().is_ok_and(|t| !t.issuers.is_empty())
         }
 
+        /// Local Quick Support codes always require live guest approval,
+        /// even when an external issuer may preapprove its own tickets.
+        pub fn support_session(&self, key: &[u8; 32]) -> Result<Pairing> {
+            let mut tickets = self
+                .tickets
+                .lock()
+                .map_err(|_| anyhow::anyhow!("access unavailable"))?;
+            let instant = std::time::Instant::now();
+            tickets.sessions.retain(|_, s| s.live(instant));
+            ensure!(
+                tickets.sessions.len() < MAX_TICKET_SESSIONS,
+                "too many pending sessions"
+            );
+            let token = crate::identity::token();
+            tickets.sessions.insert(
+                token_hash(&token),
+                TicketSession {
+                    support: true,
+                    name: "Quick Support".into(),
+                    sid: crate::identity::token(),
+                    permissions: crate::protocol::Permissions {
+                        keyboard_mouse: true,
+                        ..Default::default()
+                    },
+                    device_key: key.to_vec(),
+                    deadline: instant + TICKET_START,
+                    max_session: Duration::from_secs(3600),
+                    started: None,
+                },
+            );
+            Ok(Pairing {
+                token,
+                fingerprint: self.legacy.fingerprint.clone(),
+                device_key: None,
+            })
+        }
+
         /// Exchange a session ticket for a one-session credential bound to the
         /// client key it names. `proves` checks the client's possession of that
         /// key. Each ticket id is accepted once.
@@ -1438,6 +1490,7 @@ mod server {
             tickets.sessions.insert(
                 token_hash(&token),
                 TicketSession {
+                    support: false,
                     name: verified.claims.sub.clone(),
                     sid: verified.claims.sid.clone(),
                     permissions: verified.permissions,
@@ -1647,18 +1700,6 @@ mod server {
         }
     }
 
-    /// Host: the device key a capable client sends before anything is issued
-    /// (`crate::e2e::Registration`). Missing, late or forged fails enrollment.
-    pub(crate) async fn read_device_key(
-        stream: &mut (impl tokio::io::AsyncRead + Unpin),
-        registration: &crate::e2e::Registration,
-    ) -> Result<DevicePublicKey> {
-        let packet = tokio::time::timeout(REGISTRATION_TIMEOUT, read_packet(stream))
-            .await
-            .context("device key timed out")??;
-        registration.open_request(&packet)
-    }
-
     /// A newly issued device credential.
     pub struct IssuedDevice {
         /// What the client receives (the host keeps only its hash).
@@ -1799,7 +1840,7 @@ mod server {
         .context("login timed out")?
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     mod tests {
         use super::*;
         const PASSWORD: &str = "Long test passphrase, not production!";
@@ -2684,9 +2725,8 @@ mod server {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use server::read_device_key;
-#[cfg(target_os = "linux")]
-pub use server::{ServerState, SessionLease, handle};
+pub use server::SessionLease;
+pub use server::{ServerState, handle};
 
 #[cfg(test)]
 mod tests {

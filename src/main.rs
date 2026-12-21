@@ -1,4 +1,6 @@
 mod access;
+mod appearance;
+#[cfg_attr(windows, path = "audio_windows.rs")]
 mod audio;
 mod bridge;
 #[cfg(target_os = "linux")]
@@ -8,6 +10,8 @@ mod client;
 mod clipboard;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod congestion;
+#[cfg(any(windows, target_os = "macos", all(test, target_os = "linux")))]
+mod direct_host;
 mod discovery;
 mod docs;
 mod e2e;
@@ -19,6 +23,7 @@ mod fullscreen;
 mod gamepad;
 #[cfg(target_os = "linux")]
 mod guests;
+#[cfg(not(windows))]
 mod hdr;
 mod hdr_present;
 #[cfg(target_os = "linux")]
@@ -28,8 +33,11 @@ mod host_admin;
 mod host_command;
 #[cfg(target_os = "linux")]
 mod host_ui;
-// Unix-wide: `teleport relay` uses it too, and runs on macOS.
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+mod mac_host;
+#[cfg(windows)]
+mod windows_host;
+// All clients use private files for session credentials and ticket keys.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod identity;
 mod key_options;
@@ -46,6 +54,10 @@ mod overlay;
 mod p2p;
 mod pacing;
 mod pairing;
+#[cfg(target_os = "linux")]
+mod pen;
+#[cfg(any(windows, target_os = "macos", all(test, target_os = "linux")))]
+mod portable_identity;
 mod presence;
 #[cfg(target_os = "linux")]
 mod privacy;
@@ -74,7 +86,11 @@ mod virtual_display;
 #[cfg(target_os = "linux")]
 mod virtual_mic;
 mod wake;
+#[cfg(target_os = "linux")]
+mod window_share;
 mod windowing;
+#[cfg(windows)]
+mod windows;
 #[cfg(target_os = "linux")]
 mod x11_cursor;
 
@@ -198,6 +214,9 @@ enum Command {
     /// Share a Linux desktop (or a synthetic test screen).
     #[cfg(target_os = "linux")]
     Host(Box<host::Options>),
+    /// Share the main screen with one direct guest. View-only by default.
+    #[cfg(any(windows, target_os = "macos"))]
+    Host(direct_host::Options),
     /// Open a native remote desktop window.
     Client(Box<client::Options>),
     /// Run a minimal MoQ relay (self-hosted alternative to a provider relay).
@@ -346,6 +365,22 @@ fn main() -> Result<()> {
         Some(Command::Metrics { command }) => return metrics::run(command),
         command => Cli { command },
     };
+    // Winit prefers Wayland even when the advertised socket has gone away.
+    // Keep the X11 fallback for the launcher in a stale Wayland session.
+    #[cfg(target_os = "linux")]
+    if matches!(&cli.command, None | Some(Command::Launcher))
+        && std::env::var_os("DISPLAY").is_some()
+        && std::env::var_os("WAYLAND_SOCKET").is_none()
+        && let Some(name) = std::env::var_os("WAYLAND_DISPLAY")
+        && !std::env::var_os("XDG_RUNTIME_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default()
+            .join(name)
+            .exists()
+    {
+        // Safety: before starting any workers or initializing GStreamer.
+        unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+    }
     // The privacy-mode restore paths must work with nothing but the
     // compositor; they never touch media.
     #[cfg(target_os = "linux")]
@@ -381,7 +416,7 @@ fn main() -> Result<()> {
         }
         _ => {}
     }
-    // Power commands use no media either.
+    // The launcher and power commands do not use media.
     match cli.command {
         Some(Command::WakeListen(options)) => wake::listen(options),
         Some(Command::Wake(options)) => {
@@ -396,14 +431,18 @@ fn main() -> Result<()> {
 
 fn run(command: Option<Command>) -> Result<()> {
     let cli = Cli { command };
-    // Key diagnostics and enrollment do not use media or scan desktop plugins.
+    // The launcher and key diagnostics do not need media plugin discovery.
     // SDL is still linked: its load-time library selection is isolated by the
     // Linux package wrapper before this process starts.
-    if !matches!(&cli.command, Some(Command::SecurityKey { .. })) {
+    #[cfg(not(windows))]
+    if !matches!(
+        &cli.command,
+        None | Some(Command::Launcher | Command::SecurityKey { .. })
+    ) {
         gstreamer::init()?;
     }
     let runtime = tokio::runtime::Runtime::new()?;
-    // SDL's macOS window/event loop must stay on the main OS thread.
+    // Native window event loops must stay on the main OS thread.
     match cli.command {
         Some(Command::LoginSystem {
             address,
@@ -510,6 +549,8 @@ fn run(command: Option<Command>) -> Result<()> {
         Some(Command::Metrics { command }) => metrics::run(command),
         #[cfg(target_os = "linux")]
         Some(Command::Host(options)) => runtime.block_on(host::run(*options)),
+        #[cfg(any(windows, target_os = "macos"))]
+        Some(Command::Host(options)) => runtime.block_on(direct_host::run(options)),
         #[cfg(target_os = "linux")]
         Some(Command::HostManager) => host_ui::run(),
         // Handled before media initialisation.
@@ -567,9 +608,15 @@ fn run(command: Option<Command>) -> Result<()> {
         Some(Command::Presence(options)) => runtime.block_on(presence::run(options)),
         Some(Command::Doctor { hdr }) => {
             media::doctor()?;
+            #[cfg(not(windows))]
             if hdr {
                 crate::hdr::doctor()?;
             }
+            #[cfg(windows)]
+            anyhow::ensure!(
+                !hdr,
+                "HDR presentation is not available on Windows; request an SDR stream"
+            );
             Ok(())
         }
         Some(Command::Pair { address, relay }) => {
@@ -616,7 +663,11 @@ fn run(command: Option<Command>) -> Result<()> {
             );
             Ok(())
         }
-        Some(Command::Launcher) | None => launcher::run(),
+        Some(Command::Launcher) | None => {
+            #[cfg(windows)]
+            windows::detach_own_console();
+            launcher::run()
+        }
     }
 }
 

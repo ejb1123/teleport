@@ -5,6 +5,11 @@ use std::{
     ptr::NonNull,
 };
 
+#[cfg(windows)]
+pub(crate) mod d3d11;
+#[cfg(target_os = "linux")]
+pub(crate) mod vaapi;
+
 #[repr(C)]
 #[derive(Default)]
 struct Output {
@@ -45,19 +50,25 @@ unsafe extern "C" {
         force_key: c_int,
     ) -> c_int;
     fn tp_receive_packet(codec: *mut c_void, output: *mut Output) -> c_int;
-    fn tp_receive_frame(codec: *mut c_void, output: *mut Output) -> c_int;
+    fn tp_receive_frame(codec: *mut c_void, output: *mut Output, output_format: c_int) -> c_int;
+    fn tp_copy_frame(codec: *const c_void, data: *mut u8, size: c_int) -> c_int;
     fn tp_codec_flush(codec: *mut c_void);
     fn tp_gpu_frame_free(frame: *mut c_void);
+    #[cfg(target_os = "macos")]
+    fn tp_videotoolbox_image(
+        frame: *const c_void,
+        width: *mut c_int,
+        height: *mut c_int,
+        cosited: *mut c_int,
+    ) -> *mut c_void;
     #[cfg(any(test, target_os = "linux"))]
     fn tp_codec_set_bitrate(codec: *mut c_void, kbps: c_int) -> c_int;
     fn tp_codec_error(error: c_int, buffer: *mut c_char, length: c_int);
-    #[cfg(target_os = "linux")]
     fn tp_codec_available(encoder: c_int, name: *const c_char) -> c_int;
     fn tp_log_install(sink: extern "C" fn(c_int, *const c_char));
 }
 
 /// Whether this FFmpeg build has an encoder (or decoder) called `name`.
-#[cfg(target_os = "linux")]
 pub fn available(encoder: bool, name: &str) -> bool {
     let Ok(name) = CString::new(name) else {
         return false;
@@ -148,7 +159,7 @@ pub struct Config {
     pub height: u32,
     pub fps: u32,
     pub kbps: u32,
-    /// 0 = RGB24, 1 = NV12, 2 = P010LE, 3 = GPU frame (CUDA or VA-API).
+    /// 0 = RGB24, 1 = NV12, 2 = P010LE, 3 = GPU frame (CUDA, VA-API or VideoToolbox).
     pub output: i32,
     /// Encoder keyframe interval in frames; 0 keeps the fps/4 default.
     pub gop: u32,
@@ -239,6 +250,25 @@ pub struct Frame {
 impl Codec {
     pub fn new(config: Config) -> Result<Self> {
         route_log();
+        #[cfg(target_os = "linux")]
+        let config = {
+            let mut config = config;
+            if (config.name == "vaapi" || config.name.ends_with("_vaapi"))
+                && let Some(node) = vaapi::device_override()
+            {
+                config.name.push('@');
+                config.name.push_str(&node);
+            }
+            if let Some((base, node)) = config.name.split_once('@')
+                && (base == "vaapi" || base.ends_with("_vaapi"))
+            {
+                ensure!(
+                    vaapi::valid_node(node),
+                    "invalid VA-API render node {node:?}"
+                );
+            }
+            config
+        };
         let name = CString::new(config.name.as_str())?;
         let mut error = 0;
         let pointer = unsafe {
@@ -324,7 +354,7 @@ impl Codec {
             if self.config.encoder {
                 tp_receive_packet(self.pointer.as_ptr(), &mut output)
             } else {
-                tp_receive_frame(self.pointer.as_ptr(), &mut output)
+                tp_receive_frame(self.pointer.as_ptr(), &mut output, self.config.output)
             }
         };
         if check(result)? == 0 {
@@ -346,17 +376,28 @@ impl Codec {
             }));
         }
         ensure!(
-            !output.data.is_null() && output.size > 0 && output.size <= 128 * 1024 * 1024,
+            output.size > 0 && output.size <= 128 * 1024 * 1024,
             "invalid FFmpeg output allocation"
         );
-        if !self.config.encoder {
+        let bytes = if self.config.encoder {
+            ensure!(!output.data.is_null(), "empty FFmpeg packet");
+            unsafe { std::slice::from_raw_parts(output.data, output.size as usize) }.to_vec()
+        } else {
             crate::protocol::validate_video_size(
                 output.width.try_into()?,
                 output.height.try_into()?,
             )?;
-        }
-        let bytes =
-            unsafe { std::slice::from_raw_parts(output.data, output.size as usize) }.to_vec();
+            let mut bytes = Vec::with_capacity(output.size as usize);
+            // The decoder's AVFrame remains borrowed under &mut self. With
+            // alignment 1, av_image_copy_to_buffer initializes the full packed
+            // image and returns the exact number of bytes written.
+            let written = check(unsafe {
+                tp_copy_frame(self.pointer.as_ptr(), bytes.as_mut_ptr(), output.size)
+            })?;
+            ensure!(written == output.size, "incomplete FFmpeg frame");
+            unsafe { bytes.set_len(written as usize) };
+            bytes
+        };
         Ok(Some(Frame {
             bytes,
             width: output.width as u32,
@@ -453,7 +494,7 @@ unsafe impl Send for TestDmabuf {}
 #[cfg(all(test, target_os = "linux"))]
 unsafe impl Sync for TestDmabuf {}
 
-/// A reference to a decoded CUDA or VA-API frame kept on the GPU (decoder
+/// A reference to a decoded hardware frame kept on the GPU (decoder
 /// output 3). Holding it keeps one decoder surface alive; dropping it
 /// releases it.
 pub struct GpuFrame(NonNull<c_void>);
@@ -461,6 +502,30 @@ pub struct GpuFrame(NonNull<c_void>);
 // Safety: an AVFrame reference is reference-counted and may be released or
 // read (with its CUDA context pushed, or via a VA-API export) from any thread.
 unsafe impl Send for GpuFrame {}
+
+// Safety: on macOS a shared frame exposes only immutable AVFrame metadata
+// and the borrowed, read-only CVPixelBuffer. The last Arc releases it.
+#[cfg(target_os = "macos")]
+unsafe impl Sync for GpuFrame {}
+
+#[cfg(target_os = "macos")]
+impl GpuFrame {
+    /// A borrowed, limited-range BT.709 CVPixelBufferRef, dimensions and
+    /// horizontal chroma siting. Keep the AVFrame alive during GPU use.
+    pub fn videotoolbox_image(&self) -> Result<(NonNull<c_void>, u32, u32, bool)> {
+        let (mut width, mut height, mut cosited) = (0, 0, 0);
+        let pixel = unsafe {
+            tp_videotoolbox_image(self.0.as_ptr(), &mut width, &mut height, &mut cosited)
+        };
+        Ok((
+            NonNull::new(pixel)
+                .context("missing VideoToolbox pixel buffer or unsupported BT.709 metadata")?,
+            width.try_into()?,
+            height.try_into()?,
+            cosited != 0,
+        ))
+    }
+}
 
 impl Drop for GpuFrame {
     fn drop(&mut self) {
@@ -483,7 +548,7 @@ unsafe extern "C" {
         height: c_int,
         framebuffer_height: c_int,
     ) -> c_int;
-    fn tp_cuda_gl_free(presenter: *mut c_void);
+    fn tp_cuda_gl_free(presenter: *mut c_void, context_current: c_int);
     fn tp_vaapi_egl_new(get: GetProc) -> *mut c_void;
     fn tp_vaapi_egl_render_node(presenter: *const c_void) -> *const c_char;
     fn tp_vaapi_egl_draw(
@@ -495,7 +560,7 @@ unsafe extern "C" {
         height: c_int,
         framebuffer_height: c_int,
     ) -> c_int;
-    fn tp_vaapi_egl_free(presenter: *mut c_void);
+    fn tp_vaapi_egl_free(presenter: *mut c_void, context_current: c_int);
     #[cfg(test)]
     fn tp_cuda_gl_self_test(frame: *const c_void, rgba: *mut u8) -> c_int;
     #[cfg(test)]
@@ -527,6 +592,7 @@ pub enum GpuInterop {
 #[cfg(target_os = "linux")]
 pub struct GlPresenter {
     pointer: NonNull<c_void>,
+    context_lost: bool,
     interop: GpuInterop,
     render_node: Option<String>,
 }
@@ -539,6 +605,7 @@ impl GlPresenter {
         NonNull::new(unsafe { tp_cuda_gl_new(get) }).map(|pointer| Self {
             pointer,
             interop: GpuInterop::Cuda,
+            context_lost: false,
             render_node: None,
         })
     }
@@ -556,12 +623,19 @@ impl GlPresenter {
         Some(Self {
             pointer,
             interop: GpuInterop::Vaapi,
+            context_lost: false,
             render_node,
         })
     }
 
     pub fn interop(&self) -> GpuInterop {
         self.interop
+    }
+
+    /// The GL driver will reclaim GL objects with the destroyed context.
+    /// Still release host allocations and CUDA registrations on drop.
+    pub fn context_lost(&mut self) {
+        self.context_lost = true;
     }
 
     /// The decoder that produces frames this presenter can draw: CUDA, or
@@ -607,8 +681,12 @@ impl Drop for GlPresenter {
     fn drop(&mut self) {
         unsafe {
             match self.interop {
-                GpuInterop::Cuda => tp_cuda_gl_free(self.pointer.as_ptr()),
-                GpuInterop::Vaapi => tp_vaapi_egl_free(self.pointer.as_ptr()),
+                GpuInterop::Cuda => {
+                    tp_cuda_gl_free(self.pointer.as_ptr(), (!self.context_lost).into())
+                }
+                GpuInterop::Vaapi => {
+                    tp_vaapi_egl_free(self.pointer.as_ptr(), (!self.context_lost).into())
+                }
             }
         }
     }
@@ -666,6 +744,7 @@ mod tests {
         }
     }
     #[test]
+    #[cfg_attr(windows, ignore = "Windows bundle omits HEVC and AV1 encoders")]
     fn direct_library_roundtrip_and_flush_both_codecs() -> Result<()> {
         for hevc in [false, true] {
             let config = software_config(hevc);
@@ -699,6 +778,7 @@ mod tests {
         Ok(())
     }
     #[test]
+    #[cfg_attr(windows, ignore = "Windows bundle omits HEVC and AV1 encoders")]
     fn forced_keyframe_starts_new_gop_mid_interval() -> Result<()> {
         for hevc in [false, true] {
             // 30 fps gives a 7-frame GOP; frame 3 is mid-interval.
@@ -812,6 +892,7 @@ mod tests {
         Ok(())
     }
     #[test]
+    #[cfg_attr(windows, ignore = "Windows bundle omits HEVC and AV1 encoders")]
     fn x264_bitrate_changes_in_place_and_x265_requires_reopen() -> Result<()> {
         let config = Config {
             width: 320,
@@ -945,6 +1026,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "Windows bundle omits HEVC and AV1 encoders")]
     fn hdr_ten_bit_roundtrip_and_sdr_rejection() -> Result<()> {
         let config = Config {
             hdr: true,
@@ -999,7 +1081,7 @@ mod tests {
     /// Four flat quadrants (limited-range NV12, YUV444P for `chroma444`,
     /// P010 for `ten_bit`): grey, red-ish, green-ish, blue-ish, encoded with
     /// libx264, libx265 or SVT-AV1. Returns the config and packets.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn quadrant_stream(
         width: usize,
         height: usize,
@@ -1065,7 +1147,7 @@ mod tests {
         Ok((config, packets))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn decode_last(config: &Config, packets: &[Vec<u8>], name: &str, output: i32) -> Result<Frame> {
         let mut decoder = Codec::new(Config {
             encoder: false,
@@ -1085,7 +1167,7 @@ mod tests {
 
     /// Compare quadrant centres of a bottom-up RGBA readback with the CPU
     /// RGB24 decode, within ±4 per channel.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn compare_quadrants(cpu: &Frame, rgba: &[u8], width: usize, height: usize) -> Result<()> {
         for (cx, cy) in [
             (width / 4, height / 4),
@@ -1101,6 +1183,46 @@ mod tests {
                     "pixel ({cx},{cy}): GPU {actual:?} vs CPU {expected:?}"
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires native Windows D3D11VA and SDL D3D11 on the same adapter"]
+    fn d3d11va_presentation_matches_cpu_decode() -> Result<()> {
+        use sdl2::pixels::PixelFormatEnum;
+        let (_sdl, video) = crate::windowing::init()?;
+        let window = video.window("D3D11VA test", 640, 360).hidden().build()?;
+        let mut canvas = window.into_canvas().accelerated().build()?;
+        let mut presenter = d3d11::Presenter::new(&canvas).context("no SDL D3D11 renderer")?;
+        let creator = canvas.texture_creator();
+        let mut texture = None;
+        let (w, h) = (640, 360);
+        let (config, packets) =
+            quadrant_stream(w, h, crate::protocol::VideoCodec::H264, false, false)?;
+        let cpu = decode_last(&config, &packets, "software", 0)?;
+        let gpu = decode_last(&config, &packets, "d3d11va", 3)?;
+        let frame = gpu.gpu.context("no D3D11 surface")?;
+        crate::client::set_nv12_conversion();
+        // Reuse the same keyed texture to test the handoff in both directions.
+        for _ in 0..2 {
+            presenter.transfer(&creator, &mut texture, (w as u32, h as u32), &frame)?;
+            canvas
+                .copy(texture.as_ref().unwrap(), None, None)
+                .map_err(anyhow::Error::msg)?;
+            let rgba = canvas
+                .read_pixels(None, PixelFormatEnum::RGBA32)
+                .map_err(anyhow::Error::msg)?;
+            ensure!(rgba.len() == w * h * 4, "unexpected readback dimensions");
+            let bottom_up = rgba
+                .chunks_exact(w * 4)
+                .rev()
+                .flatten()
+                .copied()
+                .collect::<Vec<_>>();
+            compare_quadrants(&cpu, &bottom_up, w, h)?;
+            canvas.present();
         }
         Ok(())
     }
@@ -1158,12 +1280,7 @@ mod tests {
             eprintln!("SKIP: set TELEPORT_TEST_HARDWARE=1 on a machine with VA-API and EGL");
             return Ok(());
         }
-        let mut nodes: Vec<String> = std::fs::read_dir("/dev/dri")?
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path().to_string_lossy().into_owned())
-            .filter(|path| path.starts_with("/dev/dri/renderD"))
-            .collect();
-        nodes.sort();
+        let nodes = vaapi::nodes();
         let mut passed = 0;
         use crate::protocol::VideoCodec::{Av1, H264, H265};
         for (width, height, iterations, codec) in [
@@ -1528,6 +1645,95 @@ mod tests {
         Ok(())
     }
 
+    /// Compare scrolling desktop detail against the previous automatic rate.
+    /// Score the decoded luma against the exact source identified by its PTS.
+    #[test]
+    #[ignore = "quality benchmark; requires NVENC"]
+    fn scrolling_detail_benchmark() -> Result<()> {
+        if std::env::var("TELEPORT_TEST_HARDWARE").as_deref() != Ok("1") {
+            eprintln!(
+                "SKIPPED scrolling_detail_benchmark: set TELEPORT_TEST_HARDWARE=1 with NVENC"
+            );
+            return Ok(());
+        }
+        for (width, height, fps, previous) in [
+            (1920usize, 1080usize, 240, 40_000),
+            (2560, 1440, 120, 28_284),
+            (3840, 2160, 60, 29_859),
+        ] {
+            // A tall page of high-contrast, one-pixel strokes with whitespace
+            // between words. Scroll by a non-block-aligned amount each frame.
+            let frames = 90;
+            let mut page = vec![32u8; width * (height + frames * 7)];
+            for (y, line) in page.chunks_exact_mut(width).enumerate() {
+                if y % 18 >= 12 {
+                    continue;
+                }
+                for (x, pixel) in line.iter_mut().enumerate() {
+                    let glyph = (y / 18 * width + x / 9) as u32;
+                    let bits = glyph.wrapping_mul(0x9e37_79b9).rotate_left((y % 18) as u32);
+                    if x % 9 < 7 && x % 81 < 63 && bits >> (x % 9) & 1 == 1 {
+                        *pixel = 220;
+                    }
+                }
+            }
+            let area = width * height;
+            let source = |n: usize| &page[n * 7 * width..][..area];
+            let mut raw = vec![128; area * 3 / 2];
+            let auto = crate::protocol::auto_bitrate(width as u32, height as u32, fps);
+            for kbps in [previous, auto] {
+                let config = Config {
+                    name: "h264_nvenc".into(),
+                    width: width as u32,
+                    height: height as u32,
+                    fps,
+                    kbps,
+                    gop: frames as u32,
+                    ..software_config(false)
+                };
+                let mut encoder = Codec::new(config.clone())?;
+                let mut decoder = Codec::new(Config {
+                    encoder: false,
+                    name: "software".into(),
+                    ..config
+                })?;
+                let mut squared_error = 0u64;
+                let mut count = 0;
+                let mut bytes = 0;
+                for n in 0..frames {
+                    raw[..area].copy_from_slice(source(n));
+                    encoder.submit(&raw, n as u64 + 1)?;
+                    while let Some(packet) = encoder.receive()? {
+                        bytes += packet.bytes.len();
+                        decoder
+                            .submit(&packet.bytes, packet.pts.context("missing encoder PTS")?)?;
+                        while let Some(frame) = decoder.receive()? {
+                            let index = frame.pts.context("missing decoder PTS")? as usize - 1;
+                            ensure!(index == count, "unexpected decoded frame {index}");
+                            count += 1;
+                            // Sample every 17th pixel, rotating the offset across frames.
+                            for i in (index % 17..area).step_by(17) {
+                                squared_error += (i32::from(source(index)[i])
+                                    - i32::from(frame.bytes[i]))
+                                .pow(2) as u64;
+                            }
+                        }
+                    }
+                }
+                ensure!(count == frames, "decoded {count}/{frames}");
+                let samples = (0..frames)
+                    .map(|n| (n % 17..area).step_by(17).len())
+                    .sum::<usize>();
+                let psnr = 10.0 * (255.0 * 255.0 * samples as f64 / squared_error as f64).log10();
+                eprintln!(
+                    "DETAIL {width}x{height}@{fps} target {kbps} kbps, actual {:.2} Mbps, luma {psnr:.2} dB",
+                    bytes as f64 * 8.0 * f64::from(fps) / frames as f64 / 1e6
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Client decode capacity at high rates: 2560x1440 NVENC H.264 of moving
     /// content at 180 FPS (auto bitrate, one group), decoded as fast as
     /// possible by CUDA into CPU NV12 (headless and CPU presentation) and
@@ -1619,16 +1825,14 @@ mod tests {
             ("hevc_nvenc", None, true, false),
             ("hevc_nvenc", None, false, true),
         ];
-        let mut nodes: Vec<String> = std::fs::read_dir("/dev/dri")?
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path().to_string_lossy().into_owned())
-            .filter(|path| path.starts_with("/dev/dri/renderD"))
-            .collect();
-        nodes.sort();
+        let nodes = vaapi::nodes();
         for node in nodes {
             targets.push(("h264_vaapi", Some(node.clone()), false, false));
             targets.push(("hevc_vaapi", Some(node.clone()), false, false));
             targets.push(("hevc_vaapi", Some(node), false, true));
+        }
+        if let Ok(backend) = std::env::var("TELEPORT_TEST_ENCODER") {
+            targets.retain(|(name, ..)| name.split_once('_').is_some_and(|(_, b)| b == backend));
         }
         let mut passed = 0;
         for (name, node, chroma444, ten_bit) in targets {
@@ -1644,7 +1848,9 @@ mod tests {
                     if ten_bit { " 10-bit" } else { "" }
                 );
                 let config = Config {
-                    name: name.into(),
+                    name: node
+                        .as_ref()
+                        .map_or_else(|| name.to_owned(), |node| format!("{name}@{node}")),
                     width: size.0,
                     height: size.1,
                     kbps: 4000,

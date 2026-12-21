@@ -74,7 +74,7 @@ logged (`connection path chosen: relay (end-to-end encrypted)`, with
 
 ## Launcher
 
-Select a saved desktop and click **Relay** (next to **Sign in again**):
+Open **••• → Relay settings** on a saved desktop:
 
 - **Relay URL** — `moqt://relay.example:4444` or a provider's `https://` URL.
   Clear it and save to remove the relay (and its saved key).
@@ -487,7 +487,7 @@ teleport client <host> --relay https://draft-14.cloudflare.mediaoverquic.com/
 ```
 
 No `--relay-fingerprint` (the certificate is checked against system roots)
-and no `--relay-key`. The launcher's **Relay** dialog takes the same URL.
+and no `--relay-key`. The launcher's **Relay settings** dialog takes the same URL.
 
 A *provisioned* relay (Cloudflare's provisioning API, July 2026) is an
 isolated scope that only holders of its tokens can use:

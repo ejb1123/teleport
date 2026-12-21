@@ -15,6 +15,17 @@
       ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
       environment = pkgs: {
+        mesaRuntime = pkgs.replaceVars ./nix/mesa-runtime.sh { mesa = pkgs.mesa; };
+        # winit and softbuffer load these at runtime, so the linker cannot
+        # infer the full search path from the binary's dependencies.
+        launcherLibPath = pkgs.lib.makeLibraryPath [
+          pkgs.libxkbcommon
+          pkgs.libx11
+          pkgs.libxcursor
+          pkgs.libxi
+          pkgs.libxcb
+          pkgs.wayland
+        ];
         vaDrivers = pkgs.buildEnv {
           name = "teleport-va-drivers";
           paths = [
@@ -153,10 +164,14 @@
               install -Dm644 packaging/pam/teleport.arch $out/share/teleport/teleport.pam.arch
             '';
             postFixup = ''
+              ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+                # The relocatable bundle also follows the executable's RPATH.
+                patchelf --add-rpath "${deps.launcherLibPath}" $out/bin/teleport
+              ''}
               wrapProgram $out/bin/teleport \
                 ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
                   --unset LD_LIBRARY_PATH --unset LD_PRELOAD \
-                  --run '. ${pkgs.replaceVars ./nix/mesa-runtime.sh { mesa = pkgs.mesa; }}' \
+                  --run '. ${deps.mesaRuntime}' \
                   --unset SDL_DYNAMIC_API --unset SDL3_DYNAMIC_API \
                   --set FONTCONFIG_FILE "${import ./nix/fontconfig.nix { inherit pkgs; }}" \
                   --set FONTCONFIG_PATH "${pkgs.fontconfig.out}/etc/fonts" \
@@ -223,6 +238,10 @@
             format = "rpm";
           };
         }
+        # Windows client, cross-compiled with MinGW-w64 (docs/windows.md).
+        // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          teleport-windows = (import ./nix/windows.nix { inherit pkgs; }).zip;
+        }
       );
       formatter = forAllSystems (system: nixpkgs.legacyPackages.${system}.nixfmt);
       devShells = forAllSystems (
@@ -249,6 +268,8 @@
               ++ deps.media
               ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
                 pkgs.xorg-server
+                # tools/check-gpu.sh reads Cargo's test executable path.
+                pkgs.jq
                 # tests/network.rs: netem link shaping in a user namespace
                 pkgs.iproute2
                 pkgs.util-linux
@@ -258,11 +279,38 @@
             TELEPORT_FONT = "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf";
             TELEPORT_LIBFIDO2 = "${pkgs.lib.getLib pkgs.libfido2}/lib/libfido2${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}";
             shellHook = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+              . ${deps.mesaRuntime}
+              export LD_LIBRARY_PATH="${deps.launcherLibPath}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
               export LIBVA_DRIVERS_PATH="''${LIBVA_DRIVERS_PATH:-${deps.vaDrivers}/lib/dri}"
               ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isx86_64 ''export ONEVPL_PRIORITY_PATH="''${ONEVPL_PRIORITY_PATH:-${pkgs.vpl-gpu-rt}/lib}"''}
               export GST_REGISTRY="''${GST_REGISTRY:-''${XDG_CACHE_HOME:-$HOME/.cache}/teleport/${builtins.baseNameOf (toString deps.vaDrivers)}-registry.bin}"
             '';
           };
+        }
+        # `nix develop .#windows`: cargo builds and lints x86_64-pc-windows-gnu.
+        // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          windows =
+            let
+              windows = import ./nix/windows.nix { inherit pkgs; };
+              inherit (windows) w;
+            in
+            w.mkShell (
+              {
+                depsBuildBuild = [ pkgs.stdenv.cc ];
+                nativeBuildInputs = [
+                  w.buildPackages.cargo
+                  w.buildPackages.rustc
+                  w.buildPackages.clippy
+                  pkgs.rustfmt
+                  w.buildPackages.pkg-config
+                ];
+                buildInputs = windows.libraries;
+                # Build scripts run on Linux.
+                CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "${pkgs.stdenv.cc}/bin/cc";
+                CC_x86_64_unknown_linux_gnu = "${pkgs.stdenv.cc}/bin/cc";
+              }
+              // windows.setEnv
+            );
         }
       );
     };

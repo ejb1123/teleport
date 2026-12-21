@@ -10,10 +10,7 @@ use clap::Args;
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
@@ -35,7 +32,7 @@ const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(100);
 /// still bounding recovery if a request itself is lost.
 const LONG_KEY_INTERVAL_SECONDS: u32 = 4;
 
-/// Session bitrate up to 60 FPS when `--bitrate` is left automatic (kbit/s).
+/// Base session bitrate for automatic sizing (kbit/s).
 const DEFAULT_BITRATE: u32 = 8000;
 
 /// Minimum spacing of video reconfigurations (each may restart the encoder).
@@ -97,10 +94,11 @@ pub struct Options {
     /// Bind address (UDP). Use 0.0.0.0:4443 for LAN access.
     #[arg(long, default_value = "127.0.0.1:4443")]
     pub listen: String,
-    /// What to capture: `portal` (Wayland), `x11`, `kms` (the framebuffer a
+    /// What to capture: `window` (one locally selected portal window,
+    /// view-only for everyone), `portal` (Wayland), `x11`, `kms` (the framebuffer a
     /// display shows, for kiosk compositors; needs CAP_SYS_ADMIN and is
     /// view-only, docs/kms-capture.md), `test`, or `auto` (portal or X11).
-    #[arg(long, default_value = "auto", value_parser = ["auto", "portal", "x11", "kms", "test"])]
+    #[arg(long, default_value = "auto", value_parser = ["auto", "portal", "window", "x11", "kms", "test"])]
     pub source: String,
     /// With `--source kms`: the DRM device (default: the first /dev/dri/card*
     /// with an active display).
@@ -119,9 +117,8 @@ pub struct Options {
     pub width: u32,
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(1..=240))]
     pub fps: u32,
-    /// Video bitrate in kilobits per second. 0 (the default) picks one per
-    /// session: 8000 up to 60 fps, scaled for size and rate above
-    /// (`protocol::high_rate_bitrate`).
+    /// Video bitrate in kilobits per second. The default (0) scales an
+    /// 8000 kbit/s baseline with resolution and frame rate.
     #[arg(long, default_value_t = 0, value_parser = parse_bitrate)]
     pub bitrate: u32,
     /// Persistent private identity directory; keeps paired clients valid across restarts.
@@ -197,14 +194,18 @@ pub struct Options {
     #[arg(long)]
     pub audio_source: Option<String>,
     /// Desktop audio encoding for clients that do not choose: `opus`, or
-    /// `pcm` (uncompressed 48 kHz stereo, ~1.5 Mbit/s, for unconstrained
-    /// links). Clients from before audio options always get Opus.
+    /// `pcm` (48 kHz S16, 1.5 Mbps stereo to 6.1 Mbps 7.1).
+    /// Clients from before audio options always get Opus.
     #[arg(long, value_enum, default_value_t = protocol::AudioFormat::Opus)]
     pub audio_format: protocol::AudioFormat,
     /// Opus bitrate in kbit/s for clients that do not choose: 64, 96, 128,
     /// 192, 256 or 510.
     #[arg(long, default_value_t = protocol::DEFAULT_AUDIO_BITRATE, value_parser = protocol::parse_audio_bitrate)]
     pub audio_bitrate: u32,
+    /// Desktop audio layout for compatible clients: 2 (stereo), 6 (5.1),
+    /// or 8 (7.1). Choose a monitor with matching speaker channels.
+    #[arg(long, default_value_t = 2, value_parser = protocol::parse_audio_channels)]
+    pub audio_channels: u8,
     /// Offer clients a virtual microphone: while a client sends its
     /// microphone (`teleport client --mic`), applications here can record it
     /// from the "Teleport Microphone" input (PipeWire; audio.md).
@@ -216,6 +217,10 @@ pub struct Options {
     /// Allow explicit text clipboard send/fetch requests from the paired client.
     #[arg(long)]
     pub clipboard: bool,
+    /// Offer a system-wide virtual pen to clients with keyboard/mouse
+    /// control. Requires write access to /dev/uinput.
+    #[arg(long)]
+    pub pen: bool,
     /// Open one-time code enrollment on TCP at the same port for five minutes.
     #[arg(long)]
     pub pair: bool,
@@ -240,7 +245,7 @@ pub struct Options {
     /// The session streams 10-bit SDR (the client asked in `SelectCodec`).
     #[arg(skip)]
     pub ten_bit: bool,
-    /// Set while a network step-down streams below `width`/`fps`
+    /// Set while an adaptive step-down streams below `width`/`fps`
     /// (`Desktop::stepped_down`); `width` and `fps` then hold the step.
     #[arg(skip)]
     pub stepped_down: Option<protocol::SteppedDown>,
@@ -293,8 +298,7 @@ pub struct Options {
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=1440))]
     pub guest_idle_minutes: u64,
     /// Total video bitrate for all sessions in kbit/s (0: no cap). The
-    /// shared encoder runs at most at this divided by the number of
-    /// sessions, so each gets an equal share.
+    /// budget is divided across sessions and active video streams.
     #[arg(long, default_value_t = 0, value_parser = parse_bitrate)]
     pub bandwidth_cap: u32,
     /// Seconds a guest waits for the host's approval before it is denied.
@@ -367,6 +371,21 @@ pub struct HardwareFormats {
 }
 
 pub async fn run(mut options: Options) -> Result<()> {
+    if options.source == "window" {
+        ensure!(
+            options.audio_source.is_none()
+                && !options.clipboard
+                && !options.pen
+                && !options.microphone
+                && !options.allow_ssh_agent
+                && !options.allow_suspend
+                && !options.wake_relay
+                && !options.unlock_on_system_login
+                && !options.lock_on_last_disconnect
+                && options.privacy_mode == PrivacyMode::Off,
+            "--source window is view-only and incompatible with desktop audio, clipboard, pen, microphone, agent forwarding, power, session controls or privacy mode"
+        );
+    }
     if let Some(path) = &options.events_file {
         crate::events::open(path)?;
     }
@@ -456,11 +475,11 @@ pub async fn run(mut options: Options) -> Result<()> {
         options.wake_relay,
         options.allow_suspend,
     );
-    let test_source = options.source == "test";
+    let disable_session_control = matches!(options.source.as_str(), "window" | "test");
     let (wake, secure_attention) = tokio::task::spawn_blocking(move || {
         (
             crate::wake::host::info(&listen, wake_relay, suspend),
-            !test_source && crate::session_lock::available(),
+            !disable_session_control && crate::session_lock::available(),
         )
     })
     .await?;
@@ -479,7 +498,7 @@ pub async fn run(mut options: Options) -> Result<()> {
             crate::docs::page("wake-and-unattended.md")
         );
     }
-    options.wake = Some(wake);
+    options.wake = (options.source != "window").then_some(wake);
     options.secure_attention = secure_attention;
     // The session engine owns the capture while sessions run; it is back
     // here whenever serve() returns.
@@ -828,6 +847,7 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
                 if let Some(capture) = idle.as_mut()
                     && capture.portal_closed()
                 {
+                    ensure!(!capture.window_only(), "window sharing ended");
                     restore_capture(capture).await;
                 }
                 continue;
@@ -1259,12 +1279,16 @@ async fn engine_run(
 /// not (the displays may have been off). Failures are logged; the session then
 /// reports the capture error to the client.
 async fn restore_capture(capture: &mut Capture) {
+    if capture.window_only() {
+        return;
+    }
     for attempt in 1..=5 {
         if !capture.is_lost() {
             return;
         }
         match capture.reopen().await {
             Ok(()) => tracing::info!("desktop portal session recreated before the next client"),
+            Err(error) if crate::capture::portal_cancelled(&error) => return,
             Err(error) => {
                 tracing::warn!(
                     attempt,
@@ -1300,7 +1324,10 @@ async fn reopen_capture(capture: &mut Capture) -> Result<()> {
         attempt += 1;
         match capture.reopen().await {
             Ok(()) => return Ok(()),
-            Err(error) if attempt < PORTAL_REOPEN_ATTEMPTS => {
+            Err(error)
+                if attempt < PORTAL_REOPEN_ATTEMPTS
+                    && !crate::capture::portal_cancelled(&error) =>
+            {
                 tracing::warn!(
                     attempt,
                     error = format!("{error:#}"),
@@ -1385,6 +1412,7 @@ struct Shared {
     monitors: Vec<moq_net::track::Producer>,
     /// Desktop audio in the first session's format and bitrate.
     audio: Option<(protocol::AudioSettings, moq_net::track::Producer)>,
+    surround: Option<moq_net::track::Producer>,
 }
 
 /// What a session's client declared (`Event::ClientFeatures`).
@@ -1411,7 +1439,7 @@ struct Session {
     /// Input, connection watcher, pointer datagrams, forwarders.
     tasks: Vec<AbortOnDrop>,
     pointer: bool,
-    last_motion: Arc<AtomicU64>,
+    pointer_order: Arc<Mutex<PointerOrder>>,
     /// Its host pad slots: `pad_block * MAX_GAMEPADS ..` (`crate::gamepad`).
     pad_block: u8,
     features: Features,
@@ -1442,12 +1470,15 @@ enum Screen {
 /// Every session on the desktop, keyboard/mouse arbitration and the
 /// session policy (docs/guests.md).
 struct Members {
+    window_only: bool,
     sessions: BTreeMap<crate::guests::SessionId, Session>,
     /// Join order: the stream leader is the first owner, else the first
     /// session.
     order: Vec<crate::guests::SessionId>,
     arbiter: crate::guests::Arbiter,
     policy: crate::guests::Policy,
+    /// The primary plus distinct auxiliary tracks, each available to every viewer.
+    video_streams: usize,
     /// Approval requests shown to owners' clients.
     announced: std::collections::BTreeSet<crate::guests::SessionId>,
     /// Sessions whose updates track failed: removed by the loop.
@@ -1461,17 +1492,27 @@ struct Members {
 }
 
 impl Members {
-    fn new(policy: crate::guests::Policy) -> Self {
+    fn new(policy: crate::guests::Policy, window_only: bool) -> Self {
         Self {
+            window_only,
             sessions: BTreeMap::new(),
             order: Vec::new(),
             arbiter: crate::guests::Arbiter::default(),
             policy,
+            video_streams: 1,
             announced: Default::default(),
             failed: Vec::new(),
             primary: None,
             stream_audio: None,
         }
+    }
+
+    fn current_role(&self, member: &Member) -> Option<crate::access::SessionRole> {
+        let mut role = member.current_role()?;
+        if self.window_only {
+            role.permissions = Default::default();
+        }
+        Some(role)
     }
 
     fn leader(&self) -> Option<crate::guests::SessionId> {
@@ -1568,6 +1609,8 @@ impl Members {
         };
         desktop.ssh_agent = info.ssh_agent && session.ssh_agent;
         desktop.clipboard = info.clipboard && session.role.permissions.clipboard;
+        desktop.pen =
+            info.pen && (session.role.is_owner() || session.role.permissions.keyboard_mouse);
         if !session.role.is_owner() {
             // Xbox pads only (`crate::guests::guest_pad`).
             desktop.gamepad_types.clear();
@@ -1649,8 +1692,21 @@ impl Members {
     /// Whether `from` may send `event` now: permissions, keyboard/mouse
     /// control and stream leadership, decided here before anything is
     /// injected or changed.
-    fn screen(&mut self, from: crate::guests::SessionId, event: &Event, now: Instant) -> Screen {
+    fn screen(
+        &mut self,
+        from: crate::guests::SessionId,
+        event: &Event,
+        now: Instant,
+        capture: &Capture,
+    ) -> Screen {
         use crate::guests::{Admission, Need, need};
+        // An unavailable tablet must never take control from another session.
+        if matches!(event, Event::Pen(_)) && !capture.pen_available() {
+            return Screen::Drop;
+        }
+        if self.window_only && !crate::window_share::permits(event) {
+            return Screen::Drop;
+        }
         let Some(session) = self.sessions.get(&from) else {
             // Left (or removed) while this was queued.
             return Screen::Drop;
@@ -1807,6 +1863,16 @@ impl Members {
         }
     }
 
+    fn stream_share(&self) -> Option<u32> {
+        self.policy
+            .share(self.sessions.len().max(1) * self.video_streams)
+    }
+
+    fn auxiliary_limit(&self, requested: u32) -> u32 {
+        self.stream_share()
+            .map_or(requested, |share| share.min(requested))
+    }
+
     /// The encoder bitrate allowed for `target` (the leader's): every other
     /// session's own rate control, each pulling it down to a quarter at
     /// most (one bad link must not ruin everyone's picture; that session
@@ -1821,7 +1887,7 @@ impl Members {
                 limit = limit.min(rates.target().max(target / 4));
             }
         }
-        if let Some(share) = self.policy.share(self.sessions.len()) {
+        if let Some(share) = self.stream_share() {
             limit = limit.min(share);
         }
         limit.max(protocol::MIN_BITRATE.min(target))
@@ -1958,7 +2024,7 @@ impl Members {
         let Some(session) = self.sessions.get(&id) else {
             return false;
         };
-        match session.member.current_role() {
+        match self.current_role(&session.member) {
             Some(role) if role == session.role => true,
             _ => {
                 self.refresh(capture).await;
@@ -1975,7 +2041,7 @@ impl Members {
             let Some(session) = self.sessions.get(&id) else {
                 continue;
             };
-            let Some(role) = session.member.current_role() else {
+            let Some(role) = self.current_role(&session.member) else {
                 revoked.push(id);
                 continue;
             };
@@ -2082,16 +2148,16 @@ fn session_tasks(
     input: Option<moq_net::track::Subscriber>,
     events: &tokio::sync::mpsc::Sender<(crate::guests::SessionId, Event)>,
     departures: &Departures,
-    last_motion: &Arc<AtomicU64>,
+    pointer_order: &Arc<Mutex<PointerOrder>>,
 ) -> Vec<AbortOnDrop> {
     let id = member.id;
     let mut tasks = Vec::new();
     {
-        let (incoming, events, departures, last_motion) = (
+        let (incoming, events, departures, pointer_order) = (
             member.incoming.clone(),
             events.clone(),
             departures.clone(),
-            last_motion.clone(),
+            pointer_order.clone(),
         );
         tasks.push(AbortOnDrop(tokio::spawn(async move {
             let result = async {
@@ -2103,7 +2169,7 @@ fn session_tasks(
                             .context("client did not open input track")??
                     }
                 };
-                receive_input(id, input, events, last_motion).await
+                receive_input(id, input, events, pointer_order).await
             }
             .await;
             let reason = match &result {
@@ -2153,7 +2219,7 @@ impl Members {
         if self.sessions.len() >= self.policy.max_sessions {
             return refuse(member, "the host's session limit is reached");
         }
-        let Some(role) = member.current_role() else {
+        let Some(role) = self.current_role(&member) else {
             return refuse(member, "device access revoked");
         };
         if member.needs_owner && !self.sessions.values().any(|s| s.role.is_owner()) {
@@ -2221,6 +2287,13 @@ impl Members {
                     }
                 }
             }
+            if let (Some((settings, _)), Some(surround)) = (&shared.audio, &shared.surround) {
+                let track = broadcast.create_track(settings.format.surround_track(), None)?;
+                tasks.push(AbortOnDrop(tokio::spawn(forward_track(
+                    surround.clone(),
+                    track,
+                ))));
+            }
             Ok((idle, tasks, metadata, updates))
         })
         .map(|(broadcast, (idle, tasks, metadata, updates))| {
@@ -2237,13 +2310,13 @@ impl Members {
             }
         };
         let id = member.id;
-        let last_motion = Arc::new(AtomicU64::new(0));
+        let pointer_order = Arc::new(Mutex::new(PointerOrder::default()));
         tasks.extend(session_tasks(
             &member,
             None,
             events,
             departures,
-            &last_motion,
+            &pointer_order,
         ));
         let now = Instant::now();
         let mut session = Session {
@@ -2255,7 +2328,7 @@ impl Members {
             _idle: idle,
             tasks,
             pointer: false,
-            last_motion,
+            pointer_order,
             pad_block,
             features: Features::default(),
             rates: None,
@@ -2332,6 +2405,9 @@ async fn run_session(
             anyhow::bail!("device access revoked");
         }
     };
+    if capture.window_only() {
+        first.role.permissions = Default::default();
+    }
     // A trusted guest let in because an owner was there: not alone.
     if first.needs_owner {
         first.close();
@@ -2361,6 +2437,9 @@ async fn run_session(
     // Each client opts in again; a new session starts with the pointer in video.
     capture.local_cursor = false;
     capture.select_monitor(capture.active_monitor).await?;
+    if options.pen {
+        capture.start_pen();
+    }
     // Announced only once every track below exists (see `desktop_broadcast`).
     let mut broadcast = first
         .outgoing
@@ -2380,8 +2459,7 @@ async fn run_session(
     // Likewise for the per-monitor tracks, which clients may subscribe to
     // before they send anything; one more for a virtual monitor the client
     // may add.
-    let monitor_slots =
-        (capture.monitors.len() + usize::from(capture.virtual_monitors_available())).min(64);
+    let monitor_slots = capture.monitor_slots();
     let mut monitor_codec_tracks = Vec::new();
     for codec in protocol::VideoCodec::ALL {
         let mut tracks = Vec::new();
@@ -2411,7 +2489,11 @@ async fn run_session(
     let mut audio_tracks = Vec::new();
     if options.audio_source.is_some() {
         for format in [protocol::AudioFormat::Opus, protocol::AudioFormat::Pcm] {
-            audio_tracks.push((format, broadcast.create_track(format.track(), None)?));
+            audio_tracks.push((
+                format,
+                broadcast.create_track(format.track(), None)?,
+                broadcast.create_track(format.surround_track(), None)?,
+            ));
         }
     }
     broadcast.set_route(moq_net::broadcast::Route::announced())?;
@@ -2441,7 +2523,10 @@ async fn run_session(
         None
     };
     let mut video_start_group = 0;
-    if options.bitrate == 0 {
+    // Until the first configuration, a native stream may still need the
+    // host's automatic pixel budget recalculated from the PipeWire caps.
+    let mut initial_auto_bitrate = options.bitrate == 0;
+    if initial_auto_bitrate {
         let size = desktop(options, capture, video_start_group)?;
         options.bitrate =
             protocol::high_rate_bitrate(DEFAULT_BITRATE, size.width, size.height, options.fps);
@@ -2472,9 +2557,9 @@ async fn run_session(
         deferred: Default::default(),
     };
     let (departures_sender, mut departures) = tokio::sync::mpsc::unbounded_channel();
-    let mut members = Members::new(hub.policy.clone());
+    let mut members = Members::new(hub.policy.clone(), capture.window_only());
     {
-        let last_motion = Arc::new(AtomicU64::new(0));
+        let pointer_order = Arc::new(Mutex::new(PointerOrder::default()));
         // A task of its own, so input keeps arriving while the session loop
         // waits for an encoder to start or stop (see while_starting).
         let tasks = session_tasks(
@@ -2482,7 +2567,7 @@ async fn run_session(
             Some(input),
             &sender,
             &departures_sender,
-            &last_motion,
+            &pointer_order,
         );
         let now = Instant::now();
         let role = first.role.clone();
@@ -2497,7 +2582,7 @@ async fn run_session(
                 _idle: Vec::new(),
                 tasks,
                 pointer: false,
-                last_motion,
+                pointer_order,
                 pad_block: 0,
                 features: Features::default(),
                 rates: None,
@@ -2549,6 +2634,8 @@ async fn run_session(
     let mut audio_settings = protocol::AudioSettings {
         format: protocol::AudioFormat::Opus,
         bitrate: options.audio_bitrate,
+        // Before SelectCodec or without a layout request, always send stereo.
+        channels: 2,
     };
     let chosen_by_client = match first_event {
         Ok(Some((
@@ -2621,21 +2708,25 @@ async fn run_session(
         .find_map(|(codec, tracks)| (codec == options.codec).then_some(tracks))
         .context("no monitor tracks for the session codec")?;
     // Desktop audio in the first session's format and bitrate; later
-    // sessions forward this one track (docs/guests.md).
-    let audio_track = match options.audio_source {
-        Some(_) => Some(
-            audio_tracks
-                .into_iter()
-                .find_map(|(format, track)| (format == audio_settings.format).then_some(track))
-                .context("no track for the session audio format")?,
-        ),
-        None => None,
+    // sessions receive the same track and a stereo mix when applicable.
+    let (audio_track, surround) = if options.audio_source.is_some() {
+        let (_, stereo, surround) = audio_tracks
+            .into_iter()
+            .find(|(format, _, _)| *format == audio_settings.format)
+            .context("no track for the session audio format")?;
+        (
+            Some(stereo),
+            (audio_settings.channels > 2).then_some(surround),
+        )
+    } else {
+        (None, None)
     };
     let shared = Shared {
         codec: options.codec,
         video: video.clone(),
         monitors: monitor_tracks.clone(),
         audio: audio_track.clone().map(|track| (audio_settings, track)),
+        surround: surround.clone(),
     };
     members.stream_audio = shared.audio.as_ref().map(|(settings, _)| *settings);
     let started = start_encoder(
@@ -2678,7 +2769,12 @@ async fn run_session(
     let audio = match (options.audio_source.as_deref(), audio_track) {
         (Some(source), Some(track)) => {
             tracing::info!(audio = audio_settings.label(), "session desktop audio");
-            Some(crate::audio::capture(source, audio_settings, track)?)
+            Some(crate::audio::capture(
+                source,
+                audio_settings,
+                track,
+                surround,
+            )?)
         }
         _ => None,
     };
@@ -2690,6 +2786,20 @@ async fn run_session(
     );
     let mut rates = Rates::new(options, &info);
     let mut adaptive = !options.fixed_bitrate;
+    // Start only the first encoder at a probe rate. Reconfiguration and
+    // monitor switches on an established link keep their negotiated rate.
+    if adaptive
+        && let Some(opening) = crate::congestion::opening_rate(
+            members.limit(options.bitrate),
+            info.width,
+            info.height,
+            options.fps,
+            options.codec != protocol::VideoCodec::H264,
+        )
+        && pipeline.try_opening_rate(opening)
+    {
+        rates.opening = Some(opening);
+    }
     let mut last_feedback = Instant::now();
     let mut last_switch = Instant::now() - Duration::from_secs(1);
     let mut last_configure = Instant::now() - Duration::from_secs(1);
@@ -2734,11 +2844,13 @@ async fn run_session(
     // The session that asked for the auxiliary monitor streams (the leader
     // when it did): their restarts are reported to it.
     let mut monitor_viewer = first_id;
+    let mut budget_shape = (members.sessions.len(), 1);
     // Privacy mode for this session: dropping it (however the session ends)
     // turns the monitors back on while the virtual output still exists.
     let mut privacy: Option<crate::privacy::Privacy> = None;
     let mut privacy_check = Instant::now();
     let mut monitors_check = Instant::now();
+    let mut x11_check = Instant::now();
     // Capture changes waiting for a full restart (privacy, virtual resize).
     let mut display_change = (options.privacy_mode == PrivacyMode::Always
         && options.privacy_available)
@@ -2768,6 +2880,31 @@ async fn run_session(
         if members.sessions.is_empty() {
             tracing::info!("last session left");
             return Ok(None);
+        }
+        // A departed viewer cannot close its auxiliary tracks. Retire them
+        // here, including after kicks and failed update channels.
+        if !monitor_streams.is_empty() && !members.sessions.contains_key(&monitor_viewer) {
+            while_starting(
+                retire(std::mem::take(&mut monitor_streams)),
+                &mut events,
+                capture,
+                &mut members,
+            )
+            .await?;
+        }
+        let shape = (members.sessions.len(), monitor_streams.len() + 1);
+        if shape != budget_shape {
+            budget_shape = shape;
+            members.video_streams = shape.1;
+            if members.policy.bandwidth_cap.is_some() {
+                // Opening a stream reserved its share before startup. When a
+                // stream or session leaves, return the freed capacity.
+                if let Err(error) =
+                    rebalance_video(&pipeline, rates.target(), &mut monitor_streams, &members)
+                {
+                    tracing::warn!(%error, "could not restore video bitrate after a stream change");
+                }
+            }
         }
         // A guest who may type could use the forwarded agent like any
         // program of the host user: forwarding ends.
@@ -2819,7 +2956,8 @@ async fn run_session(
                     while let Err(error) = capture.set_cursor_metadata(local).await {
                         attempt += 1;
                         ensure!(
-                            attempt < PORTAL_REOPEN_ATTEMPTS,
+                            attempt < PORTAL_REOPEN_ATTEMPTS
+                                && !crate::capture::portal_cancelled(&error),
                             error.context("changing the portal cursor mode")
                         );
                         tracing::warn!(
@@ -2953,20 +3091,23 @@ async fn run_session(
         }
         if portal_lost {
             portal_lost = false;
-            let now = Instant::now();
-            portal_recoveries.retain(|at| now.duration_since(*at) < Duration::from_secs(60));
-            ensure!(
-                portal_recoveries.len() < MAX_PORTAL_RECOVERIES_PER_MINUTE,
-                "desktop portal session keeps failing; check the compositor and reconnect"
-            );
-            portal_recoveries.push(now);
-            tracing::warn!(
-                "desktop portal session lost (displays changed or session revoked); recreating it"
-            );
+            if capture.is_portal() {
+                let now = Instant::now();
+                portal_recoveries.retain(|at| now.duration_since(*at) < Duration::from_secs(60));
+                ensure!(
+                    portal_recoveries.len() < MAX_PORTAL_RECOVERIES_PER_MINUTE,
+                    "desktop portal session keeps failing; check the compositor and reconnect"
+                );
+                portal_recoveries.push(now);
+                tracing::warn!(
+                    "desktop portal session lost (displays changed or session revoked); recreating it"
+                );
+            }
             capture.release_all().await;
             // Stop the dead PipeWire stream before opening the new session.
             while_starting(retire(pipeline), &mut events, capture, &mut members).await?;
-            for index in std::mem::take(&mut monitor_streams).into_keys() {
+            let stopped = std::mem::take(&mut monitor_streams);
+            for &index in stopped.keys() {
                 members.to(
                     monitor_viewer,
                     Update::MonitorStreamStopped {
@@ -2976,6 +3117,7 @@ async fn run_session(
                     },
                 )?;
             }
+            while_starting(retire(stopped), &mut events, capture, &mut members).await?;
             // Waking displays hotplug for a few seconds; until they are back the
             // compositor has nothing to share, so keep retrying. Input heartbeats
             // are buffered meanwhile and QUIC keep-alives run on other threads.
@@ -2984,7 +3126,10 @@ async fn run_session(
                 attempt += 1;
                 match capture.reopen().await {
                     Ok(()) => break,
-                    Err(error) if attempt < PORTAL_REOPEN_ATTEMPTS => {
+                    Err(error)
+                        if attempt < PORTAL_REOPEN_ATTEMPTS
+                            && !crate::capture::portal_cancelled(&error) =>
+                    {
                         tracing::warn!(
                             attempt,
                             error = format!("{error:#}"),
@@ -2998,6 +3143,11 @@ async fn run_session(
                 }
             }
             rates.restore(options);
+            if let Some(display) = &client_display {
+                let choice = negotiate_stream(display, capture);
+                (options.width, options.fps, options.bitrate) =
+                    (choice.width, choice.fps, choice.bitrate);
+            }
             video_start_group = video_barrier(&video)?;
             let info = desktop(options, capture, video_start_group)?;
             pipeline = while_starting(
@@ -3032,7 +3182,7 @@ async fn run_session(
             if capture.fallback_virtual() {
                 monitors_check = Instant::now() + Duration::from_secs(55);
             }
-            tracing::info!("desktop portal session recreated");
+            tracing::info!(source = capture.name, "display capture recreated");
         }
         tokio::select! {
             result = crate::ssh_agent::closed(&mut ssh_agent) => {
@@ -3083,6 +3233,14 @@ async fn run_session(
                     members.send_access();
                     let info = desktop(options, capture, video_start_group)?;
                     let system_login = member.system_login();
+                    if let Err(error) = reserve_video_share(&pipeline, &monitor_streams, &members.policy, members.sessions.len() + 1, members.video_streams) {
+                        tracing::warn!(%error, "session cannot fit within the video bandwidth cap");
+                        member.close();
+                        budget_shape = (0, 0);
+                        continue;
+                    }
+                    // Also restore the old targets if admission fails.
+                    budget_shape = (0, 0);
                     if members.join(member, &shared, &info, options, hub, &sender, &departures_sender).is_some() {
                         unlock_after_system_login(options, system_login).await;
                         // The new session starts at the next keyframe, not
@@ -3153,7 +3311,11 @@ async fn run_session(
                 if let Some(CursorFeed::Portal(feed)) = cursor_watcher.as_mut()
                     && feed.positions.has_changed().unwrap_or(false)
                     && let Some(position) = *feed.positions.borrow_and_update() {
-                    members.all(Update::CursorPosition { monitor: position.monitor, x: position.x, y: position.y })?;
+                    let virtual_size = capture.monitors.get(position.monitor)
+                        .filter(|monitor| monitor.virtual_display)
+                        .map(|monitor| (monitor.width, monitor.height));
+                    let (x, y) = position.normalized(virtual_size);
+                    members.all(Update::CursorPosition { monitor: position.monitor, x, y })?;
                 }
             },
             // The client never opted in: draw the pointer into the video again.
@@ -3214,9 +3376,10 @@ async fn run_session(
                     continue;
                 }
                 if let Some(requested) = client_display {
-                    // The portal states no refresh rate, but the running
-                    // screencast does (KWin caps it at the monitor's).
+                    // The portal states logical dimensions. Read pixels from
+                    // the running screencast before sizing the encoder.
                     let active = capture.active_monitor;
+                    capture.learn_video_size(active, &pipeline);
                     if capture.monitors[active].refresh_mhz == 0
                         && let Some(refresh) = pipeline.source_refresh_mhz()
                     {
@@ -3231,9 +3394,20 @@ async fn run_session(
                     if let Some(leader) = members.leader() {
                         events.deferred.push_back((leader, Event::ConfigureVideo { width: choice.width, fps: choice.fps, bitrate: choice.bitrate }));
                     }
+                } else if options.width == 0 && let Some(leader) = members.leader() {
+                    let resolved = desktop(options, capture, video_start_group)?;
+                    if rates.encoded_size != (resolved.width, resolved.height) {
+                        let bitrate = if initial_auto_bitrate {
+                            protocol::high_rate_bitrate(DEFAULT_BITRATE, resolved.width, resolved.height, options.fps)
+                        } else {
+                            options.bitrate
+                        };
+                        events.deferred.push_back((leader, Event::ConfigureVideo { width: 0, fps: options.fps, bitrate }));
+                    }
                 }
             },
             _ = check.tick() => {
+                ensure!(!capture.window_only() || !capture.is_lost(), "window sharing ended");
                 // The compositor closed the portal session (e.g. monitors
                 // woke from power saving): recreate it before input fails.
                 if capture.is_portal() && capture.is_lost() {
@@ -3243,10 +3417,25 @@ async fn run_session(
                 if let Err(error) = pipeline.error() {
                     // On Wayland a capture failure is usually the portal stream
                     // going away with its outputs; try a fresh session first.
-                    ensure!(capture.is_portal(), error);
+                    ensure!(capture.is_portal() || capture.x11_layout_changed(), error);
                     tracing::warn!(error = format!("{error:#}"), "capture pipeline failed");
                     portal_lost = true;
                     continue;
+                }
+                if x11_check.elapsed() >= Duration::from_secs(2) {
+                    x11_check = Instant::now();
+                    if capture.x11_layout_changed() {
+                        tracing::info!("X11 display layout changed, restarting capture");
+                        portal_lost = true;
+                        continue;
+                    }
+                }
+                // A CPU pipeline can report caps after the initial display
+                // request. Retry until the source has negotiated its size.
+                if capture.learn_video_size(capture.active_monitor, &pipeline)
+                    && (client_display.is_some() || options.width == 0)
+                {
+                    display_pending = true;
                 }
                 // Revocation, permission changes, idle guests; the session list.
                 if access_check.elapsed() >= ACCESS_CHECK_INTERVAL {
@@ -3292,10 +3481,34 @@ async fn run_session(
                         }
                     }
                 }
+                // Auxiliary sources negotiate independently. Reopen only the
+                // ones whose encoder actually needs a different output size.
+                let resized: Vec<_> = monitor_streams.iter().filter_map(|(&index, stream)| {
+                    if !capture.learn_video_size(index, &stream.pipeline) {
+                        return None;
+                    }
+                    let old = &stream.desktop;
+                    let next = desktop_for_monitor(options, capture, index, old.video_start_group).ok()?;
+                    ((next.width, next.height) != (old.width, old.height)).then_some(index)
+                }).collect();
+                for index in resized {
+                    if let Some(old) = monitor_streams.remove(&index) {
+                        while_starting(retire(old), &mut events, capture, &mut members).await?;
+                    }
+                    match monitor_encoder(options, capture, index, &monitor_tracks[index], &mut events, &mut members).await {
+                        Ok(stream) => {
+                            members.to(monitor_viewer, Update::MonitorStream { index, desktop: stream.desktop.clone() })?;
+                            if long_gop { stream.pipeline.set_key_interval(options.fps.saturating_mul(LONG_KEY_INTERVAL_SECONDS)); }
+                            monitor_streams.insert(index, stream);
+                        }
+                        Err(error) => members.to(monitor_viewer, Update::MonitorStreamStopped { index, reason: format!("Monitor resize failed: {error}"), requested: false })?,
+                    }
+                }
                 let failed: Vec<_> = monitor_streams.iter().filter_map(|(&index, stream)| stream.pipeline.error().err().map(|error| (index, error))).collect();
                 for (index, error) in failed {
-                    monitor_streams.remove(&index);
-                    capture.release_all().await;
+                    if let Some(stream) = monitor_streams.remove(&index) {
+                        while_starting(retire(stream), &mut events, capture, &mut members).await?;
+                    }
                     members.to(monitor_viewer, Update::MonitorStreamStopped { index, reason: format!("Monitor stream stopped: {error}"), requested: false })?;
                 }
                 if let Some(audio) = &audio { audio.error()?; }
@@ -3333,34 +3546,42 @@ async fn run_session(
                 if adaptive && let Some(session) = members.leader_session() {
                     let stats = session.stats();
                     // Clients sending NetworkFeedback are rate-controlled from it.
-                    if rates.delay.is_none()
-                        && let (Some(rtt), Some(sent), Some(lost)) = (stats.rtt, stats.packets_sent, stats.packets_lost)
-                        && rates.network.observe(Instant::now(), rtt, sent, lost).is_some() {
+                    // Older clients never send NetworkFeedback. Release the
+                    // probe after one second even without transport stats.
+                    let expired = rates.started.elapsed() >= Duration::from_secs(1)
+                        && rates.opening.take().is_some();
+                    let changed = match (stats.rtt, stats.packets_sent, stats.packets_lost) {
+                        (Some(rtt), Some(sent), Some(lost)) if rates.delay.is_none() =>
+                            rates.network.observe(Instant::now(), rtt, sent, lost).is_some(),
+                        _ => false,
+                    };
+                    if expired || changed {
                         let bitrate = members.limit(rates.target());
                         if bitrate != pipeline.video_bitrate()? {
                             match pipeline.set_video_bitrate(bitrate) {
-                                Ok(()) => tracing::info!(bitrate, rtt_ms = rtt.as_millis() as u64, "adapted video bitrate to network"),
+                                Ok(()) => tracing::info!(bitrate, rtt_ms = ?stats.rtt.map(|rtt| rtt.as_millis() as u64), "adapted video bitrate to network"),
                                 Err(error) => { adaptive = false; tracing::warn!(%error, "encoder does not support live bitrate changes; retaining fixed bitrate"); }
                             }
                         }
                     }
-                    if rates.delay.is_some() && let Some(step) = rates.ladder.observe(Instant::now(), rates.target()) {
+                    let kbps = members.limit(rates.target());
+                    rates.ladder.set_policy_ceiling(members.stream_share());
+                    if rates.delay.is_some() && let Some(step) = rates.ladder.observe(Instant::now(), kbps) {
                         // Restart capture and encoder at the new step, as for
                         // ConfigureVideo, but keep the rate controllers: the
                         // link has not changed.
                         let top = rates.ladder.top();
-                        let kbps = rates.target();
                         options.stepped_down = (rates.ladder.level() > 0).then_some(protocol::SteppedDown { width: top.width, fps: top.fps, kbps });
                         (options.width, options.fps) = if rates.ladder.level() == 0 { rates.negotiated } else { (step.width, step.fps) };
-                        tracing::info!(width = step.width, fps = step.fps, kbps, level = rates.ladder.level(), "stepped video for the network");
-                        capture.release_all().await;
+                        tracing::info!(width = step.width, fps = step.fps, kbps, level = rates.ladder.level(), "stepped video for available bitrate");
                         while_starting(retire(pipeline), &mut events, capture, &mut members).await?;
                         video_start_group = video_barrier(&video)?;
                         let info = desktop(options, capture, video_start_group)?;
-                        capture.select_monitor(capture.active_monitor).await?;
-                        pipeline = while_starting(start_encoder(options, capture.pipeline_source_for_range(options.dynamic_range)?, (info.width, info.height), options.fps, members.limit(kbps), &video), &mut events, capture, &mut members).await?;
+                        capture.refresh_monitor().await?;
+                        pipeline = while_starting(start_encoder(options, capture.pipeline_source_for_range(options.dynamic_range)?, (info.width, info.height), options.fps, kbps, &video), &mut events, capture, &mut members).await?;
                         session_video(&pipeline, options.fps, long_gop);
                         encoder_metrics = pipeline.encoder_metrics()?;
+                        rates.encoded_size = (info.width, info.height);
                         (rates.encoded_bytes, rates.key_bytes) = (0, 0);
                         members.desktop(&info)?;
                     }
@@ -3383,7 +3604,7 @@ async fn run_session(
                 {
                     continue;
                 }
-                let release = match members.screen(from, &event, Instant::now()) {
+                let release = match members.screen(from, &event, Instant::now(), capture) {
                     Screen::Drop => continue,
                     Screen::Pass { release } => release,
                 };
@@ -3406,10 +3627,17 @@ async fn run_session(
                             members.to(from, update)?;
                             continue;
                         }
-                        if monitor_streams.len() >= 4 || index >= monitor_tracks.len() {
+                        if monitor_streams.len() >= 4 || index >= monitor_tracks.len() || index >= capture.monitors.len() {
                             members.to(from, Update::MonitorStreamStopped { index, reason: "Monitor unavailable or four additional streams already active".into(), requested: false })?;
                             continue;
                         }
+                        let next_count = monitor_streams.len() + 2;
+                        budget_shape = (0, 0);
+                        if let Err(error) = reserve_video_share(&pipeline, &monitor_streams, &members.policy, members.sessions.len(), next_count) {
+                            members.to(from, Update::MonitorStreamStopped { index, reason: format!("Monitor unavailable: {error}"), requested: false })?;
+                            continue;
+                        }
+                        members.video_streams = next_count;
                         match monitor_encoder(options, capture, index, &monitor_tracks[index], &mut events, &mut members).await {
                             Ok(stream) => {
                                 members.to(from, Update::MonitorStream { index, desktop: stream.desktop.clone() })?;
@@ -3422,14 +3650,21 @@ async fn run_session(
                     Event::MonitorMotion { index, x, y } => {
                         if monitor_streams.contains_key(&index)
                             && let Err(error) = capture.monitor_motion(index, x, y).await {
-                            monitor_streams.remove(&index);
-                            capture.release_all().await;
+                            if let Some(stream) = monitor_streams.remove(&index) {
+                                while_starting(retire(stream), &mut events, capture, &mut members).await?;
+                            }
                             members.to(monitor_viewer, Update::MonitorStreamStopped { index, reason: format!("Monitor input unavailable: {error}"), requested: false })?;
                         }
                     }
-                    // Auxiliary streams currently use fixed bitrate. Their
-                    // congestion must never adapt the independent primary.
-                    Event::MonitorFeedback { .. } => {}
+                    Event::MonitorFeedback { index, queue_ms, dropped_groups } => {
+                        if !options.fixed_bitrate && from == monitor_viewer
+                            && let Some(stream) = monitor_streams.get_mut(&index)
+                            && let Some(target) = stream.rate.observe(Instant::now(), queue_ms, dropped_groups)
+                            && let Err(error) = stream.pipeline.set_video_bitrate(target)
+                        {
+                            tracing::warn!(%error, index, "auxiliary encoder could not adapt its bitrate");
+                        }
+                    }
                     Event::ClientFeatures { keyframe_requests , pointer_datagrams, local_cursor, rumble: plays_rumble, cursor_positions: wants_positions, frame_timing, privacy: wants_privacy, virtual_monitor: wants_virtual, gamepad_lights, guests, microphone: wants_microphone, video_formats } => {
                         let is_leader = members.is_leader(from);
                         let first_declaration = members.sessions.get(&from).is_some_and(|s| !s.features.declared);
@@ -3467,7 +3702,7 @@ async fn run_session(
                             && !session.pointer
                         {
                             session.pointer = true;
-                            let task = AbortOnDrop(tokio::spawn(receive_pointer(from, session.member.incoming.clone(), sender.clone(), session.last_motion.clone())));
+                            let task = AbortOnDrop(tokio::spawn(receive_pointer(from, session.member.incoming.clone(), sender.clone(), session.pointer_order.clone())));
                             session.tasks.push(task);
                         }
                         // A shared stream already stamped for others cannot
@@ -3637,6 +3872,7 @@ async fn run_session(
                             continue;
                         }
                         let mut requested = options.clone();
+                        requested.stepped_down = None;
                         requested.width = width;
                         requested.fps = fps;
                         requested.bitrate = bitrate;
@@ -3648,10 +3884,21 @@ async fn run_session(
                             }
                         };
                         last_configure = Instant::now();
+                        initial_auto_bitrate = false;
+                        // The initial ClientDisplay often repeats the exact
+                        // request. Acknowledge it without resetting the probe.
+                        if rates.started.elapsed() < Duration::from_secs(1)
+                            && width == options.width && fps == options.fps && bitrate == options.bitrate
+                            && rates.encoded_size == (info.width, info.height) {
+                            members.desktop(&info)?;
+                            continue;
+                        }
                         // A bitrate-only change retargets the running encoder (in
                         // place, or reopened in the background): no capture restart,
-                        // no gap. Auxiliary monitors keep their fixed bitrate.
-                        if width == options.width && fps == options.fps && pipeline.set_video_bitrate(members.limit(bitrate)).is_ok() {
+                        // no gap. If any backend needs a restart, take the
+                        // normal reconfigure path for all active monitors.
+                        if width == options.width && fps == options.fps && rates.encoded_size == (info.width, info.height) && pipeline.set_video_bitrate(members.limit(bitrate)).is_ok()
+                            && monitor_streams.values_mut().all(|stream| stream.configure(bitrate, members.auxiliary_limit(bitrate)).is_ok()) {
                             *options = requested;
                             rates = Rates::new(options, &info);
                             adaptive = !options.fixed_bitrate;
@@ -3659,11 +3906,10 @@ async fn run_session(
                             members.desktop(&info)?;
                             continue;
                         }
-                        capture.release_all().await;
                         while_starting(retire(pipeline), &mut events, capture, &mut members).await?;
                         video_start_group = video_barrier(&video)?;
                         info.video_start_group = video_start_group;
-                        capture.select_monitor(capture.active_monitor).await?;
+                        capture.refresh_monitor().await?;
                         pipeline = while_starting(start_encoder(options, capture.pipeline_source_for_range(options.dynamic_range)?, (info.width, info.height), fps, members.limit(bitrate), &video), &mut events, capture, &mut members).await?;
                         session_video(&pipeline, fps, long_gop);
                         *options = requested;
@@ -3881,7 +4127,11 @@ fn session_video(pipeline: &media::Pipeline, fps: u32, long_gop: bool) {
 /// network (client delay feedback, or the host's QUIC RTT for clients that
 /// send none), and the resolution/FPS ladder under the negotiated stream.
 struct Rates {
+    /// Native width (0) can resolve to a new size once PipeWire reports caps.
+    encoded_size: (u32, u32),
     adaptation: media::BitrateController,
+    /// Before the first client network report, or the legacy timeout.
+    opening: Option<u32>,
     network: media::NetworkRateController,
     delay: Option<crate::congestion::DelayRateController>,
     ladder: crate::congestion::Ladder,
@@ -3903,7 +4153,9 @@ impl Rates {
         options.stepped_down = None;
         let now = Instant::now();
         Self {
+            encoded_size: (info.width, info.height),
             adaptation: media::BitrateController::new(options.bitrate),
+            opening: None,
             network: media::NetworkRateController::new(options.bitrate, now),
             delay: None,
             ladder: crate::congestion::Ladder::new(
@@ -3912,6 +4164,7 @@ impl Rates {
                 options.fps,
                 // H.265 and AV1 need about two thirds of H.264's bits.
                 options.codec != protocol::VideoCodec::H264,
+                options.bitrate,
             ),
             negotiated: (options.width, options.fps),
             ceiling: options.bitrate,
@@ -3938,7 +4191,10 @@ impl Rates {
             Some(delay) => delay.current(),
             None => self.network.current(),
         };
-        self.adaptation.current().min(network)
+        self.adaptation
+            .current()
+            .min(network)
+            .min(self.opening.unwrap_or(self.ceiling))
     }
 
     /// `Event::NetworkFeedback`; `encoded` is the encoder's cumulative output
@@ -3956,10 +4212,12 @@ impl Rates {
         let keyframe_bytes = sizes.key_bytes.saturating_sub(self.key_bytes);
         self.key_bytes = sizes.key_bytes;
         if self.delay.is_none() {
-            self.delay = Some(crate::congestion::DelayRateController::new(
-                self.ceiling,
-                self.started,
-            ));
+            let mut controller =
+                crate::congestion::DelayRateController::new(self.ceiling, self.started);
+            if let Some(opening) = self.opening.take() {
+                controller.start_at(opening);
+            }
+            self.delay = Some(controller);
         }
         let elapsed = now.duration_since(self.feedback_at).as_millis().max(1) as u64;
         // A restarted encoder counts from zero.
@@ -4027,7 +4285,7 @@ fn desktop_for_monitor(
         ((width as u64 * monitor.height as u64 / monitor.width as u64) as u32 / 2 * 2).max(2);
     protocol::validate_video_size(width, height)?;
     Ok(Desktop {
-        multimonitor: true,
+        multimonitor: !capture.window_only(),
         ssh_agent: options.allow_ssh_agent,
         dynamic_range: options.dynamic_range,
         codec: options.codec,
@@ -4048,8 +4306,9 @@ fn desktop_for_monitor(
         bitrate: options.bitrate,
         video_start_group,
         keyframe_requests: true,
-        pointer_datagrams: true,
-        relative_pointer: true,
+        pointer_datagrams: !capture.window_only(),
+        pen: capture.pen_available(),
+        relative_pointer: !capture.window_only(),
         local_cursor: capture.supports_local_cursor(),
         gamepads: capture.gamepads_available(),
         gamepad_types: capture.gamepad_types(),
@@ -4071,7 +4330,7 @@ fn desktop_for_monitor(
         ten_bit_selection: offers_format(options, &options.hardware_formats.ten_bit),
         hardware_ten_bit: options.hardware_formats.ten_bit.clone(),
         ten_bit: options.ten_bit,
-        extra_mouse_buttons: true,
+        extra_mouse_buttons: !capture.window_only(),
         smooth_scroll: capture.smooth_scroll(),
         encoder_presets: true,
         encoder_preset: options.encoder_preset,
@@ -4086,9 +4345,11 @@ fn desktop_for_monitor(
         privacy_active: capture.privacy(),
         microphone: false,
         audio_options: true,
+        audio_surround: true,
         audio_settings: protocol::AudioSettings {
             format: options.audio_format,
             bitrate: options.audio_bitrate,
+            channels: options.audio_channels,
         },
         // Session-wide offers are in the session's own `Desktop`
         // (`Members::customize`); an auxiliary monitor's, which may go to a
@@ -4116,11 +4377,106 @@ impl CursorFeed {
     }
 }
 
+/// Reserve the new equal share before another output starts. Refuse an
+/// addition if it would make the minimum target impossible, or if a running
+/// backend cannot lower its target. The loop restores targets after a refusal.
+fn reserve_video_share(
+    primary: &media::Pipeline,
+    monitors: &BTreeMap<usize, MonitorEncoder>,
+    policy: &crate::guests::Policy,
+    sessions: usize,
+    streams: usize,
+) -> Result<()> {
+    let Some(share) = video_share(policy.bandwidth_cap, sessions, streams)? else {
+        return Ok(());
+    };
+    for pipeline in std::iter::once(primary).chain(monitors.values().map(|s| &s.pipeline)) {
+        if pipeline.video_bitrate()? > share {
+            pipeline.set_video_bitrate(share)?;
+        }
+    }
+    Ok(())
+}
+
+fn video_share(cap: Option<u32>, sessions: usize, streams: usize) -> Result<Option<u32>> {
+    let Some(cap) = cap else { return Ok(None) };
+    let share = cap / sessions.max(1) as u32 / streams.max(1) as u32;
+    ensure!(
+        share >= protocol::MIN_BITRATE,
+        "bandwidth cap too low for another video stream"
+    );
+    Ok(Some(share))
+}
+
+fn rebalance_video(
+    primary: &media::Pipeline,
+    target: u32,
+    monitors: &mut BTreeMap<usize, MonitorEncoder>,
+    members: &Members,
+) -> Result<()> {
+    let target = members.limit(target);
+    if primary.video_bitrate()? != target {
+        primary.set_video_bitrate(target)?;
+    }
+    for stream in monitors.values_mut() {
+        let requested = stream.desktop.bitrate;
+        stream.configure(requested, members.auxiliary_limit(requested))?;
+    }
+    Ok(())
+}
+
+struct MonitorRate {
+    controller: media::BitrateController,
+    ceiling: u32,
+    last_feedback: Option<Instant>,
+}
+
+impl MonitorRate {
+    fn new(ceiling: u32) -> Self {
+        Self {
+            controller: media::BitrateController::new(ceiling),
+            ceiling,
+            last_feedback: None,
+        }
+    }
+
+    fn observe(&mut self, now: Instant, queue_ms: u32, dropped_groups: u32) -> Option<u32> {
+        if self
+            .last_feedback
+            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(900))
+        {
+            return None;
+        }
+        self.last_feedback = Some(now);
+        self.controller.observe(queue_ms, dropped_groups)
+    }
+}
+
 struct MonitorEncoder {
     // Declaration order deliberately stops the pipeline before closing its fd.
     pipeline: media::Pipeline,
     _source: crate::capture::MonitorSource,
     desktop: Desktop,
+    rate: MonitorRate,
+}
+
+impl MonitorEncoder {
+    fn configure(&mut self, requested: u32, ceiling: u32) -> Result<()> {
+        let changed = self.rate.ceiling != ceiling;
+        let target = if changed {
+            ceiling
+        } else {
+            self.rate.controller.current()
+        };
+        if self.pipeline.video_bitrate()? != target {
+            self.pipeline.set_video_bitrate(target)?;
+        }
+        if changed {
+            self.rate = MonitorRate::new(ceiling);
+        }
+        self.desktop.bitrate = requested;
+        Ok(())
+    }
 }
 
 async fn monitor_encoder(
@@ -4139,7 +4495,7 @@ async fn monitor_encoder(
             source.pipeline.clone(),
             (info.width, info.height),
             options.fps,
-            options.bitrate,
+            members.auxiliary_limit(options.bitrate),
             track,
         ),
         events,
@@ -4150,6 +4506,7 @@ async fn monitor_encoder(
     Ok(MonitorEncoder {
         pipeline,
         _source: source,
+        rate: MonitorRate::new(members.auxiliary_limit(options.bitrate)),
         desktop: info,
     })
 }
@@ -4267,7 +4624,7 @@ async fn while_starting<T: Send + 'static>(
                         if !members.recheck(from, capture).await {
                             continue;
                         }
-                        let release = match members.screen(from, &event, Instant::now()) {
+                        let release = match members.screen(from, &event, Instant::now(), capture) {
                             Screen::Drop => continue,
                             Screen::Pass { release } => release,
                         };
@@ -4478,7 +4835,7 @@ impl SessionMicrophone {
             receive: AbortOnDrop(tokio::spawn(crate::audio::receive(
                 track,
                 source,
-                protocol::AudioFormat::Opus,
+                protocol::AudioSettings::default(),
             ))),
             player,
             virtual_mic,
@@ -4496,20 +4853,78 @@ impl SessionMicrophone {
     }
 }
 
-/// Apply a motion only if it is newer than any already applied, whichever
-/// path (ordered track or datagram) delivered it.
-fn newer_motion(last_motion: &AtomicU64, motion: u64) -> bool {
-    last_motion.fetch_max(motion, Ordering::Relaxed) < motion
+type InputSender = tokio::sync::mpsc::Sender<(crate::guests::SessionId, Event)>;
+
+/// The two tracks can arrive in either order. Serialize their queue writes
+/// per session, keeping at most one future position. Never hold the lock
+/// while waiting for capacity.
+#[derive(Default)]
+struct PointerOrder {
+    through: u64,
+    queued: u64,
+    latest: Option<protocol::PointerInput>,
+    anchored: bool,
 }
 
-/// Pointer motion datagrams: unreliable and unordered, so stale or duplicate
-/// positions are dropped by ID and anything but motion is ignored. A full
-/// session queue drops the sample; the next one supersedes it.
+impl PointerOrder {
+    fn datagram(
+        &mut self,
+        id: crate::guests::SessionId,
+        sender: &InputSender,
+        pointer: protocol::PointerInput,
+    ) {
+        if pointer.motion > self.queued
+            && self
+                .latest
+                .as_ref()
+                .is_none_or(|last| pointer.motion > last.motion)
+        {
+            self.latest = Some(pointer);
+            self.flush(id, sender);
+        }
+    }
+
+    fn flush(&mut self, id: crate::guests::SessionId, sender: &InputSender) {
+        if !self.anchored
+            && let Some(pointer) = &self.latest
+            && pointer.after_input <= self.through
+            && pointer.motion > self.queued
+            && let Ok(permit) = sender.try_reserve()
+        {
+            permit.send((id, pointer.event.clone()));
+            self.queued = pointer.motion;
+        }
+    }
+
+    fn ordered(
+        &mut self,
+        id: crate::guests::SessionId,
+        sender: &InputSender,
+        permit: tokio::sync::mpsc::Permit<'_, (crate::guests::SessionId, Event)>,
+        input: Input,
+    ) {
+        self.through = input.sequence + 1;
+        if let Some(motion) = input.motion {
+            // A legacy client may already have sent a later datagram. Put
+            // the action back at its original position, then resume motion.
+            self.anchored = true;
+            if self.queued != motion {
+                permit.send((id, input.event));
+                self.queued = motion;
+            }
+        } else {
+            permit.send((id, input.event));
+            self.anchored = false;
+            self.flush(id, sender);
+        }
+    }
+}
+
 async fn receive_pointer(
     id: crate::guests::SessionId,
     controls: moq_net::origin::Producer,
     sender: tokio::sync::mpsc::Sender<(crate::guests::SessionId, Event)>,
-    last_motion: Arc<AtomicU64>,
+    pointer_order: Arc<Mutex<PointerOrder>>,
 ) -> Result<()> {
     let remote = tokio::time::timeout(
         Duration::from_secs(10),
@@ -4536,9 +4951,7 @@ async fn receive_pointer(
             tracing::debug!("ignoring non-motion pointer datagram");
             continue;
         }
-        if newer_motion(&last_motion, pointer.motion) {
-            let _ = sender.try_send((id, pointer.event));
-        }
+        pointer_order.lock().unwrap().datagram(id, &sender, pointer);
     }
     Ok(())
 }
@@ -4547,7 +4960,7 @@ async fn receive_input(
     id: crate::guests::SessionId,
     mut track: moq_net::track::Subscriber,
     sender: tokio::sync::mpsc::Sender<(crate::guests::SessionId, Event)>,
-    last_motion: Arc<AtomicU64>,
+    pointer_order: Arc<Mutex<PointerOrder>>,
 ) -> Result<()> {
     let mut sequence = 0;
     let mut group_sequence = 0;
@@ -4575,15 +4988,19 @@ async fn receive_input(
             );
             sequence += 1;
             input.event.validate()?;
-            if let Some(motion) = input.motion
-                && !newer_motion(&last_motion, motion)
-            {
-                continue; // a datagram already delivered this or a later position
-            }
-            sender
-                .send((id, input.event))
-                .await
-                .context("input handler closed")?;
+            ensure!(
+                input.motion.is_none()
+                    || matches!(
+                        input.event,
+                        Event::Motion { .. } | Event::MonitorMotion { .. }
+                    ),
+                "motion ID on non-motion event"
+            );
+            let permit = sender.reserve().await.context("input handler closed")?;
+            pointer_order
+                .lock()
+                .unwrap()
+                .ordered(id, &sender, permit, input);
         }
     }
 }
@@ -4601,6 +5018,32 @@ async fn ordered_group(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cap_accounts_for_each_screen_and_viewer() -> Result<()> {
+        assert_eq!(video_share(None, 4, 5)?, None);
+        assert_eq!(video_share(Some(10_000), 1, 2)?, Some(5_000));
+        assert_eq!(video_share(Some(10_000), 2, 3)?, Some(1_666));
+        assert_eq!(video_share(Some(10_000), 4, 5)?, Some(500));
+        assert!(video_share(Some(9_999), 4, 5).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn auxiliary_feedback_is_independent_and_rate_limited() {
+        let now = Instant::now();
+        let mut screen = MonitorRate::new(8_000);
+        assert_eq!(screen.observe(now, 100, 0), Some(6_000));
+        assert_eq!(screen.observe(now, 100, 0), None);
+        assert_eq!(
+            screen.observe(now + Duration::from_secs(1), 0, 2),
+            Some(4_500)
+        );
+        for second in 2..=20 {
+            screen.observe(now + Duration::from_secs(second), 0, 0);
+        }
+        assert_eq!(screen.controller.current(), 8_000);
+    }
 
     /// A client that subscribes the moment it sees `desktop` announced finds
     /// every track, however slowly the host creates them (smoke.rs failed with
@@ -4627,14 +5070,86 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), client).await???;
         Ok(())
     }
+    fn pointer(motion: u64, after_input: u64) -> protocol::PointerInput {
+        protocol::PointerInput {
+            motion,
+            after_input,
+            event: Event::Motion {
+                x: motion as f64 / 10.,
+                y: 0.5,
+            },
+        }
+    }
+
     #[test]
-    fn pointer_motion_applies_only_newer_positions_from_either_path() {
-        let last = AtomicU64::new(0);
-        assert!(newer_motion(&last, 3)); // datagram 3
-        assert!(!newer_motion(&last, 3)); // ordered repeat of 3 before a click
-        assert!(!newer_motion(&last, 2)); // late, reordered datagram
-        assert!(newer_motion(&last, 4));
-        assert_eq!(last.load(Ordering::Relaxed), 4);
+    fn full_input_queue_does_not_suppress_reliable_position() {
+        let mut order = PointerOrder::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send((1, Event::Ping)).unwrap();
+        order.datagram(1, &tx, pointer(1, 0));
+        assert_eq!(order.queued, 0);
+        rx.try_recv().unwrap();
+        order.ordered(
+            1,
+            &tx,
+            tx.try_reserve().unwrap(),
+            Input {
+                sequence: 0,
+                motion: Some(1),
+                event: pointer(1, 0).event,
+            },
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap().1,
+            Event::Motion { x: 0.1, .. }
+        ));
+    }
+
+    #[test]
+    fn future_motion_cannot_retarget_a_scroll() {
+        for legacy in [false, true] {
+            let mut order = PointerOrder::default();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            order.datagram(1, &tx, pointer(2, if legacy { 0 } else { 2 }));
+            if legacy {
+                assert!(matches!(
+                    rx.try_recv().unwrap().1,
+                    Event::Motion { x: 0.2, .. }
+                ));
+            }
+            order.ordered(
+                1,
+                &tx,
+                tx.try_reserve().unwrap(),
+                Input {
+                    sequence: 0,
+                    motion: Some(1),
+                    event: pointer(1, 0).event,
+                },
+            );
+            order.datagram(1, &tx, pointer(1, 0));
+            order.ordered(
+                1,
+                &tx,
+                tx.try_reserve().unwrap(),
+                Input {
+                    sequence: 1,
+                    motion: None,
+                    event: Event::Scroll { x: 0, y: 1 },
+                },
+            );
+            assert!(matches!(
+                rx.try_recv().unwrap().1,
+                Event::Motion { x: 0.1, .. }
+            ));
+            assert!(matches!(rx.try_recv().unwrap().1, Event::Scroll { .. }));
+            assert!(matches!(
+                rx.try_recv().unwrap().1,
+                Event::Motion { x: 0.2, .. }
+            ));
+            order.datagram(1, &tx, pointer(1, 0));
+            assert!(rx.try_recv().is_err());
+        }
     }
     #[test]
     fn codec_request_is_explicit_and_bounded() {

@@ -122,6 +122,8 @@ struct Sample {
 /// Host side: delay-based rate control (in the spirit of WebRTC's GCC, with
 /// BBR-like probing), fed by `Event::NetworkFeedback`.
 pub struct DelayRateController {
+    started: Instant,
+    startup_probe: bool,
     current: u32,
     ceiling: u32,
     floor: u32,
@@ -139,6 +141,8 @@ pub struct DelayRateController {
 impl DelayRateController {
     pub fn new(ceiling: u32, now: Instant) -> Self {
         Self {
+            started: now,
+            startup_probe: false,
             current: ceiling,
             ceiling,
             floor: ceiling.min(300),
@@ -150,6 +154,11 @@ impl DelayRateController {
             last_increase: now,
             burst_until: None,
         }
+    }
+
+    /// Take over the initial encoder target without jumping to the ceiling.
+    pub fn start_at(&mut self, kbps: u32) {
+        self.current = kbps.clamp(self.floor, self.ceiling);
     }
 
     pub fn current(&self) -> u32 {
@@ -236,6 +245,14 @@ impl DelayRateController {
             self.rates.pop_front();
         }
         let previous = self.current;
+        // A real standing queue or loss ends the fast startup probe.
+        if heavy_loss
+            || self
+                .last_decrease
+                .is_some_and(|(at, _)| delay >= OVERUSE_MS && now.duration_since(at) >= RATE_WINDOW)
+        {
+            self.startup_probe = false;
+        }
         self.over = if delay >= OVERUSE_MS || heavy_loss {
             self.over + 1
         } else {
@@ -287,13 +304,30 @@ impl DelayRateController {
                     0
                 };
                 self.current = self.current.min(target.max(limit)).max(self.floor);
+                // QUIC startup can briefly queue frames before we have a
+                // full throughput window. Still cut immediately, but allow
+                // one faster recovery if the queue promptly disappears.
+                self.startup_probe = self.last_decrease.is_none()
+                    && now.duration_since(self.started) < CAPACITY_WINDOW
+                    && !heavy_loss;
                 self.last_decrease = Some((now, delay));
             }
         } else if delay_ms.is_some() && delay < CLEAR_MS {
             // (No frame arrived: nothing is known, so the rate holds.)
             let clear_since = *self.clear_since.get_or_insert(now);
             let encoded = self.mean(now, false, false);
-            if now.duration_since(clear_since) >= Duration::from_millis(300)
+            // Roughly two feedback intervals per doubling. Only grow fast
+            // before the first cut and with a near-empty queue or light
+            // content. The existing recovery probe takes over after a cut.
+            if self.last_decrease.is_none()
+                && self.current < self.ceiling
+                && now.duration_since(self.last_increase) >= Duration::from_millis(175)
+                && (delay < 5 || u64::from(encoded) * 2 < u64::from(self.current))
+                && !heavy_loss
+            {
+                self.current = (self.current * 2).min(self.ceiling);
+                self.last_increase = now;
+            } else if now.duration_since(clear_since) >= Duration::from_millis(300)
                 && self
                     .last_decrease
                     .is_none_or(|(at, _)| now.duration_since(at) >= Duration::from_millis(600))
@@ -317,12 +351,17 @@ impl DelayRateController {
                 let near = self
                     .capacity
                     .is_some_and(|capacity| u64::from(self.current) * 5 >= u64::from(capacity) * 4);
-                let step = if near {
+                let step = if self.startup_probe {
+                    self.current / 3
+                } else if near {
                     (self.current / 50).max(20)
                 } else {
                     self.current / 12 + 50
                 };
                 self.current = (self.current + step).min(self.ceiling);
+                if self.current == self.ceiling {
+                    self.startup_probe = false;
+                }
                 self.last_increase = now;
             }
         } else {
@@ -351,6 +390,17 @@ pub fn floor_kbps(width: u32, height: u32, fps: u32, hevc: bool) -> u32 {
         as u32
 }
 
+/// A large initial frame can fill the QUIC send window before the first
+/// delay report arrives. Budget about 8 KB per frame, never below the
+/// codec's quality floor. Skip the probe unless there is a full doubling
+/// of headroom, including for high refresh streams with small frames.
+pub fn opening_rate(target: u32, width: u32, height: u32, fps: u32, hevc: bool) -> Option<u32> {
+    let opening = floor_kbps(width, height, fps, hevc)
+        .max(fps * 64)
+        .max(1_500);
+    (target >= opening * 2).then_some(opening)
+}
+
 /// One rung: stream width and frame rate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Step {
@@ -358,10 +408,14 @@ pub struct Step {
     pub fps: u32,
 }
 
-/// Resolution first (100%, 75%, 50% width), then half the frame rate. The
-/// negotiated stream is the top rung; nothing above it is ever chosen.
+/// Give up refresh above 60 Hz before shrinking desktop text. Then try
+/// 75% and 50% width, and finally halve the remaining frame rate.
 pub struct Ladder {
     steps: Vec<Step>,
+    /// Stream cap before sharing the host's bandwidth budget, in kbit/s.
+    negotiated_ceiling: u32,
+    /// Effective cap after applying the current session's share.
+    ceiling: u32,
     /// Source aspect: height = width * aspect.
     aspect: f64,
     hevc: bool,
@@ -373,8 +427,12 @@ pub struct Ladder {
 
 impl Ladder {
     /// `width`x`height` at `fps` is the negotiated stream.
-    pub fn new(width: u32, height: u32, fps: u32, hevc: bool) -> Self {
+    pub fn new(width: u32, height: u32, fps: u32, hevc: bool, ceiling: u32) -> Self {
         let mut steps = vec![Step { width, fps }];
+        if fps > 60 {
+            steps.push(Step { width, fps: 60 });
+        }
+        let fps = fps.min(60);
         for scale in [3, 2] {
             let scaled = (width * scale / 4) / 8 * 8;
             if scaled >= 320 && scaled < steps.last().unwrap().width {
@@ -390,6 +448,8 @@ impl Ladder {
         }
         Self {
             steps,
+            negotiated_ceiling: ceiling,
+            ceiling,
             aspect: f64::from(height) / f64::from(width.max(1)),
             hevc,
             level: 0,
@@ -407,10 +467,31 @@ impl Ladder {
         self.steps[0]
     }
 
+    /// Refresh the per-session bandwidth limit as viewers join or leave.
+    /// Only a hard policy limit changes the recovery threshold. A temporary
+    /// slowdown on another viewer's connection affects the observed rate.
+    pub fn set_policy_ceiling(&mut self, share: Option<u32>) {
+        let ceiling = self.negotiated_ceiling.min(share.unwrap_or(u32::MAX));
+        if self.ceiling != ceiling {
+            self.ceiling = ceiling;
+            self.above_since = None;
+        }
+    }
+
     fn floor(&self, level: usize) -> u32 {
         let step = self.steps[level];
         let height = (f64::from(step.width) * self.aspect) as u32;
         floor_kbps(step.width, height, step.fps, self.hevc)
+    }
+
+    fn recovery_threshold(&self, level: usize) -> f64 {
+        let floor = f64::from(self.floor(level));
+        // When the effective cap leaves less than 40% headroom, require
+        // the full cap for the usual clean interval. Never return to a rung
+        // whose floor exceeds the cap: it would immediately start falling.
+        (floor * STEP_UP_MARGIN)
+            .min(f64::from(self.ceiling))
+            .max(floor)
     }
 
     /// The sustainable rate (kbps) now; returns the rung to switch to.
@@ -427,9 +508,7 @@ impl Ladder {
             return None;
         }
         self.below_since = None;
-        if self.level > 0
-            && f64::from(kbps) >= f64::from(self.floor(self.level - 1)) * STEP_UP_MARGIN
-        {
+        if self.level > 0 && f64::from(kbps) >= self.recovery_threshold(self.level - 1) {
             let since = *self.above_since.get_or_insert(now);
             if settled && now.duration_since(since) >= STEP_UP_AFTER {
                 return Some(self.go(now, self.level - 1));
@@ -500,6 +579,45 @@ mod tests {
     }
 
     #[test]
+    fn startup_preserves_small_frames_and_grows_only_on_clear_feedback() {
+        assert_eq!(opening_rate(29_859, 1920, 1080, 240, false), None);
+        assert_eq!(opening_rate(1_000, 1280, 720, 30, false), None);
+        let opening = opening_rate(16_000, 1280, 720, 30, false).unwrap();
+        assert_eq!(opening, 1920);
+        let now = Instant::now();
+        let mut rate = DelayRateController::new(16_000, now);
+        rate.start_at(opening);
+        rate.observe(now + 200 * MS, None, 0, opening, 0, false);
+        assert_eq!(rate.current(), opening);
+        rate.observe(now + 300 * MS, Some(1), opening, opening, 0, false);
+        assert_eq!(rate.current(), 3840);
+        rate.observe(now + 500 * MS, Some(26), opening, 3840, 0, false);
+        assert_eq!(rate.current(), 3840);
+        feed(&mut rate, now, 600, 1600, 1, 3840, 3840);
+        assert_eq!(rate.current(), 16_000);
+    }
+
+    #[test]
+    fn transient_startup_queue_recovers_before_refresh_downgrade() {
+        let start = Instant::now();
+        // Replay the original trace with both the old and current host budgets.
+        let target = crate::protocol::high_rate_bitrate(8000, 1920, 1080, 240);
+        for cap in [29_859, target] {
+            let mut rate = DelayRateController::new(cap, start);
+            let mut ladder = Ladder::new(1920, 1080, 240, false, cap);
+            rate.observe(start + 400 * MS, Some(133), 13_415, cap, 0, false);
+            assert_eq!(rate.current(), 11_402);
+            for t in (500..5000).step_by(100) {
+                let now = start + t * MS;
+                let kbps = rate.current();
+                rate.observe(now, Some(1), kbps, kbps, 0, false);
+                assert_eq!(ladder.observe(now, rate.current()), None);
+            }
+            assert_eq!(rate.current(), cap);
+        }
+    }
+
+    #[test]
     fn overflow_cuts_to_what_the_link_delivered_and_probes_back_slowly() {
         let start = Instant::now();
         let mut rate = DelayRateController::new(16_000, start);
@@ -557,9 +675,113 @@ mod tests {
     }
 
     #[test]
+    fn automatic_bitrate_holds_and_regains_native_video_after_a_dip() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        for (width, height, fps) in [
+            (3840, 2160, 60),
+            (3840, 2160, 120),
+            (3840, 2160, 240),
+            (2560, 1440, 120),
+            (2560, 1440, 240),
+        ] {
+            let cap = crate::protocol::auto_bitrate(width, height, fps);
+            for hevc in [false, true] {
+                let mut ladder = Ladder::new(width, height, fps, hevc, cap);
+                assert_eq!(ladder.observe(at(0), cap), None);
+                assert_eq!(ladder.observe(at(10), cap), None);
+                assert_eq!(ladder.observe(at(11), 1000), None);
+                assert!(ladder.observe(at(15), 1000).is_some());
+                assert_eq!(ladder.observe(at(16), cap), None);
+                assert_eq!(ladder.observe(at(25), cap), None);
+                assert_eq!(ladder.observe(at(26), cap), Some(ladder.top()));
+            }
+        }
+    }
+
+    #[test]
+    fn policy_share_changes_preserve_the_ladder_and_reset_pending_recovery() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut ladder = Ladder::new(3840, 2160, 60, false, 30_000);
+        // Three viewers split 54 Mbps. At 18 Mbps 4K is unsustainable.
+        ladder.set_policy_ceiling(Some(18_000));
+        assert_eq!(ladder.observe(at(0), 18_000), None);
+        assert_eq!(ladder.observe(at(4), 18_000).unwrap().width, 2880);
+        assert_eq!(ladder.observe(at(15), 18_000), None);
+        // Two viewers can sustain 4K at their new cap, below 30 Mbps.
+        for s in 16..26 {
+            ladder.set_policy_ceiling(Some(27_000));
+            assert_eq!(ladder.observe(at(s), 27_000), None);
+        }
+        assert_eq!(ladder.observe(at(26), 27_000), Some(ladder.top()));
+        // An increased allowance needs its own recovery interval. Neither a
+        // larger policy share nor removing the policy can raise the user cap.
+        assert_eq!(ladder.observe(at(27), 18_000), None);
+        assert_eq!(ladder.observe(at(31), 18_000), None);
+        assert!(ladder.observe(at(34), 18_000).is_some());
+        assert_eq!(ladder.observe(at(35), 27_000), None);
+        ladder.set_policy_ceiling(Some(54_000));
+        assert_eq!(ladder.observe(at(45), 30_000), None);
+        ladder.set_policy_ceiling(None);
+        assert_eq!(ladder.observe(at(55), 30_000), Some(ladder.top()));
+    }
+
+    #[test]
+    fn a_cap_below_the_native_floor_does_not_cause_repeated_restarts() {
+        let start = Instant::now();
+        let mut ladder = Ladder::new(3840, 2160, 60, false, 20_000);
+        let mut steps = Vec::new();
+        for s in 0..60 {
+            steps.extend(ladder.observe(start + Duration::from_secs(s), 20_000));
+        }
+        assert_eq!(
+            steps,
+            [Step {
+                width: 2880,
+                fps: 60
+            }]
+        );
+    }
+
+    #[test]
+    fn high_refresh_preserves_desktop_detail_before_reducing_width() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut ladder = Ladder::new(2428, 1366, 100, true, 25_819);
+        assert_eq!(ladder.observe(at(0), 6126), None);
+        assert_eq!(
+            ladder.observe(at(4), 6126),
+            Some(Step {
+                width: 2428,
+                fps: 60
+            })
+        );
+        assert_eq!(ladder.observe(at(5), 6126), None);
+        assert_eq!(
+            ladder.observe(at(12), 6126),
+            Some(Step {
+                width: 1816,
+                fps: 60
+            })
+        );
+        assert_eq!(ladder.observe(at(13), 25819), None);
+        assert_eq!(
+            ladder.observe(at(23), 25819),
+            Some(Step {
+                width: 2428,
+                fps: 60
+            })
+        );
+        assert_eq!(ladder.observe(at(24), 25819), None);
+        assert_eq!(ladder.observe(at(34), 25819), Some(ladder.top()));
+        assert_eq!(ladder.level(), 0);
+    }
+
+    #[test]
     fn ladder_steps_down_resolution_then_fps_and_back_with_hysteresis() {
         let start = Instant::now();
-        let mut ladder = Ladder::new(1280, 720, 30, false);
+        let mut ladder = Ladder::new(1280, 720, 30, false, 8000);
         assert_eq!(ladder.floor(0), 1382);
         let at = |s: u64| start + Duration::from_secs(s);
         assert_eq!(ladder.observe(at(0), 1000), None);

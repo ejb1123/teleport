@@ -16,12 +16,11 @@ pub(crate) const MAGIC_V1: &[u8; 8] = b"TPPAIR01";
 /// Clients that offer a device key before the credential is issued. The magic
 /// is part of the SPAKE2 transcript, so a relay can neither strip nor add it.
 pub(crate) const MAGIC: &[u8; 8] = b"TPPAIR02";
+const SUPPORT: &[u8; 8] = b"TPHELP01";
 const CLIENT: &[u8] = b"teleport/pair/v1/client";
 const HOST: &[u8] = b"teleport/pair/v1/host";
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
-#[cfg(target_os = "linux")]
 const LIFETIME: Duration = Duration::from_secs(300);
-#[cfg(target_os = "linux")]
 const ATTEMPTS: u8 = 5;
 
 pub(crate) fn normalize(code: &str) -> Result<String> {
@@ -115,7 +114,6 @@ impl Keys {
             registration,
         })
     }
-    #[cfg(target_os = "linux")]
     fn seal(&self, pairing: &Pairing) -> Result<Vec<u8>> {
         let nonce: [u8; 12] = rand::random();
         let mut payload = serde_json::to_vec(pairing)?;
@@ -195,12 +193,33 @@ async fn pair_with(address: &str, code: &str, device_key: bool) -> Result<Pairin
 /// credential ([`MAGIC`]); false only to emulate clients from before device
 /// keys ([`MAGIC_V1`]).
 pub(crate) async fn pair_over(
-    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    stream: impl AsyncRead + AsyncWrite + Unpin,
     code: &str,
     device_key: bool,
 ) -> Result<Pairing> {
+    exchange_code(stream, code, if device_key { MAGIC } else { MAGIC_V1 }).await
+}
+
+pub async fn quick_support(address: &str, code: &str) -> Result<Pairing> {
+    validate_address(address)?;
     let code = normalize(code)?;
-    let magic = if device_key { MAGIC } else { MAGIC_V1 };
+    tokio::time::timeout(TIMEOUT, async {
+        let stream = TcpStream::connect(address)
+            .await
+            .context("cannot reach Quick Support on this host")?;
+        exchange_code(stream, &code, SUPPORT).await
+    })
+    .await
+    .context("Quick Support timed out")?
+}
+
+async fn exchange_code(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    code: &str,
+    magic: &[u8; 8],
+) -> Result<Pairing> {
+    let code = normalize(code)?;
+    let device_key = magic != MAGIC_V1;
     let (state, message) = Spake2::<Ed25519Group>::start_a(
         &Password::new(code.as_bytes()),
         &Identity::new(CLIENT),
@@ -433,9 +452,7 @@ pub(crate) async fn accept_invite(
     result
 }
 
-#[cfg(target_os = "linux")]
 pub struct Enrollment(tokio::task::JoinHandle<()>);
-#[cfg(target_os = "linux")]
 impl Drop for Enrollment {
     fn drop(&mut self) {
         self.0.abort();
@@ -444,16 +461,28 @@ impl Drop for Enrollment {
 
 #[cfg(target_os = "linux")]
 pub async fn start(address: std::net::SocketAddr, pairing: Pairing) -> Result<Enrollment> {
-    let listener = tokio::net::TcpListener::bind(address)
-        .await
-        .context("cannot open code pairing TCP port")?;
-    let code = format!("{:06}", rand::random_range(0..1_000_000u32));
+    enroll(address, pairing, |code| print_code(address, code)).await
+}
+
+pub(crate) fn print_code(address: std::net::SocketAddr, code: &str) {
     println!(
         "Pairing code: {}-{} (one use, expires in 5 minutes; TCP {})",
         &code[..3],
         &code[3..],
         address.port()
     );
+}
+
+pub(crate) async fn enroll(
+    address: std::net::SocketAddr,
+    pairing: Pairing,
+    display: impl FnOnce(&str),
+) -> Result<Enrollment> {
+    let listener = tokio::net::TcpListener::bind(address)
+        .await
+        .context("cannot open code pairing TCP port")?;
+    let code = format!("{:06}", rand::random_range(0..1_000_000u32));
+    display(&code);
     Ok(Enrollment(tokio::spawn(async move {
         if let Err(error) = serve(listener, &code, &pairing, LIFETIME).await {
             tracing::warn!(%error, "code pairing stopped");
@@ -461,7 +490,6 @@ pub async fn start(address: std::net::SocketAddr, pairing: Pairing) -> Result<En
     })))
 }
 
-#[cfg(target_os = "linux")]
 async fn serve(
     listener: tokio::net::TcpListener,
     code: &str,
@@ -496,7 +524,6 @@ async fn serve(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) async fn accept(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     code: &str,
@@ -504,7 +531,16 @@ pub(crate) async fn accept(
     used: &mut bool,
     deadline: tokio::time::Instant,
 ) -> Result<()> {
-    accept_with_access(stream, code, pairing, used, deadline, None).await
+    accept_with_access(
+        stream,
+        code,
+        pairing,
+        used,
+        deadline,
+        #[cfg(target_os = "linux")]
+        None,
+    )
+    .await
 }
 
 #[cfg(target_os = "linux")]
@@ -512,24 +548,32 @@ pub(crate) struct DeviceEnrollment<'a> {
     pub access: &'a crate::access::ServerState,
     pub epoch: &'a std::sync::atomic::AtomicU64,
     pub generation: u64,
+    pub support: bool,
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) async fn accept_with_access(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     code: &str,
     pairing: &Pairing,
     used: &mut bool,
     deadline: tokio::time::Instant,
-    access: Option<DeviceEnrollment<'_>>,
+    #[cfg(target_os = "linux")] access: Option<DeviceEnrollment<'_>>,
 ) -> Result<()> {
     let mut magic = [0; 8];
     stream.read_exact(&mut magic).await?;
+    #[cfg(target_os = "linux")]
+    let support = access.as_ref().is_some_and(|a| a.support);
+    #[cfg(not(target_os = "linux"))]
+    let support = false;
     ensure!(
-        &magic == MAGIC || &magic == MAGIC_V1,
+        if support {
+            &magic == SUPPORT
+        } else {
+            &magic == MAGIC || &magic == MAGIC_V1
+        },
         "unsupported pairing protocol"
     );
-    let keyed = &magic == MAGIC;
+    let keyed = &magic != MAGIC_V1;
     let client = read_packet(stream, 128).await?;
     let (state, host) = Spake2::<Ed25519Group>::start_b(
         &Password::new(code.as_bytes()),
@@ -556,6 +600,7 @@ pub(crate) async fn accept_with_access(
         "pairing code expired"
     );
     // Consume before releasing credentials, even if the peer disconnects mid-write.
+    #[cfg(target_os = "linux")]
     if let Some(access) = &access {
         use std::sync::atomic::Ordering;
         access
@@ -576,18 +621,30 @@ pub(crate) async fn accept_with_access(
                 .seal_credential(stored, &serde_json::to_vec(pairing)?)),
             false => keys.seal(pairing),
         };
-    let Some(access) = access else {
-        // The host's own pairing file: no device record to store a key in,
-        // which the sealed answer says explicitly.
-        write_packet(stream, &seal(pairing, None)?).await?;
-        stream.flush().await?;
-        return Ok(());
-    };
-    let device = access
-        .access
-        .enroll_device("Code-paired device", device_key.as_ref())?;
-    let packet = seal(&device.pairing, device_key.as_ref())?;
-    access.access.deliver(stream, &device, &packet).await
+    #[cfg(target_os = "linux")]
+    if let Some(access) = access {
+        if access.support {
+            let key = device_key
+                .as_ref()
+                .context("Quick Support requires a device key")?;
+            let credential = access.access.support_session(key)?;
+            write_packet(stream, &seal(&credential, Some(key))?).await?;
+            stream.flush().await?;
+            return Ok(());
+        }
+        let device = access
+            .access
+            .enroll_device("Code-paired device", device_key.as_ref())?;
+        let packet = seal(&device.pairing, device_key.as_ref())?;
+        return access.access.deliver(stream, &device, &packet).await;
+    }
+    // Ephemeral enrollment: nothing is stored on the host. A keyed client
+    // must still prove it holds the key before the code is spent.
+    #[cfg(not(target_os = "linux"))]
+    let _ = device_key;
+    write_packet(stream, &seal(pairing, None)?).await?;
+    stream.flush().await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -708,7 +765,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
     fn authenticated_keys_reject_wrong_code_and_tampering() -> Result<()> {
         let (a, msg_a) = Spake2::<Ed25519Group>::start_a(
             &Password::new(b"123456"),
@@ -768,6 +824,7 @@ mod tests {
         let enrollment = access.map(|(access, epoch)| DeviceEnrollment {
             access,
             epoch,
+            support: false,
             generation: epoch.load(std::sync::atomic::Ordering::SeqCst),
         });
         let deadline = tokio::time::Instant::now() + TIMEOUT;
@@ -908,7 +965,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(target_os = "linux")]
     #[ignore = "requires local TCP sockets"]
     async fn code_pairing_rejects_wrong_reuse_expiry_and_exhaustion() -> Result<()> {
         let credential = Pairing {

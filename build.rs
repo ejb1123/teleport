@@ -13,7 +13,43 @@ fn main() {
         println!("cargo:rerun-if-changed={file}");
     }
     let linux = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux");
+    let windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
     let mut build = cc::Build::new();
+    if windows {
+        println!("cargo:rerun-if-changed=src/windows_present.c");
+        build.file("src/windows_present.c");
+        println!("cargo:rerun-if-changed=src/windows_capture.c");
+        build.file("src/windows_capture.c");
+        println!("cargo:rerun-if-changed=src/windows_loopback.c");
+        let opus = pkg_config::Config::new()
+            .cargo_metadata(false)
+            .probe("opus")
+            .expect("libopus is required on Windows");
+        build
+            .file("src/windows_loopback.c")
+            .includes(opus.include_paths);
+        println!("cargo:rustc-link-lib=ole32");
+        println!("cargo:rustc-link-lib=gdi32");
+        println!("cargo:rustc-link-lib=user32");
+    }
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rerun-if-changed=src/mac_loopback.m");
+        let app = pkg_config::Config::new()
+            .cargo_metadata(false)
+            .probe("gstreamer-app-1.0")
+            .expect("GStreamer app headers are required on macOS");
+        cc::Build::new()
+            .file("src/mac_loopback.m")
+            .includes(app.include_paths)
+            .flag("-fobjc-arc")
+            .flag("-fblocks")
+            .compile("teleport_system_audio");
+        println!("cargo:rustc-link-lib=framework=Foundation");
+        println!("cargo:rustc-link-lib=framework=CoreFoundation");
+        println!("cargo:rustc-link-lib=framework=CoreMedia");
+        // ScreenCaptureKit audio is optional, available since macOS 13.
+        println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");
+    }
     build
         .file("src/ffmpeg_codec.c")
         .opt_level(2)
@@ -64,6 +100,12 @@ fn main() {
         pkg_config::Config::new()
             .probe(library)
             .expect("FFmpeg library disappeared");
+    }
+    // Windows: libopus for audio, which GStreamer decodes elsewhere.
+    if windows {
+        pkg_config::Config::new()
+            .probe("opus")
+            .expect("libopus is required on Windows");
     }
     if linux {
         // libva for the shim; libdrm for KMS capture; GStreamer's DMA-BUF

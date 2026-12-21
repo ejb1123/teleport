@@ -90,6 +90,8 @@ modules:
       # libfido2 comes from the runtime; Teleport loads it by absolute path.
       - ln -s "/usr/lib/$(gcc -print-multiarch)/libfido2.so.1" /app/lib/libfido2.so.1
       - install -Dm644 packaging/linux/dev.teleport.Teleport.desktop /app/share/applications/dev.teleport.Teleport.desktop
+      # Flatpak exports only desktop IDs under the application ID.
+      - install -Dm644 packaging/linux/dev.teleport.Open.desktop /app/share/applications/dev.teleport.Teleport.Open.desktop
       - install -Dm644 packaging/icons/dev.teleport.Teleport.svg /app/share/icons/hicolor/scalable/apps/dev.teleport.Teleport.svg
       - install -Dm644 packaging/linux/dev.teleport.Teleport.metainfo.xml /app/share/metainfo/dev.teleport.Teleport.metainfo.xml
     sources:

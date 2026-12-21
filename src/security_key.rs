@@ -667,7 +667,6 @@ pub fn sign_u2f(
     api.assertion(&device, credential, None, hash)
 }
 
-#[cfg(any(target_os = "linux", test))]
 pub fn verify_u2f(credential: &Credential, hash: &[u8; 32], assertion: &Assertion) -> Result<u32> {
     validate_u2f_credential(credential, &credential.fingerprint)?;
     ensure!(
