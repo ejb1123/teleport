@@ -1,6 +1,6 @@
 [package]
 name = "teleport"
-version = "0.8.0"
+version = "0.9.0"
 license = "MIT"
 edition = "2024"
 rust-version = "1.95"

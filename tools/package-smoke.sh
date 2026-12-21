@@ -38,7 +38,20 @@ rpm)
         dnf install -y -q "$(one 'teleport-*.rpm')" >/dev/null
     elif command -v zypper >/dev/null 2>&1; then
         # Unsigned: the release's packages carry no repository signature.
-        zypper --non-interactive --quiet install --allow-unsigned-rpm "$(one 'teleport-*.rpm')"
+        package=$(one 'teleport-*.rpm')
+        zypper --non-interactive --quiet install --allow-unsigned-rpm "$package" || {
+            status=$?
+            # ZYPPER_EXIT_INF_REPOS_SKIPPED can follow a successful install
+            # when a Leap update repository is unavailable. Check the exact
+            # installed build before continuing with doctor and streaming.
+            [ "$status" -eq 106 ] || exit "$status"
+            format='%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}'
+            expected=$(rpm -qp --qf "$format" "$package")
+            name=$(rpm -qp --qf '%{NAME}' "$package")
+            installed=$(rpm -q --qf "$format" "$name")
+            [ -n "$expected" ] && [ "$installed" = "$expected" ] || exit "$status"
+            echo "Repository refresh incomplete. Verified installed RPM $installed." >&2
+        }
     else
         echo "no dnf or zypper" >&2
         exit 1

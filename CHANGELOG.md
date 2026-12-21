@@ -1,5 +1,18 @@
 # Teleport release notes
 
+## 0.9.0
+
+### Sign in and share a desktop
+
+- Each host manages its own Teleport account. Leave **Remember this device** checked for automatic reconnects or clear it for a single session. Update both ends before using single-session account sign-in.
+- Linux hosts can issue a six-digit **Quick Support** code. It expires in five minutes and requires approval for one session of up to an hour. Choose view-only or keyboard and mouse control. Clipboard and desktop audio start off.
+- **Access & Security** brings together account settings, trusted devices, Quick Support and advanced options. **System login** is the new name for Linux PAM sign-in.
+- New hosts no longer export pairing files by default. Saved connections continue to work. After signing in, run `teleport client HOST:4443` with the saved address.
+
+### Also included since 0.7.0
+
+This release includes the video quality improvements, floating toolbar and Mac GPU playback changes from the 0.8.0 tag. Mac and Windows direct hosting remains a preview limited to H.264 SDR at up to 60 FPS. Windows is distributed separately.
+
 ## 0.8.0
 
 ### Video and controls
