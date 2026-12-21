@@ -489,6 +489,7 @@ fn one_time_code_saves_trust_and_connects_without_file_transfer() {
     use std::io::{BufRead, Write};
     let temp = tempfile::tempdir().unwrap();
     let identity = temp.path().join("identity");
+    let events = temp.path().join("events.jsonl");
     let config = temp.path().join("client-config");
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let address = socket.local_addr().unwrap().to_string();
@@ -507,6 +508,8 @@ fn one_time_code_saves_trust_and_connects_without_file_transfer() {
                 "--identity-dir",
             ])
             .arg(&identity)
+            .arg("--events-file")
+            .arg(&events)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
@@ -560,15 +563,28 @@ fn one_time_code_saves_trust_and_connects_without_file_transfer() {
         serde_json::from_slice(&std::fs::read(config.join("teleport/profiles.json")).unwrap())
             .unwrap();
     let credential = profiles[0]["pairing_file"].as_str().unwrap();
-    let saved = std::fs::read(credential).unwrap();
-    let host_credential: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(identity.join("pairing.json")).unwrap()).unwrap();
-    let device_credential: serde_json::Value = serde_json::from_slice(&saved).unwrap();
-    assert_eq!(
-        device_credential["fingerprint"],
-        host_credential["fingerprint"]
+    for stream in [&output.stdout, &output.stderr] {
+        assert!(
+            !String::from_utf8_lossy(stream).contains(credential),
+            "pair printed the saved credential path"
+        );
+    }
+    assert!(
+        !identity.join("pairing.json").exists(),
+        "persistent hosts must not export legacy credentials by default"
     );
-    assert_ne!(device_credential["token"], host_credential["token"]);
+    let saved = std::fs::read(credential).unwrap();
+    let ready: serde_json::Value = serde_json::from_str(
+        std::fs::read_to_string(events)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ready["event"], "ready");
+    let device_credential: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(device_credential["fingerprint"], ready["fingerprint"]);
     assert!(!enroll(&code).status.success(), "used code accepted again");
     assert_eq!(
         std::fs::read(credential).unwrap(),
@@ -802,6 +818,7 @@ fn persistent_identity_and_monitor_switch() {
                     "30",
                     "--audio-source",
                     "test",
+                    "--export-legacy-pairing",
                     "--identity-dir",
                 ])
                 .arg(&identity)

@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 use std::{
-    io::BufRead,
+    io::{BufRead, Write},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
@@ -19,6 +19,7 @@ impl Drop for Process {
         let _ = self.0.wait();
     }
 }
+#[track_caller]
 fn until(mut predicate: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !predicate() {
@@ -28,7 +29,7 @@ fn until(mut predicate: impl FnMut() -> bool) {
 }
 #[test]
 #[ignore = "requires Xvfb and GStreamer runtime plugins"]
-fn native_host_manager_configures_password_and_pairing() {
+fn native_host_manager_configures_account_support_devices_and_mfa() {
     let binary = std::env::var_os("TELEPORT_TEST_BINARY")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_teleport").into());
     let mut screen = Process(
@@ -70,6 +71,7 @@ fn native_host_manager_configures_password_and_pairing() {
                 "320",
                 "--fps",
                 "30",
+                "--clipboard",
                 "--identity-dir",
             ])
             .arg(&directory)
@@ -85,8 +87,9 @@ fn native_host_manager_configures_password_and_pairing() {
         directory.join("admin.sock").exists()
     });
     let mut manager = Process(
-        Command::new(&binary)
+        Command::new(std::fs::canonicalize(&binary).unwrap())
             .arg("host-manager")
+            .current_dir(home.path())
             .env("TELEPORT_THEME", "light")
             .env("HOME", home.path())
             .env("DISPLAY", &display)
@@ -136,7 +139,7 @@ fn native_host_manager_configures_password_and_pairing() {
                 manager.0.try_wait().unwrap().is_none(),
                 "host manager exited before click at {x},{y}"
             );
-            painted_pixel(&connection, window, 39, 124, 0xebeef4)
+            painted_pixel(&connection, window, 562, 32, 0xebeef4)
         });
         let position = connection
             .translate_coordinates(window, root, x, y)
@@ -213,10 +216,100 @@ fn native_host_manager_configures_password_and_pairing() {
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
     };
     until(|| status()["username"] == "testuser");
+    // Exercise revocation with an actual device enrolled by the isolated host.
+    // The login prompt reads from a terminal. Keep the test password off argv.
+    let mut login = Process(
+        Command::new("script")
+            .args(["-qe", "-E", "never", "-c"])
+            .arg(r#"exec "$TELEPORT_BIN" login "$ADDRESS" --username testuser"#)
+            .arg("/dev/null")
+            .env("TELEPORT_BIN", &binary)
+            .env("ADDRESS", &address)
+            .env("XDG_CONFIG_HOME", home.path().join("client"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    writeln!(login.0.stdin.take().unwrap(), "publictestpassword123").unwrap();
+    until(|| {
+        login.0.try_wait().unwrap().is_some_and(|s| {
+            assert!(s.success(), "account sign-in failed");
+            true
+        })
+    });
+    until(|| status()["devices"].as_array().unwrap().len() == 1);
+    click(335, 134);
+    until(|| painted_pixel(&connection, window, 258, 124, 0x2463e8));
+    until(|| painted_pixel(&connection, window, 39, 258, 0xf6f7f9));
+    click(100, 272);
+    until(|| painted_pixel(&connection, window, 39, 258, 0xebeef4));
+    click(100, 600);
+    assert_eq!(
+        status()["devices"].as_array().unwrap().len(),
+        1,
+        "revocation requires confirmation"
+    );
+    click(100, 600);
+    until(|| status()["devices"].as_array().unwrap().is_empty());
+    assert_eq!(status()["username"], "testuser");
+    click(760, 134);
+    until(|| painted_pixel(&connection, window, 696, 124, 0x2463e8));
+    click(120, 510); // Missing key file must never turn on MFA.
+    assert_eq!(status()["u2f_required"], false);
+    // Exercise the public credential import and the local recovery control.
+    // Hardware touch is covered by security_key tests, not this UI fixture.
+    let fingerprint = status()["fingerprint"].as_str().unwrap().to_owned();
+    let rng = ring::rand::SystemRandom::new();
+    let algorithm = &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING;
+    let document = ring::signature::EcdsaKeyPair::generate_pkcs8(algorithm, &rng).unwrap();
+    let pair =
+        ring::signature::EcdsaKeyPair::from_pkcs8(algorithm, document.as_ref(), &rng).unwrap();
+    let public_key = &ring::signature::KeyPair::public_key(&pair).as_ref()[1..];
+    let public = serde_json::json!({
+        "version": 2, "mode": "U2f", "fingerprint": fingerprint,
+        "rp": format!("f-{}.{}.teleport.invalid", &fingerprint[..32], &fingerprint[32..]),
+        "algorithm": -7, "uv_required": false, "id": [7,9,11], "public_key": public_key
+    });
+    std::fs::write(
+        home.path().join("key.json"),
+        serde_json::to_vec(&public).unwrap(),
+    )
+    .unwrap();
+    click(100, 450);
+    for byte in b"key.json" {
+        key(u32::from(*byte));
+    }
+    click(120, 510);
+    assert_eq!(status()["u2f_required"], false, "MFA requires confirmation");
+    click(120, 510);
+    until(|| status()["u2f_required"] == true);
+    click(320, 510);
+    assert_eq!(
+        status()["u2f_required"],
+        true,
+        "removing MFA requires confirmation"
+    );
+    click(320, 510);
+    until(|| status()["u2f_required"] == false);
+    click(540, 134);
+    until(|| painted_pixel(&connection, window, 478, 124, 0x2463e8));
+    until(|| painted_pixel(&connection, window, 40, 298, 0x2463e8));
+    assert!(!painted_pixel(&connection, window, 332, 298, 0x2463e8));
+    assert!(!painted_pixel(&connection, window, 624, 298, 0x2463e8));
+    click(400, 304);
+    until(|| painted_pixel(&connection, window, 332, 298, 0x2463e8));
+    click(100, 304);
+    until(|| painted_pixel(&connection, window, 40, 298, 0xebeef4));
     click(100, 442);
     until(|| status()["pairing_open"] == true);
+    // Published codes are immutable.
+    click(100, 304);
+    assert!(!painted_pixel(&connection, window, 40, 298, 0x2463e8));
     click(320, 442);
     until(|| status()["pairing_open"] == false);
+    click(100, 134);
+    until(|| painted_pixel(&connection, window, 40, 124, 0x2463e8));
     click(320, 350);
     assert_eq!(
         status()["username"],

@@ -110,6 +110,47 @@ pub struct Target {
 }
 
 impl Target {
+    /// Preserve the saved route unless the caller explicitly supplies a
+    /// transport or a legacy credential. A relay override changes only the
+    /// transport, never the identity approved for this address.
+    pub(crate) fn for_command(
+        address: String,
+        pairing_file: Option<PathBuf>,
+        relay: &crate::relay::RelayArgs,
+        route: Route,
+    ) -> Result<Self> {
+        let pairing_file = match pairing_file {
+            Some(path) => path,
+            None => {
+                let saved = Self::by_address(&address, relay.relay.is_some())?;
+                if relay.relay.is_none() {
+                    return Ok(saved);
+                }
+                saved.pairing_file
+            }
+        };
+        let relay = relay.endpoint();
+        Ok(Self {
+            address,
+            pairing_file,
+            route: if relay.is_some() {
+                route
+            } else {
+                Route::Direct
+            },
+            relay,
+        })
+    }
+
+    pub(crate) fn by_address(address: &str, override_relay: bool) -> Result<Self> {
+        let profiles = crate::profiles::load()?;
+        let mut profile = crate::profiles::saved_profile(&profiles, address)?.clone();
+        if override_relay {
+            profile.relay = None;
+        }
+        Self::saved(&profile)
+    }
+
     /// A saved desktop, reached as its connection settings say.
     pub fn saved(profile: &crate::profiles::Profile) -> Result<Self> {
         let pairing_file = profile
@@ -137,10 +178,9 @@ impl Target {
 /// `teleport suspend`.
 #[derive(clap::Args)]
 pub struct SuspendOptions {
-    /// A saved desktop (or any address with --pairing-file).
+    /// Address of a saved desktop.
     pub address: String,
-    /// Credential for an address that is not saved.
-    #[arg(long)]
+    #[arg(long, hide = true)]
     pub pairing_file: Option<PathBuf>,
     #[command(flatten)]
     pub relay: crate::relay::RelayArgs,
@@ -149,24 +189,12 @@ pub struct SuspendOptions {
 }
 
 pub async fn suspend(options: SuspendOptions) -> Result<()> {
-    let target = match &options.pairing_file {
-        Some(pairing_file) => Target {
-            address: options.address.clone(),
-            pairing_file: pairing_file.clone(),
-            relay: options.relay.endpoint(),
-            route: if options.relay.relay.is_some() {
-                options.route
-            } else {
-                Route::Direct
-            },
-        },
-        None => Target::saved(
-            crate::profiles::load()?
-                .iter()
-                .find(|profile| profile.address == options.address)
-                .context("no saved desktop has this address; pass --pairing-file")?,
-        )?,
-    };
+    let target = Target::for_command(
+        options.address,
+        options.pairing_file,
+        &options.relay,
+        options.route,
+    )?;
     let reply = send(&target, &Command::Suspend).await?;
     println!("{}", reply.message);
     ensure!(reply.ok, "the host refused to suspend");
@@ -574,6 +602,81 @@ pub mod host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_commands_accept_saved_addresses_and_hide_legacy_flags() {
+        use clap::Args;
+        for (mut command, address, flag) in [
+            (
+                SuspendOptions::augment_args(clap::Command::new("suspend")),
+                vec!["suspend", "desktop:4443"],
+                "--pairing-file",
+            ),
+            (
+                crate::wake::Options::augment_args(clap::Command::new("wake")),
+                vec!["wake", "--via", "desktop:4443"],
+                "--via-pairing-file",
+            ),
+        ] {
+            assert!(
+                !command
+                    .render_long_help()
+                    .to_string()
+                    .contains("pairing-file")
+            );
+            let mut args = address;
+            args.extend(["--relay", "moqt://relay.example:4444"]);
+            command.clone().try_get_matches_from(&args).unwrap();
+            args.extend([flag, "legacy.json"]);
+            command.try_get_matches_from(args).unwrap();
+        }
+    }
+
+    #[test]
+    fn saved_owner_target_checks_the_approved_identity() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("desktop.json");
+        let credential = Pairing {
+            token: "aa".repeat(32),
+            fingerprint: "bb".repeat(32),
+            device_key: None,
+        };
+        crate::profiles::private_write(&path, &serde_json::to_vec(&credential)?)?;
+        let mut profile = crate::profiles::Profile {
+            address: "desktop:4443".into(),
+            pairing_file: Some(path.clone()),
+            fingerprint: Some("cc".repeat(32)),
+            name: String::new(),
+            relay: None,
+            wake: None,
+        };
+        assert!(Target::saved(&profile).is_err());
+        profile.fingerprint = Some(credential.fingerprint);
+        let target = Target::saved(&profile)?;
+        assert_eq!(target.route, Route::Direct);
+        assert_eq!(target.pairing_file, path);
+        std::fs::remove_file(path)?;
+        assert!(Target::saved(&profile).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_command_credential_preserves_explicit_route_without_a_profile() -> Result<()> {
+        let relay = crate::relay::RelayArgs {
+            relay: Some("moqt://relay.example:4444".parse()?),
+            ..Default::default()
+        };
+        let target = Target::for_command(
+            "desktop:4443".into(),
+            Some("legacy.json".into()),
+            &relay,
+            Route::Relay,
+        )?;
+        assert_eq!(target.pairing_file, PathBuf::from("legacy.json"));
+        assert_eq!(target.route, Route::Relay);
+        assert_eq!(Some(target.relay.unwrap().url), relay.relay);
+        Ok(())
+    }
 
     #[test]
     fn commands_round_trip_through_connection_options() {

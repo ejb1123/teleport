@@ -51,8 +51,7 @@ pub struct Options {
     pub forward_ssh_agent: bool,
     /// Host name or IP and UDP port, e.g. 192.168.1.20:4443.
     pub address: String,
-    /// Private pairing file copied from the host.
-    #[arg(long, required_unless_present = "ticket_file")]
+    #[arg(long, hide = true)]
     pub pairing_file: Option<PathBuf>,
     /// Open the session with a session ticket instead of a pairing
     /// (tickets.md#tickets-in-the-handshake): sent sealed in the relayed
@@ -375,7 +374,7 @@ impl Options {
             let path = self
                 .pairing_file
                 .as_ref()
-                .context("--pairing-file is required")?;
+                .context("sign in to this desktop first")?;
             return Ok((Pairing::read(path)?, None));
         };
         let ticket = std::fs::read_to_string(ticket_file)?.trim().to_owned();
@@ -673,7 +672,7 @@ async fn connect_via(
                 }
                 Err(error) => {
                     return Err(anyhow::Error::from(error).context(
-                        "QUIC connection failed; check address, pairing file and UDP firewall",
+                        "QUIC connection failed; check address, saved sign-in and UDP firewall",
                     ));
                 }
             }
@@ -1065,7 +1064,18 @@ fn client_decoders(options: &Options) -> stream_settings::ClientDecoders {
     decoders
 }
 
-pub fn run(options: Options, runtime: &Runtime) -> Result<()> {
+pub fn run(mut options: Options, runtime: &Runtime) -> Result<()> {
+    if options.pairing_file.is_none() && options.ticket_file.is_none() {
+        let saved =
+            crate::host_command::Target::by_address(&options.address, options.relay.is_some())?;
+        options.pairing_file = Some(saved.pairing_file);
+        if let Some(relay) = saved.relay {
+            options.relay = Some(relay.url);
+            options.relay_fingerprint = relay.fingerprint;
+            options.relay_key = relay.key;
+            options.route = Some(saved.route);
+        }
+    }
     // Hardware probing can take several seconds. Do it before opening the remote
     // session, whose safety watchdog requires an input heartbeat every 3 seconds.
     ensure!(
@@ -1577,7 +1587,7 @@ fn remember_wake(options: &Options, desktop: &Desktop) {
             options.ticket_file.is_none(),
             "ticket sessions are not saved"
         );
-        let pairing = Pairing::read(options.pairing_file.as_ref().context("no pairing file")?)?;
+        let pairing = Pairing::read(options.pairing_file.as_ref().context("no saved sign-in")?)?;
         let mut profiles = crate::profiles::load()?;
         crate::profiles::set_wake(&options.address, &pairing.fingerprint, wake, &mut profiles)
     })();

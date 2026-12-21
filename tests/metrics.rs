@@ -38,7 +38,7 @@ fn a_recorded_session_is_listed_shown_and_exported() {
     let mut host = teleport()
         .args(["host", "--source", "test", "--encoder", "software"])
         .args(["--listen", &address, "--width", "640"])
-        .arg("--identity-dir")
+        .args(["--export-legacy-pairing", "--identity-dir"])
         .arg(temp.path().join("identity"))
         .stdout(log.try_clone().unwrap())
         .stderr(log)

@@ -9,7 +9,7 @@ and macOS.
 
 ## Waking a sleeping desktop
 
-Each host tells its paired clients, inside the authenticated session, how to
+Each host tells its authorized owner clients, inside the authenticated session, how to
 wake it (`Desktop::wake`): the MAC address and IPv4 network of the interface
 it is reached on (the one holding `--listen`'s address, or the default
 route's), and whether Wake-on-LAN by magic packet is armed there (`ethtool`
@@ -47,9 +47,9 @@ one.
 
 From outside the LAN, a broadcast cannot reach the sleeping machine. If
 another of your Teleport hosts on that LAN is always on (a small server, a
-second PC), start it with `--wake-relay` (NixOS `wakeRelay = true`). Pair
-this client with it as well and connect once, so its profile records the
-role and its network. The launcher's Wake then also sends a `wake` request
+second PC), start it with `--wake-relay` (NixOS `wakeRelay = true`). Sign in
+to that host with **Teleport account**, leave **Remember this device**
+checked and connect once to save its role and network in the desktop profile. The launcher's Wake then also sends a `wake` request
 to it, and it broadcasts the packet on its own networks.
 
 - The request is an ordinary authenticated connection whose options carry
@@ -62,18 +62,17 @@ to it, and it broadcasts the packet on its own networks.
   for any credential, cannot alter the options, and a replayed hello is
   answered once and never confirmed.
 - Owner-only: `access::SessionLease::owner` is the single check point and
-  reads the role from the access record at request time. Devices paired with
-  a code, password or Linux login, the host pairing file and system-login
-  tickets are owners; invited guest devices (docs/guests.md) are refused
-  `wake` and `suspend` whatever they were granted, directly and through the
-  relay (`ping` stays open to them). Guests are also not told the host's
-  hardware address, network or power options (`Desktop.wake`).
+  reads the role from the access record at request time. Teleport account
+  sign-in, Linux system login and legacy owner credentials grant owner access.
+  Invited and Quick Support guests cannot request `wake` or `suspend` directly
+  or through the relay. They can still use `ping`. The host also withholds
+  its hardware address, network and power options from guests.
 - Opt-in, bounded: hosts refuse `wake` without `--wake-relay`, wake only
   unicast addresses (optionally only `--wake-relay-allow MAC`, repeatable),
   and at most 6 per minute.
-- `teleport wake --mac MAC --via ADDRESS` asks one wake relay explicitly (a
-  saved desktop, or any address with `--via-pairing-file` and the relay
-  options, as for `teleport client`).
+- `teleport wake --mac MAC --via ADDRESS` uses the saved desktop at
+  `ADDRESS` as an explicit wake relay. To remember it from a terminal, run
+  `teleport login ADDRESS --username work` and `teleport client ADDRESS` once.
 
 Saved wake relays are chosen automatically when their saved IPv4 network
 contains the target's (same address and prefix). If a relay host is on
@@ -128,7 +127,7 @@ session to see the login and UAC screens, and sends Ctrl+Alt+Del
 services.teleport-desktop = {
   enable = true;
   users = [ "ej" ];
-  systemLogin = true;                  # Linux-password login (docs/system-login.md)
+  systemLogin = true;                  # System login through PAM (docs/system-login.md)
   preauthorizeRemoteDesktop = true;    # required: nobody is there to approve
   unattended = {
     enable = true;                     # SDDM logs ej in at boot, then it locks
@@ -153,7 +152,7 @@ services.teleport-desktop = {
 
 To get in: connect, press **Ctrl+Alt+End** (shows the password prompt) and
 type the account password into the lock screen, exactly as at the machine.
-With `unlockOnSystemLogin`, a **Linux account** sign-in (PAM-verified,
+With `unlockOnSystemLogin`, **Advanced → System login** (PAM-verified,
 docs/system-login.md) unlocks the session through `loginctl unlock-session`
 before the stream starts. The password is never stored; a saved-device
 connection never unlocks anything by itself.
@@ -206,7 +205,7 @@ sudo sed -i 's/^User=USER$/User=ej/' /etc/sddm.conf.d/teleport-autologin.conf
 #    first drawn, at every login. Merge by hand if the file exists.
 sudo install -m 0644 /usr/share/teleport/examples/kscreenlockerrc /etc/xdg/kscreenlockerrc
 
-# 5. Optional, as ej: Linux-password login that also unlocks, and locking
+# 5. Optional, as ej: System login through PAM that also unlocks, and locking
 #    when the last session leaves. In ~/.config/teleport/host.env:
 #    TELEPORT_HOST_ARGS=--system-auth-helper /usr/lib/teleport/teleport-pam --unlock-on-system-login --lock-on-last-disconnect
 systemctl --user restart teleport-desktop
@@ -280,10 +279,10 @@ automatically, without the `kde-authorized` permission).
   unlocked by a TPM, so an encrypted machine cannot restart unattended
   anyway.
 - **Remote access needs the same credentials as before.** Teleport only
-  admits paired devices or a PAM-verified Linux account login; the session
-  stays locked until someone types the password (or `unlockOnSystemLogin`
-  is on and the system login succeeded). Anyone the host admits can control
-  the lock screen and, with the password, the desktop.
+  accepts authorized sessions. The desktop stays locked until someone
+  enters the password or completes a system login with `unlockOnSystemLogin`
+  enabled. Only viewers with keyboard and mouse access can operate the lock
+  screen remotely.
 - `allowSuspend` lets every owner device suspend the host at any time.
 - `wakeRelay` lets the owner's devices make that host broadcast magic
   packets (rate-limited). Wake-on-LAN itself is unauthenticated by design.

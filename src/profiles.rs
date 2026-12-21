@@ -222,6 +222,19 @@ pub fn load() -> Result<Vec<Profile>> {
     load_in(&directory()?)
 }
 
+/// Match an exact endpoint, never a display name or a partial address.
+pub fn saved_profile<'a>(profiles: &'a [Profile], address: &str) -> Result<&'a Profile> {
+    let mut matches = profiles.iter().filter(|profile| profile.address == address);
+    let profile = matches
+        .next()
+        .with_context(|| format!("Sign in to {address} in Teleport first"))?;
+    ensure!(
+        matches.next().is_none(),
+        "multiple saved desktops for {address}"
+    );
+    Ok(profile)
+}
+
 fn load_in(directory: &Path) -> Result<Vec<Profile>> {
     let path = directory.join("profiles.json");
     if fs::symlink_metadata(&path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
@@ -408,7 +421,7 @@ fn save_pairing_in(
         );
     }
     prepare_directory(directory)?;
-    let pairing_file = directory.join(format!("pairing-{:016x}.json", rand::random::<u64>()));
+    let pairing_file = directory.join(format!("device-{:016x}.json", rand::random::<u64>()));
     private_write(&pairing_file, &serde_json::to_vec(&pairing)?)?;
     let profile = Profile {
         name: previous.map_or_else(String::new, |profile| profile.name.clone()),
@@ -939,12 +952,25 @@ mod tests {
         )?;
         let mut profiles = super::load_in(dir.path())?;
         assert_eq!(profiles[0].label(), "old:4443");
+        let credential_for = |profiles: &[super::Profile], address: &str| -> anyhow::Result<_> {
+            let profile = super::saved_profile(profiles, address)?;
+            Ok(crate::host_command::Target::saved(profile)?.pairing_file)
+        };
+        assert_eq!(credential_for(&profiles, "old:4443")?, credential);
+        assert!(credential_for(&profiles, "old:4444").is_err());
+        let mut duplicate = profiles.clone();
+        duplicate.push(profiles[0].clone());
+        assert!(credential_for(&duplicate, "old:4443").is_err());
+        let mut changed = profiles.clone();
+        changed[0].fingerprint = Some("cc".repeat(32));
+        assert!(credential_for(&changed, "old:4443").is_err());
         assert_eq!(
             profiles[0].trusted_fingerprint()?.as_deref(),
             Some(legacy.fingerprint.as_str())
         );
         let draft = super::save_desktop_in("Work desktop", "new:4443", &mut profiles, dir.path())?;
         assert_eq!(draft.label(), "Work desktop");
+        assert!(credential_for(&profiles, "new:4443").is_err());
         assert!(draft.pairing_file.is_none());
         assert!(draft.trusted_fingerprint()?.is_none());
         assert_eq!(super::load_in(dir.path())?.len(), 2);

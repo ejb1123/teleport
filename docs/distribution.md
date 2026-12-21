@@ -56,8 +56,13 @@ the Arch test; CachyOS is tested with its own image (`cachyos/cachyos`).
 chmod +x Teleport-0.5.4-x86_64.AppImage
 ./Teleport-0.5.4-x86_64.AppImage                 # launcher
 ./Teleport-0.5.4-x86_64.AppImage doctor
-./Teleport-0.5.4-x86_64.AppImage host --listen 192.168.1.10:4443 --pair --identity-dir ~/.local/state/teleport/host
+./Teleport-0.5.4-x86_64.AppImage host --listen 192.168.1.10:4443 --identity-dir ~/.local/state/teleport/host
 ```
+
+Keep the host running and open **Host settings** or use a second terminal
+to set up the account with
+`./Teleport-0.5.4-x86_64.AppImage host-admin set-password work`.
+See [Native launcher](#native-launcher) for sign-in.
 
 The AppImage runtime mounts the image with FUSE (built in; it needs
 `fusermount3` or `fusermount`, from the `fuse3` package). Without FUSE (most
@@ -65,7 +70,7 @@ containers), set `APPIMAGE_EXTRACT_AND_RUN=1` or pass
 `--appimage-extract-and-run` as the first argument, which unpacks it to a
 temporary directory instead. The launcher's session window and the
 privacy-mode guard are started through the AppImage file again
-(`TELEPORT_SELF_EXE`), so they keep running after the launcher closes.
+(`TELEPORT_SELF_EXE`), so a remembered desktop session can keep running after the launcher closes.
 
 The host from an AppImage needs the same setup as a .deb install: the
 `uinput` group and udev rules for gamepads, the UDP buffer sysctl and, for
@@ -132,14 +137,13 @@ systemctl --user enable --now teleport-desktop
 journalctl --user -u teleport-desktop -f
 ```
 
-Pair clients as in "Native launcher" (start once by hand with `--pair`, or
-`teleport host-admin` over SSH). KDE pre-authorisation, which the NixOS
+Follow [Native launcher](#native-launcher) to set up the host account and connect. KDE pre-authorisation, which the NixOS
 module's `preauthorizeRemoteDesktop` does at every start:
 `flatpak permission-set kde-authorized remote-desktop dev.teleport.Host yes`
 (see "Opt-in NixOS graphical-session service" for what it allows). Uninstalling
 leaves the group and per-user state in `~/.local/state/teleport`.
 
-Linux-password login: add `--system-auth-helper /usr/lib/teleport/teleport-pam`
+For optional **Advanced → System login**, add `--system-auth-helper /usr/lib/teleport/teleport-pam`
 to `TELEPORT_HOST_ARGS` ([system login](system-login.md)). Unattended start
 after a reboot (automatic login, then an immediate lock; what the NixOS
 module's `unattended` does): [wake and unattended
@@ -276,7 +280,7 @@ brew install ejb1123/teleport/teleport-desktop          # Linux (Linuxbrew)
 The cask installs `Teleport.app` from the release .dmg (Apple silicon or
 Intel), links the command-line client as `teleport-desktop`, and `brew
 uninstall --zap` also removes `~/Library/Application Support/Teleport` (saved
-desktops and pairing credentials), `~/Library/Caches/Teleport` and the
+desktops and remembered device credentials), `~/Library/Caches/Teleport` and the
 app's preferences and saved state. Until releases are notarised, macOS
 blocks the ad-hoc signed app: right-click → Open, or
 `xattr -dr com.apple.quarantine /Applications/Teleport.app` (the cask's
@@ -356,32 +360,37 @@ tested: a windowed session against a real host, Flathub's linter.
 
 ## Native launcher
 
-Run the Linux host with `--pair --identity-dir PATH` to show a short-lived code.
-Run `nix run .` (no arguments) on the client to open the native connection screen.
-Enter `host:port` and that code, click **Pair & save host**, then **Connect / reconnect**.
-Saved hosts connect without another pairing prompt. Initial enrollment also needs
-TCP on the host's port (normally 4443); normal streaming still uses UDP.
-See [pairing security](pairing.md) for expiry and limits.
+On a running Linux host with a persistent identity, open **Host settings**,
+enter a username and a passphrase of at least 12 characters twice, and
+choose **Save account**. From a trusted terminal on the host you can instead
+run `teleport host-admin set-password work`. Allow TCP on the host port for
+sign-in and UDP on the same port for streaming, normally 4443.
 
-Alternatively, click **Use file** and paste a pairing file's absolute path, or
-drop it onto the window. Click **Import & trust pairing** only for a file obtained
-from your host over a trusted channel, such as SSH.
-Pairing imports must be regular files readable only by your account; if necessary,
-run `chmod 600 /path/to/pairing.json` first. Symlinked profile directories and
-credential files are rejected.
-Use **Next saved host** to cycle saved hosts. Clipboard sharing is opt-in.
-Saved profiles and copied pairing credentials live in `~/.config/teleport` on
-Linux or `~/Library/Application Support/Teleport` on macOS. The directory is
-private (0700) and written files are private (0600). They are not encrypted at
-rest: protect your OS account and disk. Importing updated credentials replaces
-the selected host entry; older credential copies remain available for recovery.
-Remove obsolete `pairing-*.json` files manually after confirming they are unused.
+On the client, open Teleport with no arguments. Choose **Add desktop**,
+save a name and `HOST:4443`, then choose **Connect → Teleport account**.
+Enter the host's Teleport username and passphrase. **Remember this device**
+is checked by default. Clear it for one session. Choose **Continue** and
+compare the full fingerprint with **Host settings** before approving.
 
-The session is a separate native process. Closing the launcher keeps it running;
-**Disconnect** stops the session launched by that launcher. Connection failures
-appear in the launcher after the child exits; detailed logs remain in its terminal.
-This small SDL UI has keyboard text entry, paste and file drop, but is not yet a
-fully accessible platform-native form with a file picker or keychain integration.
+For repeat access from the command line, sign in once on the client.
+
+```sh
+teleport login HOST:4443 --username work
+teleport client HOST:4443
+```
+
+Use the same address for later `teleport client` commands. Older remembered
+credentials still work. No file import or manual credential transfer is needed.
+Protect your operating system account and disk because a remembered device
+can reconnect without entering the passphrase.
+
+For temporary guest help, use [Quick Support](access.md#quick-support).
+On a PAM-enabled Linux host, **Advanced → System login** grants one owner
+session. Use **••• → Sign in again** to change methods for a saved desktop.
+
+Closing the launcher leaves a remembered desktop session running. Keep the
+launcher open for a one-session sign-in. Choose **Disconnect** to end the
+current session. See [host access](access.md) for revocation.
 
 ## Linux desktop installation with Nix
 
@@ -462,15 +471,16 @@ services.teleport-desktop = {
 };
 # Only if your network policy allows it:
 # networking.firewall.allowedUDPPorts = [ 4443 ];
+# networking.firewall.allowedTCPPorts = [ 4443 ];
 ```
 
 This is a user service tied to an existing graphical login; it neither enables
 automatic login nor creates a login-screen desktop. It preserves host identity
-under `~/.local/state/teleport/host`. Copy the generated pairing file securely to
-the client once. The initial Wayland portal request requires local consent.
+under `~/.local/state/teleport/host`. Set up the host account and sign in
+as described under [Native launcher](#native-launcher). The initial Wayland portal request requires local consent.
 If first-time identity creation is interrupted, an incomplete identity is rejected
 instead of silently replacing keys. Inspect/back up that private directory and
-start with a fresh directory if necessary; re-pair clients after replacing it.
+start with a fresh directory if necessary; verify the new identity before signing in again on each client.
 Restore tokens request that consent be remembered; the compositor/portal decides
 whether this is allowed and may prompt again after logout or permission changes.
 No service is enabled and no firewall is changed merely by building this project.
@@ -513,7 +523,7 @@ journalctl --user -u teleport-desktop -n 30 --no-pager
 ```
 
 Approve any local portal prompt, then test `systemctl --user restart
-teleport-desktop` and reconnect from an already paired client. A running process
+teleport-desktop` and reconnect from a remembered device. A running process
 alone is not proof of unattended access: check that capture actually resumes
 without local approval. Keep the same identity directory to preserve client trust.
 The service does not automatically open code enrollment on startup.

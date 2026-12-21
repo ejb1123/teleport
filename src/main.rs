@@ -128,6 +128,7 @@ enum Command {
     /// Pair once using the short-lived code shown by a host started with --pair.
     /// With --relay, enter the host's relay pairing link instead of the code.
     /// A guest enters the invite link the host's owner shared (guests.md).
+    #[command(hide = true)]
     Pair {
         address: String,
         #[command(flatten)]
@@ -147,7 +148,7 @@ enum Command {
         #[command(flatten)]
         relay: relay::RelayArgs,
     },
-    /// Log in once using the Linux host user's existing password (requires PAM setup).
+    /// Use System login for one session with the host user's password (requires PAM setup).
     LoginSystem {
         address: String,
         #[arg(long)]
@@ -217,7 +218,7 @@ enum Command {
     /// Share the main screen with one direct guest. View-only by default.
     #[cfg(any(windows, target_os = "macos"))]
     Host(direct_host::Options),
-    /// Open a native remote desktop window.
+    /// Connect to a saved desktop. Sign in once with teleport login.
     Client(Box<client::Options>),
     /// Run a minimal MoQ relay (self-hosted alternative to a provider relay).
     /// It forwards only end-to-end encrypted objects it cannot read.
@@ -453,7 +454,7 @@ fn run(command: Option<Command>) -> Result<()> {
         }) => {
             moq_native::tls::parse_fingerprint(&fingerprint)?;
             let password =
-                zeroize::Zeroizing::new(rpassword::prompt_password("Linux account password: ")?);
+                zeroize::Zeroizing::new(rpassword::prompt_password("System password: ")?);
             let pairing = match relay.endpoint() {
                 Some(endpoint) => runtime.block_on(relay_enroll::login_system(
                     &endpoint,
@@ -592,15 +593,8 @@ fn run(command: Option<Command>) -> Result<()> {
                     runtime.block_on(access::login(&address, &username, &password, &device_name))?
                 }
             };
-            let profile = profiles::save_pairing(&address, &pairing, &mut profiles::load()?)?;
-            println!(
-                "Logged in and saved: {}",
-                profile
-                    .pairing_file
-                    .as_ref()
-                    .context("login did not save credentials")?
-                    .display()
-            );
+            profiles::save_pairing(&address, &pairing, &mut profiles::load()?)?;
+            println!("Logged in and saved: {address}");
             Ok(())
         }
         Some(Command::Client(options)) => client::run(*options, &runtime),
@@ -652,15 +646,8 @@ fn run(command: Option<Command>) -> Result<()> {
                 ))?,
                 (None, None) => runtime.block_on(pairing::pair(&address, &code))?,
             };
-            let profile = profiles::save_pairing(&address, &pairing, &mut profiles::load()?)?;
-            println!(
-                "Paired and saved: {}",
-                profile
-                    .pairing_file
-                    .as_ref()
-                    .context("pairing did not save credentials")?
-                    .display()
-            );
+            profiles::save_pairing(&address, &pairing, &mut profiles::load()?)?;
+            println!("Paired and saved: {address}");
             Ok(())
         }
         Some(Command::Launcher) | None => {

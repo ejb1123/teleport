@@ -79,9 +79,7 @@ pub struct Options {
     )]
     pub relay_key: Option<String>,
     /// Accept relayed sessions only from devices enrolled with a device key
-    /// (password login or code pairing by this version or later). Refuses the
-    /// host pairing file's token and older device credentials through the
-    /// relay, which anyone holding the host's identity directory could use.
+    /// Refuse legacy credentials through the relay.
     /// Direct connections are unaffected.
     #[arg(long, requires = "relay")]
     pub relay_require_device_key: bool,
@@ -109,9 +107,10 @@ pub struct Options {
     /// photodiode or camera (performance.md).
     #[arg(long)]
     pub flash_on_input: bool,
-    /// New private pairing file; never overwritten. Copy securely to the client.
-    #[arg(long, default_value = "pairing.json")]
-    pub pairing_file: PathBuf,
+    #[arg(long, hide = true)]
+    pub pairing_file: Option<PathBuf>,
+    #[arg(long, hide = true, requires = "identity_dir")]
+    pub export_legacy_pairing: bool,
     /// Stream width; 0 uses the selected monitor's reported native size.
     #[arg(long, default_value_t = 1280, value_parser = parse_width)]
     pub width: u32,
@@ -121,10 +120,10 @@ pub struct Options {
     /// 8000 kbit/s baseline with resolution and frame rate.
     #[arg(long, default_value_t = 0, value_parser = parse_bitrate)]
     pub bitrate: u32,
-    /// Persistent private identity directory; keeps paired clients valid across restarts.
+    /// Private host identity directory. Defaults to ~/.local/state/teleport/host for normal startup.
     #[arg(long, conflicts_with = "pairing_file")]
     pub identity_dir: Option<PathBuf>,
-    /// Enable existing Linux-account login with an installed, host-native PAM
+    /// Enable System login with an installed, host-native PAM
     /// helper: /usr/lib/teleport/teleport-pam from the .deb, .rpm and Arch
     /// packages (system-login.md).
     #[arg(long, requires = "identity_dir")]
@@ -221,8 +220,7 @@ pub struct Options {
     /// control. Requires write access to /dev/uinput.
     #[arg(long)]
     pub pen: bool,
-    /// Open one-time code enrollment on TCP at the same port for five minutes.
-    #[arg(long)]
+    #[arg(long, hide = true)]
     pub pair: bool,
     /// Default codec for clients without an explicit selection. Prefer H.264 for compatibility.
     #[arg(long, value_enum, default_value_t = protocol::VideoCodec::H264)]
@@ -310,6 +308,11 @@ impl Options {
     /// Session policy for several sessions (docs/guests.md).
     fn policy(&self) -> crate::guests::Policy {
         crate::guests::Policy {
+            support_channels: crate::access::SupportPermissions {
+                keyboard_mouse: self.source != "window",
+                clipboard: self.clipboard,
+                audio: self.audio_source.is_some(),
+            },
             max_sessions: self.max_sessions,
             kick_guests_with_owner: !self.keep_guests_without_owner,
             lock_on_last_disconnect: self.lock_on_last_disconnect,
@@ -396,9 +399,15 @@ pub async fn run(mut options: Options) -> Result<()> {
             "system login requires a non-root desktop host"
         );
     }
+    if options.identity_dir.is_none() && options.pairing_file.is_none() && !options.pair {
+        options.identity_dir = Some(crate::host_admin::default_directory()?);
+    }
     ensure!(
-        options.identity_dir.is_some() || !options.pairing_file.exists(),
-        "pairing file already exists; choose a new --pairing-file (credentials rotate each host start)"
+        options
+            .pairing_file
+            .as_ref()
+            .is_none_or(|path| !path.exists()),
+        "refusing to overwrite an existing credential export"
     );
     media::check_host_media()?;
     if options.flash_on_input {
@@ -593,20 +602,22 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
             .clone(),
         device_key: None,
     };
-    let pairing_path = identity
-        .as_ref()
-        .map(|i| &i.pairing)
-        .unwrap_or(&options.pairing_file);
-    if identity.is_some() && pairing_path.exists() {
-        let saved = Pairing::read(pairing_path)?;
-        ensure!(
-            saved.fingerprint == pairing.fingerprint && saved.token == pairing.token,
-            "persistent pairing does not match host certificate"
-        );
-    } else {
-        crate::identity::write_new(pairing_path, &serde_json::to_vec_pretty(&pairing)?)?;
+    // Existing installations may have a legacy export. Validate it, but
+    // never create a transferable owner credential during normal startup.
+    if let Some(identity) = &identity {
+        if identity.pairing.try_exists()? {
+            let saved = Pairing::read(&identity.pairing)?;
+            ensure!(
+                saved.fingerprint == pairing.fingerprint && saved.token == pairing.token,
+                "persistent pairing does not match host certificate"
+            );
+        } else if options.export_legacy_pairing {
+            crate::identity::write_new(&identity.pairing, &serde_json::to_vec_pretty(&pairing)?)?;
+        }
+    } else if let Some(path) = &options.pairing_file {
+        crate::identity::write_new(path, &serde_json::to_vec_pretty(&pairing)?)?;
     }
-    tracing::info!(address = %server.local_addr()?, pairing_file = %pairing_path.display(), "Host ready; use saved trust, a --pair code, or securely import the pairing file. UDP port must be reachable.");
+    tracing::info!(address = %server.local_addr()?, "Host ready. UDP port must be reachable.");
     crate::events::emit(
         "ready",
         serde_json::json!({
@@ -985,7 +996,7 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
                     continue;
                 }
             },
-            None => crate::access::SessionRole::owner("Host pairing file", None),
+            None => crate::access::SessionRole::owner("Trusted device", None),
         };
         let kind = if grant.is_some() { "p2p" } else { "direct" };
         let credential = crate::e2e::credential_hash(&supplied);
@@ -1217,8 +1228,15 @@ async fn admit(
             departure.await;
         };
         let (name, device) = (member.role.name.clone(), member.role.device.clone());
-        let outcome =
-            crate::guests::await_approval(&hub, member.id, &name, device.clone(), gone).await;
+        let outcome = crate::guests::await_approval(
+            &hub,
+            member.id,
+            &name,
+            device.clone(),
+            member.role.support,
+            gone,
+        )
+        .await;
         use crate::guests::Approval;
         if matches!(outcome, Approval::Denied | Approval::TimedOut)
             && let Some(device) = &device
@@ -1415,6 +1433,59 @@ struct Shared {
     surround: Option<moq_net::track::Producer>,
 }
 
+// The first client's broadcast normally holds the encoder tracks. If
+// that client cannot hear desktop sound, keep audio on a private local
+// broadcast so later authorized listeners still work. This broadcast is
+// never registered with the guest's origin.
+fn audio_broadcast(
+    role: &crate::access::SessionRole,
+    desktop: &moq_net::broadcast::Producer,
+) -> moq_net::broadcast::Producer {
+    if role.desktop_audio() {
+        desktop.clone()
+    } else {
+        moq_net::broadcast::Info::new().produce()
+    }
+}
+
+impl Shared {
+    fn forward_audio(
+        &self,
+        role: &crate::access::SessionRole,
+        broadcast: &mut moq_net::broadcast::Producer,
+        idle: &mut Vec<moq_net::track::Producer>,
+        tasks: &mut Vec<AbortOnDrop>,
+    ) -> Result<()> {
+        if !role.desktop_audio() {
+            return Ok(());
+        }
+        // Both audio tracks, as for the first session: the shared
+        // format's is forwarded, whichever the client would have chosen
+        // (it is told the stream's settings in `Desktop::audio_settings`).
+        if let Some((settings, audio)) = &self.audio {
+            for format in [protocol::AudioFormat::Opus, protocol::AudioFormat::Pcm] {
+                let track = broadcast.create_track(format.track(), None)?;
+                if format == settings.format {
+                    tasks.push(AbortOnDrop(tokio::spawn(forward_track(
+                        audio.clone(),
+                        track,
+                    ))));
+                } else {
+                    idle.push(track);
+                }
+            }
+        }
+        if let (Some((settings, _)), Some(surround)) = (&self.audio, &self.surround) {
+            let track = broadcast.create_track(settings.format.surround_track(), None)?;
+            tasks.push(AbortOnDrop(tokio::spawn(forward_track(
+                surround.clone(),
+                track,
+            ))));
+        }
+        Ok(())
+    }
+}
+
 /// What a session's client declared (`Event::ClientFeatures`).
 #[derive(Default, Clone, Copy)]
 struct Features {
@@ -1609,6 +1680,11 @@ impl Members {
         };
         desktop.ssh_agent = info.ssh_agent && session.ssh_agent;
         desktop.clipboard = info.clipboard && session.role.permissions.clipboard;
+        if !session.role.desktop_audio() {
+            desktop.audio = false;
+            desktop.audio_options = false;
+            desktop.audio_surround = false;
+        }
         desktop.pen =
             info.pen && (session.role.is_owner() || session.role.permissions.keyboard_mouse);
         if !session.role.is_owner() {
@@ -1782,6 +1858,7 @@ impl Members {
                 .iter()
                 .filter_map(|id| self.sessions.get(id))
                 .map(|session| crate::guests::SessionSummary {
+                    support: session.role.support,
                     id: session.member.id,
                     name: session.role.name.clone(),
                     device: session.role.device.clone(),
@@ -1805,6 +1882,12 @@ impl Members {
             .filter(|p| !self.announced.contains(&p.id))
             .collect();
         for request in &fresh {
+            // Existing owner clients display only this name when asking
+            // for approval. Include the grant before they answer.
+            let name = match request.support {
+                Some(grant) => format!("{} ({})", request.name, grant.label()),
+                None => request.name.clone(),
+            };
             for id in self.order.clone() {
                 let Some(session) = self.sessions.get(&id) else {
                     continue;
@@ -1815,14 +1898,14 @@ impl Members {
                 let update = if session.features.guests {
                     Update::GuestRequest {
                         id: request.id,
-                        name: request.name.clone(),
+                        name: name.clone(),
                         timeout_s: request.remaining_s.min(3600) as u32,
                     }
                 } else {
                     Update::Notice {
                         text: format!(
                             "Guest \u{201c}{}\u{201d} asks to join: approve it in the host settings",
-                            request.name
+                            name
                         ),
                     }
                 };
@@ -2271,29 +2354,7 @@ impl Members {
                 "updates",
                 moq_net::track::Info::default().with_ordered(true),
             )?;
-            // Both audio tracks, as for the first session: the shared
-            // format's is forwarded, whichever the client would have chosen
-            // (it is told the stream's settings in `Desktop::audio_settings`).
-            if let Some((settings, audio)) = &shared.audio {
-                for format in [protocol::AudioFormat::Opus, protocol::AudioFormat::Pcm] {
-                    let track = broadcast.create_track(format.track(), None)?;
-                    if format == settings.format {
-                        tasks.push(AbortOnDrop(tokio::spawn(forward_track(
-                            audio.clone(),
-                            track,
-                        ))));
-                    } else {
-                        idle.push(track);
-                    }
-                }
-            }
-            if let (Some((settings, _)), Some(surround)) = (&shared.audio, &shared.surround) {
-                let track = broadcast.create_track(settings.format.surround_track(), None)?;
-                tasks.push(AbortOnDrop(tokio::spawn(forward_track(
-                    surround.clone(),
-                    track,
-                ))));
-            }
+            shared.forward_audio(&role, broadcast, &mut idle, &mut tasks)?;
             Ok((idle, tasks, metadata, updates))
         })
         .map(|(broadcast, (idle, tasks, metadata, updates))| {
@@ -2486,8 +2547,10 @@ async fn run_session(
         None
     };
     // Both formats' tracks exist until the client has chosen (SelectCodec).
+    let first_audio = first.role.desktop_audio();
     let mut audio_tracks = Vec::new();
     if options.audio_source.is_some() {
+        let mut broadcast = audio_broadcast(&first.role, &broadcast);
         for format in [protocol::AudioFormat::Opus, protocol::AudioFormat::Pcm] {
             audio_tracks.push((
                 format,
@@ -2631,11 +2694,16 @@ async fn run_session(
     // codec from their connection request, as before.
     let first_event = tokio::time::timeout(protocol::INPUT_TIMEOUT, events.receiver.recv()).await;
     // Older clients play Opus from the "opus" track only.
-    let mut audio_settings = protocol::AudioSettings {
-        format: protocol::AudioFormat::Opus,
-        bitrate: options.audio_bitrate,
-        // Before SelectCodec or without a layout request, always send stereo.
-        channels: 2,
+    let mut audio_settings = if first_audio {
+        protocol::AudioSettings {
+            format: protocol::AudioFormat::Opus,
+            bitrate: options.audio_bitrate,
+            // Before SelectCodec or without a layout request, always send stereo.
+            channels: 2,
+        }
+    } else {
+        // A muted guest cannot choose the format for later listeners.
+        info.audio_settings
     };
     let chosen_by_client = match first_event {
         Ok(Some((
@@ -2651,7 +2719,7 @@ async fn run_session(
             if let Some(preset) = encoder_preset {
                 options.encoder_preset = preset;
             }
-            if let Some(audio) = audio {
+            if first_audio && let Some(audio) = audio {
                 audio_settings = audio;
             }
             ensure!(
@@ -2766,18 +2834,7 @@ async fn run_session(
         }
         Err(error) => return Err(error),
     };
-    let audio = match (options.audio_source.as_deref(), audio_track) {
-        (Some(source), Some(track)) => {
-            tracing::info!(audio = audio_settings.label(), "session desktop audio");
-            Some(crate::audio::capture(
-                source,
-                audio_settings,
-                track,
-                surround,
-            )?)
-        }
-        _ => None,
-    };
+    let mut audio = None;
     tracing::info!(
         width = info.width,
         height = info.height,
@@ -2880,6 +2937,22 @@ async fn run_session(
         if members.sessions.is_empty() {
             tracing::info!("last session left");
             return Ok(None);
+        }
+        // Do not open or keep capturing the system mixer solely for
+        // guests whose grant excludes audio.
+        if let (Some(source), Some(track)) = (options.audio_source.as_deref(), &audio_track) {
+            let listening = members.sessions.values().any(|s| s.role.desktop_audio());
+            if listening && audio.is_none() {
+                tracing::info!(audio = audio_settings.label(), "session desktop audio");
+                audio = Some(crate::audio::capture(
+                    source,
+                    audio_settings,
+                    track.clone(),
+                    surround.clone(),
+                )?);
+            } else if !listening {
+                audio = None;
+            }
         }
         // A departed viewer cannot close its auxiliary tracks. Retire them
         // here, including after kicks and failed update channels.
@@ -5043,6 +5116,74 @@ mod tests {
             screen.observe(now + Duration::from_secs(second), 0, 0);
         }
         assert_eq!(screen.controller.current(), 8_000);
+    }
+
+    #[tokio::test]
+    async fn quick_support_audio_isolated_on_first_and_joined_broadcasts() -> Result<()> {
+        use crate::protocol::AudioFormat;
+        let owner = crate::access::SessionRole::owner("owner", None);
+        let guest = crate::access::SessionRole {
+            role: protocol::Role::Guest,
+            permissions: Default::default(),
+            support: Some(Default::default()),
+            device: None,
+            name: "Quick Support".into(),
+            trusted: false,
+            preapproved: false,
+        };
+        for format in [AudioFormat::Opus, AudioFormat::Pcm] {
+            for first in [&guest, &owner] {
+                let mut desktop = moq_net::broadcast::Info::new().produce();
+                let mut source = audio_broadcast(first, &desktop);
+                let mut stereo = source.create_track(format.track(), None)?;
+                let surround = source.create_track(format.surround_track(), None)?;
+                drop(source);
+                let shared = Shared {
+                    codec: protocol::VideoCodec::H264,
+                    video: desktop.create_track("h264", None)?,
+                    monitors: Vec::new(),
+                    audio: Some((
+                        protocol::AudioSettings {
+                            format,
+                            channels: 6,
+                            ..Default::default()
+                        },
+                        stereo.clone(),
+                    )),
+                    surround: Some(surround),
+                };
+                let mut denied = moq_net::broadcast::Info::new().produce();
+                let mut allowed = moq_net::broadcast::Info::new().produce();
+                let mut tasks = Vec::new();
+                let mut idle = Vec::new();
+                shared.forward_audio(&guest, &mut denied, &mut idle, &mut tasks)?;
+                assert!(tasks.is_empty() && idle.is_empty());
+                shared.forward_audio(&owner, &mut allowed, &mut idle, &mut tasks)?;
+                for name in [format.track(), format.surround_track()] {
+                    assert_eq!(desktop.consume().track(name).is_ok(), first.desktop_audio());
+                    assert!(denied.consume().track(name).is_err());
+                    assert!(allowed.consume().track(name).is_ok());
+                }
+                // The private producer still feeds an authorized late listener.
+                let mut listener = allowed
+                    .consume()
+                    .track(format.track())?
+                    .subscribe(None)
+                    .await?;
+                let mut group = stereo.append_group()?;
+                group.write_frame(moq_net::Timestamp::now(), vec![1, 2, 3])?;
+                group.finish()?;
+                let mut received =
+                    tokio::time::timeout(Duration::from_secs(2), listener.recv_group())
+                        .await??
+                        .context("no forwarded audio")?;
+                assert_eq!(
+                    received.read_frame().await?.unwrap().payload.as_ref(),
+                    &[1, 2, 3]
+                );
+            }
+        }
+        Ok(())
     }
 
     /// A client that subscribes the moment it sees `desktop` announced finds

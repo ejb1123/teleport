@@ -33,10 +33,10 @@ while relying on remote access. No reboot or logout was performed during this wo
 Keep local unlock/recovery available for the first test.
 
 Update both endpoints, then on an HDR-capable Mac choose **HDR · preview** in
-the launcher (automatically selects H.265), or use an existing pairing file:
+the launcher (automatically selects H.265), or connect to a saved desktop from the command line.
 
 ```sh
-teleport client HOST:4443 --pairing-file /path/to/pairing.json \
+teleport client HOST:4443 \
   --codec h265 --dynamic-range hdr10 --width 0 --stats
 ```
 

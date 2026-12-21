@@ -1,11 +1,11 @@
-# Linux login
+# System login on Linux
 
 The launcher defaults to the host's [Teleport account](access.md). Choose
-**More options → Linux login** for one owner session using the Linux account
+**Advanced → System login** for one owner session using the Linux account
 that runs the host. This requires explicit PAM setup. For temporary guest help,
 use [Quick Support](access.md#quick-support) and keep your Linux password private.
 
-Linux login attaches to the user's **running graphical session**, including
+System login attaches to the user's **running graphical session**, including
 its existing lock screen. By default the screen stays locked. Login does not
 create a desktop before local login or bypass capture consent.
 Do not restart the only host you can reach without a recovery connection.
@@ -109,19 +109,21 @@ teleport host --listen 0.0.0.0:4443 \
 Do not start a second host using an identity owned by a running service. Allow
 TCP (login) and UDP (streaming) on the host port over your intended network only.
 
-## Native client (Linux or macOS)
+## Native client
 
 1. Obtain the certificate fingerprint from **Host settings**, or from
    `teleport host-admin status` over an already trusted SSH connection.
 2. **Add desktop** with a name and `HOST:4443`, then choose **Connect**.
    If a saved device already connects automatically, choose **••• → Sign in again**.
-   Select **More options → Linux login**, enter the Linux username and password
+   Select **Advanced → System login**, enter the Linux username and password
    and choose **Continue**.
 3. On first contact, compare the full displayed SHA-256 fingerprint with your
    trusted source and explicitly approve it. The certificate-observation connection
    sends no credentials and deliberately aborts TLS; approval saves only the pin.
    Login then opens a new, strictly pinned TLS connection and launches the session.
    Later logins reuse the pin automatically, but still ask for the Linux password.
+   **Remember this device** applies only to Teleport account sign-in. System
+   login leaves any previously remembered device credential unchanged.
    Changed certificates are blocked, not silently replaced or re-approved.
 
 This is Teleport's TLS certificate fingerprint, not the SSH server's host key.
@@ -136,9 +138,9 @@ teleport login-system HOST:4443 --username ej --fingerprint VERIFIED_64_HEX_FING
 The client sends the password only after pinned TLS verifies the server. There
 is no automatic first-contact certificate acceptance on this path. The login
 ticket authorizes one connection, expires unused after 60 seconds, and is
-destroyed on disconnect or host restart. It lives only in a private temporary
-client file, never saved profiles. Log in again after disconnect; automatic
-reconnect is disabled for these tickets.
+destroyed on disconnect or host restart. The client opens the session directly
+without saving the ticket in a profile. Sign in again after disconnect because
+these tickets do not allow automatic reconnection.
 
 ## Security boundaries and current limits
 
@@ -151,7 +153,7 @@ reconnect is disabled for these tickets.
   PAM factors and password-change conversations are not implemented.
 - Teleport's existing U2F enrollment requirement blocks PAM login instead of
   accepting password-only authentication around it. No automatic MFA downgrade.
-  Explicitly saved pairing credentials keep their existing separate behavior.
+  Previously remembered devices keep their existing access.
 - Password/account changes are checked at login, not continuously in an active
   stream. `teleport host-admin revoke-all-devices` invalidates current and pending
   system tickets as well as managed devices, but still preserves legacy trust.
@@ -169,7 +171,7 @@ reconnect is disabled for these tickets.
 NixOS `unattended.enable` logs the user in at boot and locks the session at
 once, so the host runs before anyone is at the machine; a remote user then
 types the password into the lock screen. With `unattended.unlockOnSystemLogin`,
-a successful Linux account login (this PAM check) also unlocks the session
+a successful system login through PAM also unlocks the session
 (`loginctl unlock-session`), without storing the password. Trade-offs and
 setup: [wake and unattended start](wake-and-unattended.md).
 

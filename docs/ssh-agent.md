@@ -31,7 +31,7 @@ applies to the selected address and next session; it is not saved as a preferenc
 Alternatively:
 
 ```sh
-teleport client HOST:4443 --pairing-file PRIVATE_PAIRING.json --forward-ssh-agent
+teleport client HOST:4443 --forward-ssh-agent
 ```
 
 The host advertises support and must explicitly allow the request. An older host

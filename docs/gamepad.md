@@ -56,7 +56,7 @@ and button remaps apply. To pause or resume the agent use
 `tools/macos-xbox-adapter.sh stop` or `tools/macos-xbox-adapter.sh start`.
 To uninstall, stop the agent, then remove its plist from
 `~/Library/LaunchAgents/local.teleport.xow-mac.plist` and the driver
-directory. Leave the Teleport pairing files in place.
+directory. Keep your saved Teleport desktops.
 
 ## Supported controllers
 

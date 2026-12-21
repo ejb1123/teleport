@@ -11,11 +11,13 @@ verified live, with Cloudflare's public MoQ relay (no account needed); see
 
 ## Quick start (self-hosted relay)
 
-On any machine both ends can reach over UDP (a small VPS works):
+Use a relay that both ends can reach over UDP. Generate one private key
+with `openssl rand -hex 16` and set it as `TELEPORT_RELAY_KEY` on the
+relay, Linux host and client through a trusted channel. Keep the same key
+across restarts. Start the relay and note the printed certificate fingerprint.
 
 ```sh
-teleport relay --listen 0.0.0.0:4444 --identity-dir ~/.local/state/teleport/relay \
-  --key "$(openssl rand -hex 16)"
+teleport relay --listen 0.0.0.0:4444 --identity-dir ~/.local/state/teleport/relay
 # prints: RELAY FINGERPRINT <64 hex digits>
 ```
 
@@ -28,24 +30,32 @@ with `--relay-key`; without it, anyone who can reach the relay could join a
 host's namespace and observe traffic sizes and timing (never content) or
 disrupt sessions. Use a key on any relay reachable from the internet.
 
-Host (needs a persistent identity, as for saved trust):
+On the Linux host, set `RELAY_FINGERPRINT` to the printed fingerprint and run
 
 ```sh
 teleport host --identity-dir ~/.local/state/teleport/host \
-  --relay moqt://relay.example:4444 --relay-fingerprint <relay fingerprint> \
-  --relay-key <relay key>
+  --relay moqt://relay.example:4444 --relay-fingerprint "$RELAY_FINGERPRINT"
 ```
 
 The host keeps accepting direct connections as well; relay sessions are
 additional. It reconnects to the relay if the relay restarts.
 
-Client (any existing pairing file or saved device credential works unchanged):
+On the client, sign in once with the host's [Teleport account](access.md).
+Use the `relay_host` value from `teleport host-admin status` on the Linux
+host. Skip the login command if you have already remembered this desktop.
+Supply the same address and relay options when connecting.
 
 ```sh
-teleport client host.example:4443 --pairing-file <credential> \
-  --relay moqt://relay.example:4444 --relay-fingerprint <relay fingerprint> \
-  --relay-key <relay key>
+teleport login host.example:4443 --username work --relay-host "$HOST_ID" \
+  --relay moqt://relay.example:4444 --relay-fingerprint "$RELAY_FINGERPRINT"
+teleport client host.example:4443 \
+  --relay moqt://relay.example:4444 --relay-fingerprint "$RELAY_FINGERPRINT"
 ```
+
+Set `TELEPORT_RELAY_KEY` privately on the client when the relay requires a
+key. Here `HOST_ID` is the host's relay ID and `RELAY_FINGERPRINT` is the
+relay server's certificate fingerprint. The client uses the saved desktop
+credential. Existing profiles continue to work.
 
 The host address is not contacted in relay mode. `--relay` may also come from
 `TELEPORT_RELAY_URL` (keeps a provider token out of the process list).
@@ -80,10 +90,8 @@ Open **••• → Relay settings** on a saved desktop:
   Clear it and save to remove the relay (and its saved key).
 - **Relay fingerprint** — the `RELAY FINGERPRINT` printed by `teleport relay`;
   leave empty for a provider relay with a public certificate.
-- **Relay key** — the relay's `--key`. Stored in its own file
-  (`relay-key-<random>` beside `profiles.json`, mode 0600, like pairing files);
-  `profiles.json` holds only its path. Leave the field empty to keep the saved
-  key; **Forget saved key** removes it.
+- **Relay key** — the relay's `--key`. Teleport stores it privately.
+  Leave the field empty to keep the saved key. **Forget saved key** removes it.
 - **Connect** — *Direct, then relay* (`auto`, default), *Direct only*, *Relay only*.
 
 Tab moves between fields and Enter saves. Connect passes these settings to the
@@ -91,15 +99,8 @@ client: the URL and key through the client's environment (never its command
 line), the fingerprint and route as arguments. Signing in again keeps the relay
 settings. The status line says when a session went through the relay.
 
-Older `profiles.json` files load unchanged; the `relay` entry is optional:
-
-```json
-{ "name": "Home", "address": "home.lan:4443", "pairing_file": "…", "fingerprint": "…",
-  "relay": { "url": "moqt://relay.example:4444", "fingerprint": "…",
-             "key_file": "…/relay-key-0123456789abcdef", "route": "auto" } }
-```
-
-Pairing can save relay settings for a desktop with `profiles::set_relay`.
+Older saved desktops still work. Configure the relay from the desktop menu
+after sign-in if you want the launcher to use it.
 
 ## Presence (online / offline)
 
@@ -126,25 +127,25 @@ From a terminal: `teleport presence <saved address>` or
 `teleport presence --relay <url> --relay-fingerprint <pin> --relay-key <key>
 --host-fingerprint <host pin>` prints `ONLINE`, `OFFLINE` or `UNKNOWN`.
 
-First-time pairing works through the relay too (`--pair` prints a relay
-pairing link; `teleport pair ADDRESS --relay ...` reads it), so the host never
-needs a reachable port. See [enrollment through the relay](#enrollment-through-the-relay).
+First-time account sign-in works through the relay, so the host needs no
+reachable port. [Quick Support](access.md#quick-support) requires a direct
+connection. Legacy integrations can still [enroll by code](pairing.md#pairing-through-a-relay-no-reachable-host-port).
 
 ## Enrollment through the relay
 
-All three ways to obtain a credential run through the relay, unchanged, as the
-same byte streams they use over TCP (`src/relay_enroll.rs`):
+The following methods use the same byte streams as direct TCP enrollment
+(`src/relay_enroll.rs`).
 
 | Enrollment | Relay namespace | Client command | End-to-end protection |
 | --- | --- | --- | --- |
-| One-time code (`TPPAIR02`, SPAKE2) | rendezvous from the pairing link | `teleport pair ADDRESS --relay ...` (link on stdin) | PAKE: the code never leaves either end |
+| Legacy CLI code (`TPPAIR02`, SPAKE2) | rendezvous from the pairing link | `teleport pair ADDRESS --relay ...` (link on stdin) | PAKE: the code never leaves either end |
 | Password (`TPAUTH01`, OPAQUE) | host namespace (`--relay-host`) | `teleport login ADDRESS --username U --relay-host ID --relay ...` | OPAQUE: authenticates the host fingerprint; the password never leaves the client |
-| Linux account (`TPSYS001`, PAM) | host namespace, from `--fingerprint` | `teleport login-system ADDRESS --username U --fingerprint F --relay ...` | TLS 1.3 pinned to the host certificate, inside the relay stream |
+| System login (`TPSYS001`, PAM) | host namespace, from `--fingerprint` | `teleport login-system ADDRESS --username U --fingerprint F --relay ...` | TLS 1.3 pinned to the host certificate, inside the relay stream |
 
 `ID` is the host's relay id (its namespace; not secret), shown as
 `relay_host` by `teleport host-admin status` and logged as `namespace=` when
 the host connects. The client checks that the host OPAQUE authenticated has
-that id. For Linux account login, the password is sent only after the TLS
+that id. For system login, the password is sent only after the TLS
 handshake inside the relay stream has verified the pinned fingerprint, so the
 relay sees only TLS ciphertext; a wrong pin sends nothing (tested, including
 that the relayed bytes never contain the password). The resulting one-session
@@ -250,7 +251,7 @@ session it starts itself, and confirm them. Device keys close that gap:
   signature are rejected. A relayed session stays leased only while the
   device's stored key is still the one it proved (checked every second with
   revocation), so no session outlives a key change.
-- **Compatibility.** Old pairing files (no `device_key`) and old
+- **Compatibility.** Old credentials (no `device_key`) and old
   `access.json` records (no `public_key`) load unchanged and stay
   hash-authenticated. Old hosts ignore the extra confirmation object. Old
   clients (no flag, `TPPAIR01`) still enroll, hash-only. A new client and a
@@ -259,12 +260,12 @@ session it starts itself, and confirm them. Device keys close that gap:
   which the client refuses ("update Teleport on the host"; revoke the device
   that host just listed). A relay cannot cause this against a current host,
   whose answer to a flagged transcript is always bound to the key. Pairing
-  with a host that serves only its own pairing file (`--pair` without managed
+  with a host that issues only a shared credential (`--pair` without managed
   devices) yields that shared token unkeyed, which the host states inside the
   authenticated answer. Direct connections are unchanged: they present the
   token itself.
 - **`--relay-require-device-key`** (host): relayed hellos for credentials the
-  host's records alone would authenticate (the host pairing file's token and
+  host's records alone would authenticate (the legacy shared token and
   devices without a key) get no reply. System-login tickets stay allowed: they
   live only in memory, last 60 s and are single-use. Re-enroll older devices
   (password login or a pairing code) before enabling it.
@@ -400,7 +401,7 @@ Peer-to-peer happens only when both ends support and allow it:
   outstanding (quinn still answers unknown QUIC versions and stray packets,
   so a scanner can see a QUIC endpoint there), and admits only the holder of
   a ticket, with the exact credential and device-key proof of the signalling
-  exchange that issued it: a stolen pairing file without the device key
+  exchange that issued it: a copied token without the device key
   gets no further here than through the relay. Punches go only to
   candidates of an authenticated client (at most 88 datagrams of 20 bytes
   per exchange).
@@ -669,8 +670,8 @@ plugins, drivers or desktop helpers the wrapped package carries.
   flag stripped or added): never a hash-only record for a capable client,
   nothing saved on failure, the record removed when undeliverable, the code
   kept when no key arrived; old clients still enroll hash-only; leases that
-  require the proven key and end when it changes; old `access.json` and
-  pairing files loading.
+  require the proven key and end when it changes; old `access.json` records and
+  saved credentials loading.
 - `cargo test --test relay -- --ignored` — real relay, host and client
   processes: video and input end to end, forged credential ignored, unpinned
   relay refused, and with `--relay-require-device-key` a code-paired device
@@ -709,7 +710,7 @@ plugins, drivers or desktop helpers the wrapped package carries.
   NAT, blocked peer UDP, a host with `--no-p2p` and a client with `--no-p2p`.
 - `cargo test --bin teleport relay_enroll:: system_login::` — relay stream
   framing (order, gaps, byte limit), wrong code and replayed pairing
-  transcripts, Linux login keeping the password inside pinned TLS.
+  transcripts, system login keeping the password inside pinned TLS.
 - `cargo test --bin teleport host_admin:: -- --ignored` — password and code
   enrollment through an in-process relay.
 - `cargo test --bin teleport presence:: profiles:: launcher::` — forged,
@@ -724,8 +725,9 @@ plugins, drivers or desktop helpers the wrapped package carries.
 - **Hash-only credentials remain for compatibility.** Devices enrolled before
   device keys (or by older clients) and the host's own pairing token are still
   authenticated through the relay by `SHA-256(token)`, so anyone who obtains
-  the host's identity directory can open relayed sessions as them (the host
-  pairing file holds that token in clear anyway). Re-enroll such devices and
+  the host's identity directory can open relayed sessions as them. The host
+  no longer exports `pairing.json` automatically. Existing copies remain
+  sensitive. Re-enroll such devices and
   run the host with `--relay-require-device-key`; protect the identity
   directory as a secret regardless.
 - **The host's records still identify devices.** A party holding
@@ -745,7 +747,7 @@ plugins, drivers or desktop helpers the wrapped package carries.
   publish their own `presence` broadcast and make the host appear offline; they
   cannot make it appear online. A relay can replay the host's last statement
   for up to 75 s after it left.
-- `auto` with a single-use Linux-login ticket: if the direct attempt times out
+- `auto` with a single-use system-login ticket: if the direct attempt times out
   just as the host accepts it, the ticket may be spent and the relay attempt
   rejected; sign in again.
 - The launcher watches presence with one relay connection per desktop

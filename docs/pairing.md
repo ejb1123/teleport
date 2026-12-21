@@ -1,25 +1,31 @@
-# Pair your own device
+# Legacy command-line pairing
 
-Choose **Pair device** when you want to save **owner access** on a computer
-you control. The default [Teleport account](access.md) also saves owner access.
-For someone helping you once, use [Quick Support](access.md#quick-support).
-The two six-digit codes serve different purposes and cannot be interchanged.
+For regular use, sign in with the host's [Teleport account](access.md).
+The launcher offers **Remember this device** by default. From a terminal,
+use `teleport login HOST:4443 --username work` once, then
+`teleport client HOST:4443`. Existing saved devices still work. New hosts
+do not automatically export `pairing.json`.
 
-1. On a running persistent host, run `teleport host-admin open-pairing`.
-   Alternatively start the host from a graphical-session terminal with
-   `--pair` and a persistent `--identity-dir`. Approve any desktop permission
-   prompts. Read the code privately. A new code replaces any open code.
-2. On the client choose **Add desktop**, save the address and choose
-   **Connect → More options → Pair device**. For a saved desktop that already
-   has credentials, use **••• → Sign in again → More options → Pair device**.
-3. Enter the six digits, choose **Continue** and compare the first-contact
-   fingerprint with **Host settings** or trusted `teleport host-admin status`
-   output. Approve a match to save the device credential and open the desktop.
-   A changed saved fingerprint blocks the connection.
+Use [Quick Support](access.md#quick-support) for one approved guest session
+on Linux. A Quick Support code cannot be used with `teleport pair`.
+Legacy command-line codes remain available for integrations and for
+[macOS and Windows direct hosts](../README.md#direct-host-preview).
 
-For CLI pairing run `teleport pair HOST:4443` on the client and enter the code
-at the prompt. The command prints the path to the client's saved credential.
-Keep that file private. The launcher no longer imports pairing files.
+1. On a persistent Linux host, run `teleport host-admin open-pairing` or
+   start the host with `--pair` and `--identity-dir`. This code grants
+   **owner access**. Read it privately. A new code replaces any open code.
+   On a Mac or Windows direct host, use `--pair` instead of password login.
+   This grants only the channels selected for that host process.
+2. On the client, run `teleport pair HOST:4443` and enter the six digits at
+   the prompt. The code is good for one exchange, five minutes or five
+   attempts, whichever comes first.
+3. Run `teleport client HOST:4443` or choose the saved desktop in the launcher.
+   A changed host certificate blocks the connection. Confirm the change
+   independently before removing old trust.
+
+A persistent Linux host issues a revocable device credential. Mac and Windows
+code-based access ends when that host process exits, even with a persistent
+certificate. No file import is required.
 
 ## Transport and authentication
 
@@ -136,7 +142,7 @@ the result, run `teleport host-admin open-pairing` again. To cancel an unused
 code, run `teleport host-admin close-pairing`. Keep codes and relay links out
 of shared terminals and logs. The CLI reads them interactively.
 
-Keep the same host identity directory across restarts. Persistent hosts issue
+Keep the same host identity directory across restarts. Persistent Linux hosts issue
 individually revocable credentials to newly paired devices. Legacy shared
 credentials have [different revocation rules](access.md#pairing-and-revocation).
 Without persistent identity, saved credentials stop working after a restart.

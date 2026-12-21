@@ -335,15 +335,14 @@ Compare the same scene with H.264 and H.265 at the same resolution, frame
 rate and bitrate cap. Check capture-to-present p50 and p95, displayed FPS
 and image quality. On some Macs H.264 decodes faster, though fine detail in
 motion can suffer at the same bitrate. If the host is reachable on its LAN
-address, test that route separately from a VPN using the same pairing.
+address, test that route separately from a VPN using the same host account.
 
 If LAN and H.264 win, create a separate Finder shortcut on the Mac with
-Python 3.9+ and the Xcode command line tools. Supply the installed app's
-existing pairing file and a stable LAN address for that host.
+Python 3.9+ and the Xcode command line tools. Sign in once with **Remember this device** enabled in the installed app.
+Use the exact LAN address saved for that desktop.
 
 ```sh
 python3 tools/macos-game-shortcut.py 192.168.1.20:4443 \
-  "$HOME/Library/Application Support/Teleport/pairing-EXAMPLE.json" \
   "$HOME/Applications/Desktop Gaming.app" --fps 120 --record-metrics
 ```
 
@@ -352,7 +351,6 @@ bitrate, window-matched width, lowest-latency encoding and pacing, relative
 mouse capture, Xbox forwarding and reconnect. The FPS cap defaults to 120.
 Omit `--record-metrics` to skip local recording. Add `--software-decoder` if
 your measurements show lower latency with CPU decoding and you have CPU
-and battery capacity to spare. The shortcut stores the
-pairing file path and leaves the saved desktop unchanged. Use the original
+and battery capacity to spare. The shortcut stores the saved address and leaves the saved desktop unchanged. Use the original
 desktop entry away from home. If the LAN address changes, recreate the
 shortcut with the new address.

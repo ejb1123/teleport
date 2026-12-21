@@ -100,7 +100,7 @@ fn setup_relay(relay_args: &[&str], host_args: &[&str]) -> Setup {
             // tests/p2p.rs covers hole punching between NATed networks.
             .args(["--p2p-listen", "127.0.0.1:0"])
             .args(host_args)
-            .arg("--identity-dir")
+            .args(["--export-legacy-pairing", "--identity-dir"])
             .arg(temp.path().join("identity"))
             .args(["--relay-key", RELAY_KEY])
             .args([
@@ -900,14 +900,11 @@ fn cloudflare_relay_pairs_streams_and_reports_presence() {
         !stdout.contains("probes=0 "),
         "no input round trips: {stdout}"
     );
-    let pairing: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(temp.path().join("identity/pairing.json")).unwrap())
-            .unwrap();
-    let fingerprint = pairing["fingerprint"].as_str().unwrap().to_owned();
+    let fingerprint = profiles[0]["fingerprint"].as_str().unwrap();
     let presence = || {
         let output = teleport()
             .args(["presence", "--relay", &url])
-            .args(["--host-fingerprint", &fingerprint, "--wait", "15"])
+            .args(["--host-fingerprint", fingerprint, "--wait", "15"])
             .env_remove("TELEPORT_RELAY_URL")
             .env_remove("TELEPORT_RELAY_KEY")
             .output()

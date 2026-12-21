@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create a Finder shortcut for a paired Teleport host on a fast local network."""
+"""Create a Finder shortcut for a saved Teleport host on a fast local network."""
 
 import argparse
 import os
@@ -14,8 +14,7 @@ import uuid
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("address", help="Host address including port")
-    parser.add_argument("pairing_file", type=Path, help="Existing Teleport pairing file")
+    parser.add_argument("address", help="Exact saved desktop address including port")
     parser.add_argument("output", type=Path, help="New shortcut path ending in .app")
     parser.add_argument("--app", type=Path, default=Path("/Applications/Teleport.app"))
     parser.add_argument("--fps", type=int, default=120)
@@ -31,16 +30,13 @@ def main():
         parser.error("Choose an unused .app path")
     if not (app / "Contents/MacOS/teleport").is_file():
         parser.error("Specify an installed Teleport.app with --app")
-    if not args.pairing_file.is_file():
-        parser.error("Pair in Teleport first and supply the existing pairing file")
     if not 1 <= args.fps <= 240:
         parser.error("FPS must be between 1 and 240")
 
     # Launch the installed app through Launch Services, preserving its identity,
-    # hardware access and updates. Only the path to the credential is stored.
+    # hardware access and updates. Teleport resolves the saved desktop at launch.
     command = [
         "/usr/bin/open", "-n", str(app), "--args", "client", args.address,
-        "--pairing-file", str(args.pairing_file.absolute()),
         "--codec", "h264", "--pacing", "latency", "--encoder-preset", "latency",
         "--width", "match", "--fps", str(args.fps), "--bitrate", "auto",
         "--relative-mouse", "always", "--gamepad-type", "xbox", "--reconnect",

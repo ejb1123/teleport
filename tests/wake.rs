@@ -99,7 +99,7 @@ until grep -q "RELAY FINGERPRINT" "$DIR/relay.log" 2>/dev/null; do
 done
 pin=$(sed -n 's/^RELAY FINGERPRINT //p' "$DIR/relay.log")
 "$TELEPORT" host --source test --encoder software --listen 127.0.0.1:4443 --width 640 \
-    --identity-dir "$DIR/id" --p2p-listen 127.0.0.1:0 \
+    --export-legacy-pairing --identity-dir "$DIR/id" --p2p-listen 127.0.0.1:0 \
     --relay moqt://127.0.0.1:4444 --relay-fingerprint "$pin" --relay-key relay-key \
     --wake-relay --allow-suspend --suspend-command "touch $DIR/suspended" \
     >"$DIR/host.log" 2>&1 &
@@ -179,7 +179,7 @@ fn hosts_refuse_power_requests_they_were_not_given() {
     let body = format!(
         r#"
 "$TELEPORT" host --source test --encoder software --listen 127.0.0.1:4443 --width 640 \
-    --identity-dir "$DIR/id" >"$DIR/host.log" 2>&1 &
+    --export-legacy-pairing --identity-dir "$DIR/id" >"$DIR/host.log" 2>&1 &
 host=$!
 trap 'kill $listener $host 2>/dev/null || true' EXIT
 tries=0

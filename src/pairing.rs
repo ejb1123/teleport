@@ -548,7 +548,7 @@ pub(crate) struct DeviceEnrollment<'a> {
     pub access: &'a crate::access::ServerState,
     pub epoch: &'a std::sync::atomic::AtomicU64,
     pub generation: u64,
-    pub support: bool,
+    pub support: Option<crate::access::SupportPermissions>,
 }
 
 pub(crate) async fn accept_with_access(
@@ -562,7 +562,7 @@ pub(crate) async fn accept_with_access(
     let mut magic = [0; 8];
     stream.read_exact(&mut magic).await?;
     #[cfg(target_os = "linux")]
-    let support = access.as_ref().is_some_and(|a| a.support);
+    let support = access.as_ref().is_some_and(|a| a.support.is_some());
     #[cfg(not(target_os = "linux"))]
     let support = false;
     ensure!(
@@ -623,11 +623,11 @@ pub(crate) async fn accept_with_access(
         };
     #[cfg(target_os = "linux")]
     if let Some(access) = access {
-        if access.support {
+        if let Some(grant) = access.support {
             let key = device_key
                 .as_ref()
                 .context("Quick Support requires a device key")?;
-            let credential = access.access.support_session(key)?;
+            let credential = access.access.support_session(key, grant)?;
             write_packet(stream, &seal(&credential, Some(key))?).await?;
             stream.flush().await?;
             return Ok(());
@@ -824,7 +824,7 @@ mod tests {
         let enrollment = access.map(|(access, epoch)| DeviceEnrollment {
             access,
             epoch,
-            support: false,
+            support: None,
             generation: epoch.load(std::sync::atomic::Ordering::SeqCst),
         });
         let deadline = tokio::time::Instant::now() + TIMEOUT;

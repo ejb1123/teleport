@@ -338,16 +338,15 @@ pub struct Options {
     /// Do not send on this machine's networks; only ask the wake relay.
     #[arg(long)]
     pub no_local: bool,
-    /// Ask this Teleport host (started with `--wake-relay`) to send the
-    /// packet on its network: a saved desktop's address, or any address with
-    /// --via-pairing-file and the relay options, as for `teleport client`.
+    /// Ask a saved Teleport host running with --wake-relay to send the
+    /// packet on its network. Provide the host's address.
     #[arg(long)]
     pub via: Option<String>,
-    #[arg(long, requires = "via")]
+    #[arg(long, requires = "via", hide = true)]
     pub via_pairing_file: Option<PathBuf>,
     #[command(flatten)]
     pub relay: crate::relay::RelayArgs,
-    /// How to reach the wake relay given with --via-pairing-file.
+    /// How to reach the wake host when using --relay.
     #[arg(long, value_enum, default_value_t = crate::relay::Route::Relay)]
     pub route: crate::relay::Route,
     /// Wait up to this many seconds for the saved desktop to answer (its
@@ -393,31 +392,16 @@ pub async fn run(options: Options) -> Result<()> {
     }
     // Wake relays: the one asked for, or saved ones on the desktop's network.
     let mut relays = Vec::new();
-    match (&options.via, &options.via_pairing_file) {
-        (Some(address), Some(pairing_file)) => relays.push(crate::host_command::Target {
-            address: address.clone(),
-            pairing_file: pairing_file.clone(),
-            relay: options.relay.endpoint(),
-            route: if options.relay.relay.is_some() {
-                options.route
-            } else {
-                crate::relay::Route::Direct
-            },
-        }),
-        (Some(address), None) => {
-            let profiles = crate::profiles::load()?;
-            let relay = profiles
-                .iter()
-                .find(|profile| &profile.address == address)
-                .context("--via names no saved desktop; add --via-pairing-file")?;
+    if let Some(address) = options.via {
+        relays.push(crate::host_command::Target::for_command(
+            address,
+            options.via_pairing_file,
+            &options.relay,
+            options.route,
+        )?);
+    } else if let Some(profile) = profile {
+        for relay in wake_relays(profile, &profiles) {
             relays.push(crate::host_command::Target::saved(relay)?);
-        }
-        _ => {
-            if let Some(profile) = profile {
-                for relay in wake_relays(profile, &profiles) {
-                    relays.push(crate::host_command::Target::saved(relay)?);
-                }
-            }
         }
     }
     let mut relayed = false;

@@ -7,8 +7,9 @@ the host, the person, what they may do and the key of the client they will
 use. The host accepts each ticket once, for one session.
 
 This is for fleets: a support desk that opens sessions on devices it
-manages, or a web site whose users reach their own machines. Pairing codes,
-passwords and Linux login are unchanged and work alongside tickets.
+manages, or a web site whose users reach their own machines. For personal
+access, use [Teleport account](access.md) or **Advanced → System login**.
+For one-time help with live approval, use [Quick Support](access.md#quick-support).
 
 Status: development (2026-10). Covered by unit tests and a relay integration
 test (`issuer_signed_ticket_opens_one_relayed_session` in `tests/relay.rs`).
@@ -91,8 +92,9 @@ teleport login-ticket HOST:4443 --fingerprint <pin> \
 ```
 
 `login-ticket` redeems the ticket and starts the client with the resulting
-credential. A real issuer is a service, not these commands; they exist for
-small setups and for testing an issuer.
+one-session credential. It does not create a remembered device or replace
+saved account access. These commands are for small setups and issuer tests.
+The issuer service handles authorization in a managed deployment.
 
 ## What a ticket session can and cannot do
 

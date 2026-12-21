@@ -112,10 +112,9 @@ enum Page {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AuthMode {
-    Linux,
     Teleport,
-    Code,
     Support,
+    System,
 }
 
 #[derive(Default)]
@@ -501,6 +500,7 @@ struct Launcher {
     selected: Option<Profile>,
     page: Page,
     mode: AuthMode,
+    remember_device: bool,
     name: String,
     address: String,
     username: String,
@@ -557,6 +557,7 @@ impl Launcher {
             profiles,
             page: Page::Home,
             mode: AuthMode::Teleport,
+            remember_device: true,
             name: String::new(),
             address: String::new(),
             username: String::new(),
@@ -682,8 +683,8 @@ impl Launcher {
                                     self.connect_requested = true;
                                 } else {
                                     anyhow::ensure!(
-                                        !session || self.mode == AuthMode::Support,
-                                        "Linux password login requires prior host approval"
+                                        self.mode != AuthMode::System,
+                                        "System login requires prior host approval"
                                     );
                                     self.status =
                                         "Verify the host fingerprint, then approve or cancel."
@@ -782,7 +783,7 @@ impl Launcher {
                 let host = profile.address.clone();
                 let result: Result<()> = (|| {
                     let pin = profile.trusted_fingerprint()?;
-                    if self.mode == AuthMode::Linux && pin.is_none() {
+                    if self.mode == AuthMode::System && pin.is_none() {
                         let (sender, receiver) = std::sync::mpsc::channel();
                         std::thread::spawn(move || {
                             let result = tokio::runtime::Builder::new_multi_thread()
@@ -805,12 +806,13 @@ impl Launcher {
                         !self.secret.is_empty(),
                         "enter your password or six-digit code"
                     );
-                    if matches!(self.mode, AuthMode::Linux | AuthMode::Teleport) {
+                    if self.mode != AuthMode::Support {
                         anyhow::ensure!(!self.username.trim().is_empty(), "enter your username");
                     }
                     let user = self.username.trim().to_owned();
                     let credential = Zeroizing::new(std::mem::take(&mut *self.secret));
                     let auth_mode = self.mode;
+                    let session_only = auth_mode != AuthMode::Teleport || !self.remember_device;
                     let (sender, receiver) = std::sync::mpsc::channel();
                     std::thread::spawn(move || {
                         let result = tokio::runtime::Builder::new_multi_thread()
@@ -818,31 +820,35 @@ impl Launcher {
                             .build()
                             .map_err(anyhow::Error::from)
                             .and_then(|runtime| match auth_mode {
-                                AuthMode::Linux => runtime.block_on(crate::system_login::login(
+                                AuthMode::System => runtime.block_on(crate::system_login::login(
                                     &host,
                                     &user,
                                     &credential,
                                     pin.as_deref().unwrap(),
                                 )),
-                                AuthMode::Teleport => runtime.block_on(crate::access::login(
-                                    &host,
-                                    &user,
-                                    &credential,
-                                    &format!("{} client", std::env::consts::OS),
-                                )),
-                                AuthMode::Code => {
-                                    runtime.block_on(crate::pairing::pair(&host, &credential))
+                                AuthMode::Teleport => {
+                                    let name = format!("{} client", std::env::consts::OS);
+                                    if session_only {
+                                        runtime.block_on(crate::access::login_once(
+                                            &host,
+                                            &user,
+                                            &credential,
+                                            &name,
+                                        ))
+                                    } else {
+                                        runtime.block_on(crate::access::login(
+                                            &host,
+                                            &user,
+                                            &credential,
+                                            &name,
+                                        ))
+                                    }
                                 }
                                 AuthMode::Support => runtime
                                     .block_on(crate::pairing::quick_support(&host, &credential)),
                             });
-                        let _ = sender.send((
-                            host,
-                            WorkerResult::Authenticated(
-                                matches!(auth_mode, AuthMode::Linux | AuthMode::Support),
-                                result,
-                            ),
-                        ));
+                        let _ =
+                            sender.send((host, WorkerResult::Authenticated(session_only, result)));
                     });
                     self.worker = Some(receiver);
                     self.status =
@@ -931,7 +937,7 @@ impl Launcher {
                         if self.smooth_pacing {
                             command.args(["--pacing", "smooth"]);
                         }
-                        // Linux login and Quick Support yield a single-use ticket
+                        // Session-only sign-ins yield a single-use ticket
                         // (kept in the ephemeral directory): retrying it after a
                         // drop can only be rejected, so that session ends and the
                         // user signs in again instead.
@@ -976,6 +982,15 @@ impl Launcher {
                             self.status = "Connecting with the saved host identity...".into();
                         }
                         Err(error) => {
+                            // Never retry a one-time ticket or fall back to
+                            // the desktop's previously remembered credential.
+                            if self.ephemeral.take().is_some() {
+                                self.selected = self
+                                    .profiles
+                                    .iter()
+                                    .find(|p| p.address == profile.address)
+                                    .cloned();
+                            }
                             self.status = format!("Connection blocked: {error}");
                             self.page = Page::Auth;
                         }
@@ -983,7 +998,7 @@ impl Launcher {
                 } else {
                     self.page = Page::Auth;
                     self.focus = true;
-                    self.status = "Choose how to sign in. Passwords are never saved.".into();
+                    self.status.clear();
                 }
             } else {
                 self.status = "Add or select a desktop first.".into();
@@ -1439,6 +1454,42 @@ mod tests {
         let path = profile.pairing_file.clone().unwrap();
         drop(directory);
         assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn one_session_neither_uses_nor_replaces_saved_access() -> anyhow::Result<()> {
+        let remembered = crate::protocol::Pairing {
+            token: "a".repeat(64),
+            fingerprint: "b".repeat(64),
+            device_key: None,
+        };
+        let (saved, _saved_dir) = super::session_profile("desktop:4443", &remembered)?;
+        let saved_path = saved.pairing_file.clone().unwrap();
+        let mut profiles = vec![saved];
+        let ticket = crate::protocol::Pairing {
+            token: "c".repeat(64),
+            fingerprint: remembered.fingerprint.clone(),
+            device_key: None,
+        };
+        let mut ephemeral = None;
+        let session = super::authenticated_profile(
+            "desktop:4443",
+            &ticket,
+            true,
+            &mut profiles,
+            &mut ephemeral,
+        )?;
+        let path = session.pairing_file.unwrap();
+        assert_ne!(path, saved_path);
+        assert_eq!(crate::protocol::Pairing::read(&path)?.token, ticket.token);
+        drop(ephemeral);
+        assert!(!path.exists());
+        assert_eq!(profiles[0].pairing_file.as_ref(), Some(&saved_path));
+        assert_eq!(
+            crate::protocol::Pairing::read(&saved_path)?.token,
+            remembered.token
+        );
         Ok(())
     }
 

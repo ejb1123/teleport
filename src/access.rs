@@ -17,6 +17,9 @@ use tokio::{
 use crate::protocol::Pairing;
 
 pub const MAGIC: [u8; 8] = *b"TPAUTH01";
+/// The protocol header is part of the OPAQUE transcript. Old hosts must
+/// reject this request before they can create a persistent device.
+const ONCE_MAGIC: [u8; 8] = *b"TPAUTH02";
 const TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_PACKET: usize = 4096;
 
@@ -267,21 +270,47 @@ pub async fn login(
     .await
 }
 
-/// What a client announces in its [`Hello`].
+/// Identical password and MFA checks, with a key-bound credential for
+/// one connection only. Never retry as a remembered-device enrollment.
+pub async fn login_once(
+    address: &str,
+    username: &str,
+    password: &str,
+    device_name: &str,
+) -> Result<Pairing> {
+    login_with_touch(
+        address,
+        username,
+        password,
+        device_name,
+        Capabilities::ONCE,
+        |credential, hash| crate::security_key::sign_u2f(&credential, &hash, None),
+    )
+    .await
+}
+
+/// The protocol version and capabilities selected by the client.
 #[derive(Clone, Copy)]
 struct Capabilities {
+    once: bool,
     u2f: bool,
     device_key: bool,
 }
 
 impl Capabilities {
     const CURRENT: Self = Self {
+        once: false,
         u2f: true,
         device_key: true,
+    };
+    const ONCE: Self = Self {
+        once: true,
+        ..Self::CURRENT
     };
     /// A client from before U2F and device keys (tests only).
     #[cfg(all(test, target_os = "linux"))]
     const OLD: Self = Self {
+        once: false,
         u2f: false,
         device_key: false,
     };
@@ -360,12 +389,20 @@ where
         !password.is_empty() && password.len() <= 1024,
         "invalid password length"
     );
-    stream.write_all(&MAGIC).await?;
+    let magic = if capabilities.once { ONCE_MAGIC } else { MAGIC };
+    stream.write_all(&magic).await?;
     let hello_bytes = serde_json::to_vec(&hello)?;
     write_packet(&mut stream, &hello_bytes).await?;
-    let fingerprint = String::from_utf8(read_packet(&mut stream).await?)?;
+    let fingerprint = read_packet(&mut stream).await.with_context(|| {
+        if capabilities.once {
+            "one-session sign-in unavailable, check that the host supports it"
+        } else {
+            "could not read the host identity"
+        }
+    })?;
+    let fingerprint = String::from_utf8(fingerprint)?;
     moq_native::tls::parse_fingerprint(&fingerprint)?;
-    let context = serde_json::to_vec(&(MAGIC, &hello_bytes, &fingerprint))?;
+    let context = serde_json::to_vec(&(magic, &hello_bytes, &fingerprint))?;
     let start = ClientLogin::<Suite>::start(&mut OsRng, password.as_bytes())?;
     write_packet(&mut stream, &start.message.serialize()).await?;
     let response = CredentialResponse::<Suite>::deserialize(&read_packet(&mut stream).await?)?;
@@ -407,7 +444,7 @@ where
             packet[8..].to_vec(),
         )?)?;
         crate::security_key::validate_u2f_credential(&challenge.credential, &fingerprint)?;
-        eprintln!("Touch your YubiKey to authorize this new device.");
+        eprintln!("Touch your YubiKey to authorize this sign-in.");
         let assertion =
             tokio::task::spawn_blocking(move || touch(challenge.credential, challenge.hash))
                 .await??;
@@ -481,11 +518,48 @@ pub struct GuestGrant {
     pub trusted: bool,
 }
 
+/// Immutable Quick Support choices attached to one code and its guest
+/// lease. Desktop audio is independent of the client's microphone.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SupportPermissions {
+    pub keyboard_mouse: bool,
+    pub clipboard: bool,
+    pub audio: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl SupportPermissions {
+    pub fn label(self) -> String {
+        let mut access = vec!["Screen"];
+        if self.keyboard_mouse {
+            access.push("input");
+        }
+        if self.clipboard {
+            access.push("clipboard");
+        }
+        if self.audio {
+            access.push("audio");
+        }
+        access.join(" + ")
+    }
+}
+
+impl Default for SupportPermissions {
+    fn default() -> Self {
+        Self {
+            keyboard_mouse: true,
+            clipboard: false,
+            audio: false,
+        }
+    }
+}
+
 /// Who an authorized credential belongs to, looked up live (permission
 /// changes and revocation apply to running sessions).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionRole {
+    pub support: Option<SupportPermissions>,
     pub role: crate::protocol::Role,
     /// The managed device id; `None` for the host pairing file and Linux
     /// login tickets (both owners).
@@ -504,12 +578,17 @@ impl SessionRole {
     pub fn owner(name: &str, device: Option<String>) -> Self {
         Self {
             role: crate::protocol::Role::Owner,
+            support: None,
             device,
             name: name.into(),
             permissions: crate::protocol::Permissions::ALL,
             trusted: true,
             preapproved: false,
         }
+    }
+
+    pub fn desktop_audio(&self) -> bool {
+        self.support.is_none_or(|grant| grant.audio)
     }
 
     pub fn is_owner(&self) -> bool {
@@ -665,7 +744,7 @@ mod server {
         record: Mutex<Record>,
         sources: Mutex<HashMap<IpAddr, Vec<u64>>>,
         slots: tokio::sync::Semaphore,
-        system_sessions: Mutex<HashMap<Vec<u8>, SystemSession>>,
+        login_sessions: Mutex<HashMap<Vec<u8>, LoginSession>>,
         tickets: Mutex<Tickets>,
     }
     /// Session tickets (`crate::ticket`): trusted issuers, the credentials
@@ -681,7 +760,7 @@ mod server {
         used: HashMap<String, u64>,
     }
     struct TicketSession {
-        support: bool,
+        support: Option<SupportPermissions>,
         name: String,
         sid: String,
         permissions: crate::protocol::Permissions,
@@ -705,10 +784,36 @@ mod server {
     const MAX_TICKET_SESSIONS: usize = 16;
     /// How long a redeemed ticket credential waits for its session.
     const TICKET_START: Duration = Duration::from_secs(60);
-    struct SystemSession {
+    enum LoginKind {
+        System,
+        Teleport(DevicePublicKey),
+    }
+    impl LoginKind {
+        fn allowed(&self, record: &Record) -> bool {
+            match self {
+                Self::System => record.u2f.is_none(),
+                Self::Teleport(_) => record.account.is_some(),
+            }
+        }
+        fn key(&self) -> Option<&[u8]> {
+            match self {
+                Self::System => None,
+                Self::Teleport(key) => Some(key),
+            }
+        }
+    }
+    struct LoginSession {
+        kind: LoginKind,
         generation: u64,
         deadline: std::time::Instant,
         active: bool,
+    }
+    impl LoginSession {
+        fn live(&self, record: &Record) -> bool {
+            self.generation == record.generation
+                && self.kind.allowed(record)
+                && (self.active || self.deadline > std::time::Instant::now())
+        }
     }
     /// What a session presented beyond the credential hash.
     enum KeyProof {
@@ -733,8 +838,8 @@ mod server {
         state: Arc<ServerState>,
         hash: Vec<u8>,
         proof: KeyProof,
-        /// Leased from a single-use system-login ticket.
-        ticket: bool,
+        /// Only a verified PAM login may unlock the desktop.
+        system_login: bool,
         /// Leased from a redeemed session ticket (`crate::ticket`).
         issued: bool,
     }
@@ -752,7 +857,7 @@ mod server {
         /// The session came from a system login (PAM just verified the
         /// account password).
         pub fn system_login(&self) -> bool {
-            self.ticket
+            self.system_login
         }
 
         /// Whether the session may continue: its credential is still
@@ -772,7 +877,7 @@ mod server {
     }
     impl Drop for SessionLease {
         fn drop(&mut self) {
-            if let Ok(mut sessions) = self.state.system_sessions.lock() {
+            if let Ok(mut sessions) = self.state.login_sessions.lock() {
                 sessions.remove(&self.hash);
             }
             if self.issued
@@ -879,7 +984,7 @@ mod server {
                 record: Mutex::new(record),
                 sources: Mutex::new(HashMap::new()),
                 slots: tokio::sync::Semaphore::new(4),
-                system_sessions: Mutex::new(HashMap::new()),
+                login_sessions: Mutex::new(HashMap::new()),
                 tickets: Mutex::new(Tickets::default()),
             }))
         }
@@ -1043,21 +1148,37 @@ mod server {
                 Ok(())
             })
         }
-        /// A direct portable host only opts in to its password-issued devices.
+        /// Authorize a direct portable share. Consume a one-session password
+        /// credential on admission. Remembered password devices remain reusable.
         /// Legacy tokens, pairing devices, invites and other session kinds
         /// must never become a second way into a password-only share.
         #[cfg(any(windows, target_os = "macos", test))]
-        pub fn password_device(&self, token: &str) -> bool {
+        pub fn accept_password_login(&self, token: &str) -> bool {
             if !valid_hex(token, 64) {
                 return false;
             }
             let hash = token_hash(token);
-            self.record.lock().is_ok_and(|r| {
-                r.account.is_some()
-                    && matching_device(&r, &hash, &KeyProof::Token).is_some_and(|device| {
-                        device.summary.source == "password" && device.summary.guest.is_none()
-                    })
-            })
+            let Ok(record) = self.record.lock() else {
+                return false;
+            };
+            if record.account.is_none() {
+                return false;
+            }
+            if let Some(device) = matching_device(&record, &hash, &KeyProof::Token) {
+                return device.summary.source == "password" && device.summary.guest.is_none();
+            }
+            let Ok(mut sessions) = self.login_sessions.lock() else {
+                return false;
+            };
+            if sessions.get(&hash).is_some_and(|session| {
+                matches!(session.kind, LoginKind::Teleport(_))
+                    && !session.active
+                    && session.live(&record)
+            }) {
+                sessions.remove(&hash);
+                return true;
+            }
+            false
         }
 
         pub fn authorized(&self, token: &str) -> bool {
@@ -1068,15 +1189,15 @@ mod server {
 
         /// Every currently acceptable credential as `SHA-256(token)`, with
         /// its device key if it has one: the legacy host token, managed
-        /// devices and live system-login tickets. A relayed hello names one
+        /// devices and live login tickets. A relayed hello names one
         /// of these without revealing the token.
         pub fn relay_credentials(&self) -> Vec<RelayCredential> {
             let mut credentials = Vec::new();
-            let mut push = |hash: &[u8], device_key: Option<&Vec<u8>>, ticket| {
+            let mut push = |hash: &[u8], device_key: Option<&[u8]>, ticket| {
                 if let Ok(hash) = hash.try_into() {
                     credentials.push(RelayCredential {
                         hash,
-                        device_key: device_key.cloned(),
+                        device_key: device_key.map(<[u8]>::to_vec),
                         ticket,
                     });
                 }
@@ -1084,14 +1205,14 @@ mod server {
             push(&token_hash(&self.legacy.token), None, false);
             if let Ok(record) = self.record.lock() {
                 for device in &record.devices {
-                    push(&device.token_hash, device.public_key.as_ref(), false);
+                    push(&device.token_hash, device.public_key.as_deref(), false);
                 }
-            }
-            if self.system_login_allowed()
-                && let Ok(sessions) = self.system_sessions.lock()
-            {
-                for hash in sessions.keys() {
-                    push(hash, None, true);
+                if let Ok(sessions) = self.login_sessions.lock() {
+                    for (hash, session) in sessions.iter() {
+                        if session.live(&record) {
+                            push(hash, session.kind.key(), true);
+                        }
+                    }
                 }
             }
             if let Ok(tickets) = self.tickets.lock() {
@@ -1143,17 +1264,19 @@ mod server {
         /// device is an owner unless it was enrolled through an invite.
         fn role_with(&self, hash: &[u8], proof: &KeyProof) -> Option<SessionRole> {
             if bool::from(token_hash(&self.legacy.token).ct_eq(hash)) {
-                return Some(SessionRole::owner("Host pairing file", None));
+                return Some(SessionRole::owner("Trusted device", None));
             }
-            if self.system_login_allowed()
-                && let Ok(generation) = self.system_generation()
-                && let Ok(sessions) = self.system_sessions.lock()
-                && sessions.get(hash).is_some_and(|s| {
-                    s.generation == generation
-                        && (s.active || s.deadline > std::time::Instant::now())
-                })
+            if let Ok(record) = self.record.lock()
+                && let Ok(sessions) = self.login_sessions.lock()
+                && let Some(session) = sessions.get(hash)
+                && session.live(&record)
+                && proof.accepts(session.kind.key())
             {
-                return Some(SessionRole::owner("Linux account login", None));
+                let name = match session.kind {
+                    LoginKind::System => "System login",
+                    LoginKind::Teleport(_) => "Teleport account login",
+                };
+                return Some(SessionRole::owner(name, None));
             }
             if let Ok(tickets) = self.tickets.lock()
                 && let Some(session) = tickets.sessions.get(hash)
@@ -1167,7 +1290,8 @@ mod server {
                     name: session.name.clone(),
                     permissions: session.permissions,
                     trusted: false,
-                    preapproved: !session.support && tickets.preapproved,
+                    support: session.support,
+                    preapproved: session.support.is_none() && tickets.preapproved,
                 });
             }
             let record = self.record.lock().ok()?;
@@ -1175,6 +1299,7 @@ mod server {
             Some(match device.summary.guest {
                 None => SessionRole::owner(&device.summary.name, Some(device.summary.id.clone())),
                 Some(grant) => SessionRole {
+                    support: None,
                     role: crate::protocol::Role::Guest,
                     device: Some(device.summary.id.clone()),
                     name: device.summary.name.clone(),
@@ -1366,26 +1491,29 @@ mod server {
         }
 
         pub fn issue_system_session(&self, generation: u64) -> Result<Pairing> {
+            self.issue_login(generation, LoginKind::System)
+        }
+
+        fn issue_login(&self, generation: u64, kind: LoginKind) -> Result<Pairing> {
             let record = self
                 .record
                 .lock()
                 .map_err(|_| anyhow::anyhow!("access unavailable"))?;
             ensure!(
-                record.generation == generation && record.u2f.is_none(),
+                record.generation == generation && kind.allowed(&record),
                 "login failed"
             );
             let mut sessions = self
-                .system_sessions
+                .login_sessions
                 .lock()
                 .map_err(|_| anyhow::anyhow!("access unavailable"))?;
-            sessions.retain(|_, s| {
-                s.generation == generation && (s.active || s.deadline > std::time::Instant::now())
-            });
+            sessions.retain(|_, s| s.live(&record));
             ensure!(sessions.len() < 16, "login temporarily unavailable");
             let token = crate::identity::token();
             sessions.insert(
                 token_hash(&token),
-                SystemSession {
+                LoginSession {
+                    kind,
                     generation,
                     deadline: std::time::Instant::now() + Duration::from_secs(60),
                     active: false,
@@ -1417,7 +1545,11 @@ mod server {
 
         /// Local Quick Support codes always require live guest approval,
         /// even when an external issuer may preapprove its own tickets.
-        pub fn support_session(&self, key: &[u8; 32]) -> Result<Pairing> {
+        pub fn support_session(
+            &self,
+            key: &[u8; 32],
+            grant: SupportPermissions,
+        ) -> Result<Pairing> {
             let mut tickets = self
                 .tickets
                 .lock()
@@ -1432,11 +1564,12 @@ mod server {
             tickets.sessions.insert(
                 token_hash(&token),
                 TicketSession {
-                    support: true,
+                    support: Some(grant),
                     name: "Quick Support".into(),
                     sid: crate::identity::token(),
                     permissions: crate::protocol::Permissions {
-                        keyboard_mouse: true,
+                        keyboard_mouse: grant.keyboard_mouse,
+                        clipboard: grant.clipboard,
                         ..Default::default()
                     },
                     device_key: key.to_vec(),
@@ -1490,7 +1623,7 @@ mod server {
             tickets.sessions.insert(
                 token_hash(&token),
                 TicketSession {
-                    support: false,
+                    support: None,
                     name: verified.claims.sub.clone(),
                     sid: verified.claims.sid.clone(),
                     permissions: verified.permissions,
@@ -1514,7 +1647,7 @@ mod server {
             })
         }
 
-        /// System tickets are claimed exactly once; dropping the lease destroys
+        /// Login tickets are claimed exactly once; dropping the lease destroys
         /// them on disconnect, cancellation or failed stream setup. Saved trust
         /// remains reusable and its lease removal is a no-op.
         pub fn begin_session(self: &Arc<Self>, token: &str) -> Result<SessionLease> {
@@ -1548,18 +1681,17 @@ mod server {
             let saved = bool::from(token_hash(&self.legacy.token).ct_eq(&hash))
                 | saved_device(&record, &hash, &proof);
             let mut sessions = self
-                .system_sessions
+                .login_sessions
                 .lock()
                 .map_err(|_| anyhow::anyhow!("access unavailable"))?;
             let mut issued = false;
+            let mut system_login = false;
             if !saved && let Some(session) = sessions.get_mut(&hash) {
                 ensure!(
-                    record.u2f.is_none()
-                        && session.generation == record.generation
-                        && !session.active
-                        && session.deadline > std::time::Instant::now(),
-                    "system login ticket already used or expired"
+                    !session.active && session.live(&record) && proof.accepts(session.kind.key()),
+                    "invalid, used or expired login credential"
                 );
+                system_login = matches!(session.kind, LoginKind::System);
                 session.active = true;
             } else if !saved {
                 let mut tickets = self
@@ -1583,7 +1715,7 @@ mod server {
                 state: self.clone(),
                 hash,
                 proof,
-                ticket: !saved && !issued,
+                system_login,
                 issued,
             })
         }
@@ -1720,17 +1852,20 @@ mod server {
             .map_err(|_| anyhow::anyhow!("login temporarily unavailable"))?;
         state.admit(source)?;
         tokio::time::timeout(TIMEOUT, async {
-            let (finish, context, hello, generation, u2f) =
+            let (finish, context, hello, generation, u2f, once) =
                 tokio::time::timeout(Duration::from_secs(15), async {
                     let mut magic = [0; 8];
                     stream.read_exact(&mut magic).await?;
-                    ensure!(magic == MAGIC, "unsupported access protocol");
+                    ensure!(
+                        matches!(magic, MAGIC | ONCE_MAGIC),
+                        "unsupported access protocol"
+                    );
                     let hello_bytes = read_packet(&mut stream).await?;
                     let hello: Hello = serde_json::from_slice(&hello_bytes)?;
                     validate_hello(&hello)?;
                     let fingerprint = &state.legacy.fingerprint;
                     write_packet(&mut stream, fingerprint.as_bytes()).await?;
-                    let context = serde_json::to_vec(&(MAGIC, &hello_bytes, fingerprint))?;
+                    let context = serde_json::to_vec(&(magic, &hello_bytes, fingerprint))?;
                     let request =
                         CredentialRequest::<Suite>::deserialize(&read_packet(&mut stream).await?)?;
                     let (setup, password_file, generation, u2f) = {
@@ -1776,7 +1911,14 @@ mod server {
                             parameters,
                         )
                         .map_err(|_| anyhow::anyhow!("login failed"))?;
-                    Ok::<_, anyhow::Error>((finish, context, hello, generation, u2f))
+                    Ok::<_, anyhow::Error>((
+                        finish,
+                        context,
+                        hello,
+                        generation,
+                        u2f,
+                        magic == ONCE_MAGIC,
+                    ))
                 })
                 .await
                 .context("password proof timed out")??;
@@ -1817,6 +1959,15 @@ mod server {
                     read_packet(&mut stream).await?,
                 )?)?;
                 state.accept_touch(generation, &hash, &assertion)?;
+            }
+            if once {
+                let public = device_key.context("one-session login requires a device key")?;
+                let pairing = state.issue_login(generation, LoginKind::Teleport(public))?;
+                let packet =
+                    registration.seal_credential(Some(&public), &serde_json::to_vec(&pairing)?);
+                write_packet(&mut stream, &packet).await?;
+                stream.flush().await?;
+                return Ok(());
             }
             let issued = state.issue(generation, &hello.device_name, device_key.as_ref())?;
             let mut payload = serde_json::to_vec(&issued.pairing)?;
@@ -1992,20 +2143,16 @@ mod server {
                 .is_err()
             );
             let signed = Arc::new(Mutex::new(None));
-            let signed_copy = signed.clone();
-            let signing_key = key.clone();
-            let enrolled = login_with_touch(
-                &address,
-                "ej",
-                PASSWORD,
-                "touched",
-                Capabilities::CURRENT,
-                move |_, hash| {
+            let sign = |counter: u32| {
+                let rp = rp.clone();
+                let signing_key = key.clone();
+                let signed_copy = signed.clone();
+                move |_: crate::security_key::Credential, hash: [u8; 32]| {
                     let mut authdata = digest::digest(&digest::SHA256, rp.as_bytes())
                         .as_ref()
                         .to_vec();
                     authdata.push(1);
-                    authdata.extend_from_slice(&1u32.to_be_bytes());
+                    authdata.extend_from_slice(&counter.to_be_bytes());
                     let mut message = authdata.clone();
                     message.extend_from_slice(&hash);
                     let assertion = crate::security_key::Assertion {
@@ -2018,7 +2165,15 @@ mod server {
                     };
                     *signed_copy.lock().unwrap() = Some((hash, serde_json::to_vec(&assertion)?));
                     Ok(assertion)
-                },
+                }
+            };
+            let enrolled = login_with_touch(
+                &address,
+                "ej",
+                PASSWORD,
+                "touched",
+                Capabilities::CURRENT,
+                sign(1),
             )
             .await?;
             assert!(state.authorized(&enrolled.token));
@@ -2043,11 +2198,38 @@ mod server {
                 .await
                 .is_err()
             );
+            // Five connection attempts used this synthetic source's budget.
+            state.sources.lock().unwrap().clear();
+            assert!(
+                login_with_touch(
+                    &address,
+                    "ej",
+                    PASSWORD,
+                    "once",
+                    Capabilities::ONCE,
+                    |_, _| anyhow::bail!("no key connected")
+                )
+                .await
+                .is_err()
+            );
+            assert!(state.login_sessions.lock().unwrap().is_empty());
+            let once = login_with_touch(
+                &address,
+                "ej",
+                PASSWORD,
+                "once",
+                Capabilities::ONCE,
+                sign(2),
+            )
+            .await?;
+            let lease = state.begin_session(&once.token)?;
+            assert!(lease.owner() && !lease.system_login());
             assert_eq!(state.status().devices.len(), 2);
             let reopened = ServerState::open(state.path.parent().unwrap(), state.legacy.clone())?;
             assert!(reopened.status().u2f_required);
-            assert_eq!(reopened.record.lock().unwrap().u2f_counter, 1);
+            assert_eq!(reopened.record.lock().unwrap().u2f_counter, 2);
             state.set_password("ej", "Changed password retains U2F!")?;
+            assert!(!lease.authorized());
             assert!(state.status().u2f_required);
             assert!(
                 state
@@ -2087,7 +2269,7 @@ mod server {
 
             let expired = state.issue_system_session(generation)?;
             state
-                .system_sessions
+                .login_sessions
                 .lock()
                 .unwrap()
                 .get_mut(&token_hash(&expired.token))
@@ -2502,6 +2684,88 @@ mod server {
             (client, host, hash_only_seen)
         }
 
+        #[tokio::test]
+        async fn one_session_password_is_keyed_single_use_and_never_pam() -> Result<()> {
+            use super::super::meddler::Action;
+            let (_dir, state) = state()?;
+            let (client, host, _) =
+                meddled_login(&state, Capabilities::ONCE, |_, _, _| Action::Forward).await;
+            host?;
+            let login = client?;
+            let key =
+                crate::e2e::DeviceKey::from_hex(login.device_key.as_deref().unwrap())?.public_key();
+            let hash = token_hash(&login.token);
+            let credential = state
+                .relay_credentials()
+                .into_iter()
+                .find(|c| c.hash.as_slice() == hash)
+                .unwrap();
+            assert!(credential.ticket);
+            assert_eq!(credential.device_key.as_deref(), Some(&key[..]));
+            assert!(state.status().devices.is_empty());
+            let persisted: Record = serde_json::from_slice(&fs::read(&state.path)?)?;
+            assert!(persisted.devices.is_empty());
+            let reopened = ServerState::open(state.path.parent().unwrap(), state.legacy.clone())?;
+            assert!(!reopened.authorized(&login.token));
+            assert!(state.begin_session_hash(hash.clone(), None).is_err());
+            assert!(
+                state
+                    .begin_session_hash(hash.clone(), Some(&[0; 32]))
+                    .is_err()
+            );
+            let lease = state.begin_session_hash(hash.clone(), Some(&key))?;
+            assert!(lease.owner() && !lease.system_login());
+            assert!(lease.access().unwrap().device.is_none());
+            assert!(state.begin_session(&login.token).is_err());
+            drop(lease);
+            assert!(!state.authorized(&login.token));
+            assert!(state.begin_session_hash(hash, Some(&key)).is_err());
+
+            let generation = state.system_generation()?;
+            let ephemeral = || state.issue_login(generation, LoginKind::Teleport(key));
+            let expired = ephemeral()?;
+            state
+                .login_sessions
+                .lock()
+                .unwrap()
+                .get_mut(&token_hash(&expired.token))
+                .unwrap()
+                .deadline = std::time::Instant::now();
+            assert!(state.begin_session(&expired.token).is_err());
+            let direct = ephemeral()?;
+            let lease = state.begin_session(&direct.token)?;
+            assert!(lease.owner() && !lease.system_login());
+            let pending = ephemeral()?;
+            state.revoke_all_devices()?;
+            assert!(!lease.authorized());
+            assert!(!state.authorized(&pending.token));
+            assert!(ephemeral().is_err());
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn one_session_requires_an_updated_host() -> Result<()> {
+            let (client, mut old_host) = tokio::io::duplex(8192);
+            let old = async move {
+                let mut header = [0; 8];
+                old_host.read_exact(&mut header).await.unwrap();
+                assert_ne!(header, MAGIC);
+                assert_eq!(header, ONCE_MAGIC);
+                // The previous host dispatcher rejects unknown versions here.
+            };
+            let login = login_over(
+                client,
+                "ej",
+                PASSWORD,
+                "test",
+                Capabilities::ONCE,
+                |_, _| panic!("old host cannot request a touch"),
+            );
+            let (result, ()) = tokio::join!(login, old);
+            assert!(result.is_err());
+            Ok(())
+        }
+
         /// The fix for a relay that dropped or delayed the device key around
         /// the credential: a capable client's device is created with its key
         /// or not at all, and the client keeps nothing unless the host bound
@@ -2516,6 +2780,7 @@ mod server {
             const CREDENTIAL: usize = 2;
             let (_temporary, state) = state()?;
             let current = Capabilities {
+                once: false,
                 u2f: false,
                 device_key: true,
             };
