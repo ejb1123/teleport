@@ -24,6 +24,37 @@ let
         mkdir -p $out/libexec
         cc -O2 -Wall -Wextra -Werror ${cfg.package}/share/teleport/teleport-pam.c -o $out/libexec/teleport-pam -lpam
       '';
+  system = cfg.mode == "system";
+  # Host options without a setting in Settings: passed as they are.
+  fixedArgs =
+    lib.optional (!cfg.sessions.kickGuestsWithOwner) "--keep-guests-without-owner"
+    ++ lib.optional cfg.sessions.lockOnLastDisconnect "--lock-on-last-disconnect"
+    ++ lib.optionals cfg.systemLogin [
+      "--system-auth-helper"
+      "${pamHelper}/libexec/teleport-pam"
+    ]
+    ++ lib.optional cfg.unattended.unlockOnSystemLogin "--unlock-on-system-login"
+    ++ lib.optional cfg.wakeRelay "--wake-relay"
+    ++ lib.optional cfg.allowSuspend "--allow-suspend"
+    ++ cfg.extraArgs;
+  # /etc/teleport/host.json (mode = "system"): the system's values, which
+  # the daemon layers local changes over.
+  hostConfig = {
+    users = cfg.users;
+    local_overrides = cfg.localOverrides;
+    settings = {
+      listen = cfg.listen;
+      virtual_display = cfg.virtualDisplay;
+      privacy_mode = cfg.privacyMode;
+      max_sessions = cfg.sessions.max;
+      guest_idle_minutes = cfg.sessions.guestIdleMinutes;
+      bandwidth_cap = cfg.sessions.bandwidthCapKbps;
+      guest_approval_timeout = cfg.sessions.guestApprovalTimeout;
+      microphone = cfg.microphone;
+    }
+    // lib.optionalAttrs (cfg.audioSource != null) { audio_source = cfg.audioSource; };
+    extra_args = fixedArgs;
+  };
 in
 {
   options.services.teleport-desktop = {
@@ -41,6 +72,44 @@ in
       type = lib.types.listOf lib.types.str;
       default = [ ];
       description = "Users permitted to run the graphical-session host.";
+    };
+    mode = lib.mkOption {
+      type = lib.types.enum [
+        "user"
+        "system"
+      ];
+      default = "user";
+      description = ''
+        `user`: the host is a service of each allowed user's graphical
+        session, configured only here.
+
+        `system`: an always-on system service (`teleportd`) owns the host's
+        configuration and admin access. The allowed user's session runs an
+        agent that starts the host as the service directs. Settings →
+        This computer can then start and stop the host and change its
+        settings after asking for an administrator's password (polkit).
+        See docs/design/system-daemon.md.
+      '';
+    };
+    localOverrides = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        `mode = "system"`: let a local administrator override the host
+        settings from this module in Settings (kept in
+        /var/lib/teleport/settings.json). `false` makes this module the only
+        source.
+      '';
+    };
+    audioSource = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "alsa_output.usb-Device-00.analog-stereo.monitor";
+      description = ''
+        PulseAudio/PipeWire output monitor to share as desktop audio
+        (`--audio-source`). In `mode = "system"`, set it here and not in
+        `extraArgs`, so that Settings can change it.
+      '';
     };
     extraArgs = lib.mkOption {
       type = lib.types.listOf lib.types.str;
@@ -250,6 +319,26 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
+        assertion =
+          !system
+          || !lib.any (
+            a:
+            lib.elem a [
+              "--audio-source"
+              "--listen"
+              "--clipboard"
+              "--microphone"
+              "--max-sessions"
+              "--virtual-display"
+              "--privacy-mode"
+              "--guest-idle-minutes"
+              "--bandwidth-cap"
+              "--guest-approval-timeout"
+            ]
+          ) cfg.extraArgs;
+        message = ''services.teleport-desktop.extraArgs must not repeat an option that mode = "system" manages as a setting (use audioSource, listen, sessions.*, virtualDisplay, privacyMode, microphone).'';
+      }
+      {
         assertion = cfg.users != [ ];
         message = "services.teleport-desktop.users must explicitly list the desktop users allowed to share their session.";
       }
@@ -336,11 +425,20 @@ in
     };
     # The host advertises gamepads only when it can write /dev/uinput.
     hardware.uinput.enable = lib.mkIf cfg.gamepads true;
-    users.users = lib.mkIf cfg.gamepads (
-      lib.genAttrs cfg.users (_: {
-        extraGroups = [ "uinput" ];
+    users.users = lib.mkMerge [
+      (lib.mkIf cfg.gamepads (
+        lib.genAttrs cfg.users (_: {
+          extraGroups = [ "uinput" ];
+        })
+      ))
+      (lib.mkIf system {
+        teleport = {
+          isSystemUser = true;
+          group = "teleport";
+          description = "Teleport host daemon";
+        };
       })
-    );
+    ];
     # PlayStation pads (docs/gamepad.md): /dev/uhid for the same group.
     boot.kernelModules = lib.mkIf (cfg.gamepads && cfg.playstationGamepads) [ "uhid" ];
     services.udev.extraRules = lib.mkIf (cfg.gamepads && cfg.playstationGamepads) ''
@@ -351,6 +449,47 @@ in
     # can then pre-authorize it (see preauthorizeRemoteDesktop), so a lost or
     # expired portal session is recreated without a local dialog, even while
     # the screen is locked.
+    environment.etc."teleport/host.json" = lib.mkIf system { text = builtins.toJSON hostConfig; };
+    users.groups.teleport = lib.mkIf system { };
+    # The daemon asks polkit before it acts for a local user; the actions
+    # come with the package (share/polkit-1/actions/dev.teleport.policy).
+    security.polkit.enable = lib.mkIf system true;
+    systemd.services.teleportd = lib.mkIf system {
+      description = "Teleport host daemon (admin access, settings, host control)";
+      wantedBy = [ "multi-user.target" ];
+      after = [
+        "dbus.service"
+        "polkit.service"
+      ];
+      restartTriggers = [ config.environment.etc."teleport/host.json".source ];
+      serviceConfig = {
+        ExecStart = "${cfg.package}/bin/teleport daemon";
+        User = "teleport";
+        Group = "teleport";
+        RuntimeDirectory = "teleport";
+        RuntimeDirectoryMode = "0755";
+        StateDirectory = "teleport";
+        StateDirectoryMode = "0700";
+        Restart = "always";
+        RestartSec = 2;
+        # It needs its two sockets, its state and the system bus, no more.
+        NoNewPrivileges = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        PrivateTmp = true;
+        PrivateDevices = true;
+        PrivateNetwork = true;
+        ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        ProtectControlGroups = true;
+        RestrictAddressFamilies = [ "AF_UNIX" ];
+        RestrictNamespaces = true;
+        LockPersonality = true;
+        MemoryDenyWriteExecute = true;
+        CapabilityBoundingSet = "";
+        SystemCallFilter = [ "@system-service" ];
+      };
+    };
     systemd.user.services.teleport-desktop = {
       description = "Teleport remote desktop host (graphical session)";
       wantedBy = [ "graphical-session.target" ];
@@ -366,15 +505,21 @@ in
       ]
       ++ lib.optional plasma pkgs.kdePackages.libkscreen;
       serviceConfig = {
-        ExecStart = "${cfg.package}/bin/teleport host --listen ${lib.escapeShellArg cfg.listen} --identity-dir %h/.local/state/teleport/host --restore-token %h/.local/state/teleport/host/portal-restore.json --virtual-display ${cfg.virtualDisplay} --privacy-mode ${cfg.privacyMode} --max-sessions ${toString cfg.sessions.max} --guest-idle-minutes ${toString cfg.sessions.guestIdleMinutes} --bandwidth-cap ${toString cfg.sessions.bandwidthCapKbps} --guest-approval-timeout ${toString cfg.sessions.guestApprovalTimeout} ${
-          lib.optionalString (!cfg.sessions.kickGuestsWithOwner) "--keep-guests-without-owner"
-        } ${lib.optionalString cfg.sessions.lockOnLastDisconnect "--lock-on-last-disconnect"} ${lib.optionalString cfg.microphone "--microphone"} ${lib.optionalString cfg.systemLogin "--system-auth-helper ${pamHelper}/libexec/teleport-pam"} ${lib.optionalString cfg.unattended.unlockOnSystemLogin "--unlock-on-system-login"} ${lib.optionalString cfg.wakeRelay "--wake-relay"} ${lib.optionalString cfg.allowSuspend "--allow-suspend"} ${lib.escapeShellArgs cfg.extraArgs}";
+        ExecStart =
+          if system then
+            # The daemon sends the options (/etc/teleport/host.json and local
+            # changes); the agent starts and stops the host.
+            "${cfg.package}/bin/teleport agent"
+          else
+            "${cfg.package}/bin/teleport host --listen ${lib.escapeShellArg cfg.listen} --identity-dir %h/.local/state/teleport/host --restore-token %h/.local/state/teleport/host/portal-restore.json --virtual-display ${cfg.virtualDisplay} --privacy-mode ${cfg.privacyMode} --max-sessions ${toString cfg.sessions.max} --guest-idle-minutes ${toString cfg.sessions.guestIdleMinutes} --bandwidth-cap ${toString cfg.sessions.bandwidthCapKbps} --guest-approval-timeout ${toString cfg.sessions.guestApprovalTimeout} ${lib.optionalString cfg.microphone "--microphone"} ${
+              lib.optionalString (cfg.audioSource != null) "--audio-source ${lib.escapeShellArg cfg.audioSource}"
+            } ${lib.escapeShellArgs fixedArgs}";
         # However the host stopped (crash, kill, logout), turn monitors left
         # off by privacy mode back on. "-": nothing to do is not a failure.
         ExecStopPost =
           lib.mkIf (cfg.privacyMode != "off")
             "-${cfg.package}/bin/teleport privacy-restore --state %h/.local/state/teleport/host/privacy-restore.json";
-        Restart = "on-failure";
+        Restart = if system then "always" else "on-failure";
         RestartSec = 10;
         UMask = "0077";
         # KDE's portal skips its consent dialog for apps marked "yes" here (the

@@ -1,0 +1,108 @@
+# The always-on host service (Linux)
+
+Status: phase 1 of [the system daemon design](design/system-daemon.md).
+Opt-in on NixOS. Covered by `tests/daemon.rs`, `nix/module-eval.nix` and
+the VM test `nix/daemon-test.nix`.
+
+By default the host is a service of your desktop session: it starts when
+you log in, and its options are fixed in its service file. With the system
+service, a small daemon runs **from boot** and owns three things:
+
+- whether the host accepts connections (**Start** / **Stop** in Settings);
+- the host's settings, which a local administrator can change;
+- who may do that: it asks polkit, so your desktop shows its usual
+  **administrator password** dialog.
+
+The streaming host itself still runs in your desktop session, started by an
+agent there. After a reboot the desktop is reachable once someone has
+logged in (keep [unattended start](wake-and-unattended.md) for that, for
+now). Connecting at the login screen is phase 2.
+
+## Turn it on (NixOS)
+
+```nix
+services.teleport-desktop = {
+  enable = true;
+  package = inputs.teleport.packages.${pkgs.stdenv.hostPlatform.system}.default;
+  users = [ "ej" ];
+  mode = "system";
+  listen = "0.0.0.0:4443";
+  # Was `extraArgs = [ "--audio-source" "…" ]`:
+  audioSource = "alsa_output.usb-Device-00.analog-stereo.monitor";
+};
+```
+
+After the switch, restart the session's service once
+(`systemctl --user restart teleport-desktop`) or log in again. Your host
+identity, Teleport account and trusted devices stay where they are; clients
+keep connecting.
+
+`extraArgs` must not repeat an option that is now a setting (`--listen`,
+`--audio-source`, `--clipboard`, `--microphone`, `--max-sessions`,
+`--virtual-display`, `--privacy-mode`, `--guest-idle-minutes`,
+`--bandwidth-cap`, `--guest-approval-timeout`); the module refuses it.
+
+## What asks for a password
+
+| You do | Asked for |
+|---|---|
+| Look at the host's state, sessions and devices | nothing |
+| Approve, deny or disconnect guests of **your own** desktop; Quick Support; invites | nothing (you must be at the desktop) |
+| The same for another user's desktop | administrator password |
+| Start or stop the host | administrator password |
+| Change a setting under **Configuration** | administrator password |
+| Teleport account, trusted devices, security key | administrator password |
+
+The answer is remembered for a few minutes, as with other system settings.
+Root is always allowed. Over SSH there is nobody to ask, so use
+`sudo teleport host-admin …`.
+
+Administrators can change these rules with ordinary polkit rules for the
+actions `dev.teleport.sessions`, `dev.teleport.sessions-other`,
+`dev.teleport.service`, `dev.teleport.configure` and `dev.teleport.accounts`.
+
+## Settings
+
+The values from the NixOS module (written to `/etc/teleport/host.json`) are
+the defaults. A change made in **Settings → Configuration** is kept in
+`/var/lib/teleport/settings.json`, shown as "Changed on this computer", and
+wins until you **Reset** it. Changing a setting restarts the host, which
+ends its sessions.
+
+`services.teleport-desktop.localOverrides = false` makes the module the only
+source; Settings then shows the values without letting you change them.
+
+From a terminal:
+
+```sh
+teleport host-admin service status        # accepting? who runs the host?
+teleport host-admin service stop          # stop accepting connections
+teleport host-admin service start
+teleport host-admin config                # all settings and their source
+teleport host-admin config max_sessions 2
+teleport host-admin config max_sessions --reset
+```
+
+**Stop** means "do not accept connections": the host process ends and its
+port is released, but the daemon keeps running, so **Start** works from the
+same window.
+
+## What phase 1 does not protect
+
+The host still runs as the desktop's user and keeps its identity in that
+user's home (`~/.local/state/teleport/host`). That user can therefore still
+reach their own host directly, for example with
+`teleport host-admin --identity-dir ~/.local/state/teleport/host …`, without
+the administrator's password. The password protects the host from **other**
+local users and from changes made by accident. Phase 3 of the design moves
+the identity and the network connection into the daemon, which closes this.
+
+## Without NixOS
+
+Run `teleport daemon` as a system service under a dedicated user with a
+runtime directory `/run/teleport` and a state directory
+`/var/lib/teleport`, install `dev.teleport.policy` into
+`/usr/share/polkit-1/actions`, list the allowed desktop users in
+`/etc/teleport/host.json` (`{"users": ["you"], "settings": {…}}`), and start
+`teleport agent` in the desktop session in place of `teleport host`. The
+.deb, .rpm and Arch packages do not set this up yet.

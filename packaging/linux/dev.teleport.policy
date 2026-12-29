@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1.0/policyconfig.dtd">
+<!--
+  What the Teleport system service (teleport daemon) asks before it acts for
+  a local user. It runs as the system user "teleport", which the owner
+  annotation lets check these actions for other users' processes.
+  Reading the host's state needs no authorization.
+-->
+<policyconfig>
+  <vendor>Teleport</vendor>
+  <vendor_url>https://github.com/ejb1123/teleport</vendor_url>
+  <icon_name>dev.teleport.Teleport</icon_name>
+
+  <action id="dev.teleport.sessions">
+    <description>Manage guests of your shared desktop</description>
+    <message>Authentication is required to manage Teleport guests and Quick Support</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:teleport</annotate>
+  </action>
+
+  <action id="dev.teleport.sessions-other">
+    <description>Manage guests of another user's shared desktop</description>
+    <message>Authentication is required to manage guests of another user's desktop</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:teleport</annotate>
+  </action>
+
+  <action id="dev.teleport.service">
+    <description>Start or stop the Teleport host</description>
+    <message>Authentication is required to start or stop sharing this computer</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:teleport</annotate>
+  </action>
+
+  <action id="dev.teleport.configure">
+    <description>Change Teleport host settings</description>
+    <message>Authentication is required to change Teleport host settings</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:teleport</annotate>
+  </action>
+
+  <action id="dev.teleport.accounts">
+    <description>Change the Teleport account, trusted devices and security keys</description>
+    <message>Authentication is required to change who can connect to this computer</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:teleport</annotate>
+  </action>
+</policyconfig>

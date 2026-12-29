@@ -34,7 +34,15 @@ pub(crate) mod control {
 pub(crate) enum Action {
     Admin(Request),
     Service(&'static str),
-    ImportKey { path: String, fingerprint: String },
+    ImportKey {
+        path: String,
+        fingerprint: String,
+    },
+    /// Change (or with `None`, reset) one host setting. System service only.
+    Setting {
+        key: String,
+        value: Option<serde_json::Value>,
+    },
 }
 
 /// What the sessions column has selected.
@@ -164,9 +172,19 @@ pub(crate) fn toggled(
         trusted: Some(trusted),
     })
 }
-/// A finished host request: the new status, the service state when it was
-/// checked, and whether it was a background refresh.
-pub(crate) type Reply = (Result<Response>, Option<String>, bool);
+/// A finished host request.
+pub(crate) struct Reply {
+    /// The host's new status.
+    pub status: Result<Response>,
+    /// "active", "inactive"…, when it was checked.
+    pub service: Option<String>,
+    /// A background refresh, not something the user did.
+    pub background: bool,
+    /// The system service's state, when one serves this computer.
+    pub daemon: Option<crate::daemon::State>,
+    /// The user cancelled or failed the administrator prompt.
+    pub denied: bool,
+}
 
 /// Run one host request (or a status refresh) off the UI thread.
 pub(crate) fn spawn(
@@ -178,42 +196,138 @@ pub(crate) fn spawn(
     let action = action.unwrap_or(Action::Admin(Request::Status));
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let result = (|| {
-            let mut request = match action {
-                Action::Admin(request) => request,
-                Action::ImportKey { path, fingerprint } => Request::RequireU2f {
-                    credential: crate::security_key::read_u2f_credential(
-                        std::path::Path::new(&path),
-                        &fingerprint,
-                    )?,
-                },
-                Action::Service(verb) => {
-                    let output = std::process::Command::new("systemctl")
-                        .args(["--user", verb, "teleport-desktop.service"])
-                        .output()
-                        .context("run user service control")?;
-                    anyhow::ensure!(
-                        output.status.success(),
-                        "service operation failed: {}",
-                        String::from_utf8_lossy(&output.stderr)
-                    );
-                    Request::Status
-                }
-            };
-            let result = host_admin::call(&directory, &request);
-            request.clear_password();
-            result
-        })();
-        let state = check_service.then(|| {
-            std::process::Command::new("systemctl")
-                .args(["--user", "is-active", "teleport-desktop.service"])
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-                .unwrap_or_else(|_| "unavailable".into())
-        });
-        let _ = sender.send((result, state, background));
+        let reply = match crate::daemon::directory() {
+            Some(daemon) => through_daemon(&daemon, action, background),
+            None => direct(&directory, action, check_service, background),
+        };
+        let _ = sender.send(reply);
     });
     receiver
+}
+
+/// Without a system service: this user's own host and user unit.
+fn direct(
+    directory: &std::path::Path,
+    action: Action,
+    check_service: bool,
+    background: bool,
+) -> Reply {
+    let status = (|| {
+        let mut request = match action {
+            Action::Admin(request) => request,
+            Action::ImportKey { path, fingerprint } => Request::RequireU2f {
+                credential: crate::security_key::read_u2f_credential(
+                    std::path::Path::new(&path),
+                    &fingerprint,
+                )?,
+            },
+            Action::Service(verb) => {
+                let output = std::process::Command::new("systemctl")
+                    .args(["--user", verb, "teleport-desktop.service"])
+                    .output()
+                    .context("run user service control")?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "service operation failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                Request::Status
+            }
+            Action::Setting { .. } => {
+                anyhow::bail!("Host settings need the Teleport system service.")
+            }
+        };
+        let result = host_admin::call(directory, &request);
+        request.clear_password();
+        result
+    })();
+    let service = check_service.then(|| {
+        std::process::Command::new("systemctl")
+            .args(["--user", "is-active", "teleport-desktop.service"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_else(|_| "unavailable".into())
+    });
+    Reply {
+        status,
+        service,
+        background,
+        daemon: None,
+        denied: false,
+    }
+}
+
+/// With a system service: it authorizes the request (asking for an
+/// administrator's password where needed) and passes it to the host.
+fn through_daemon(daemon: &std::path::Path, action: Action, background: bool) -> Reply {
+    use crate::daemon::{Call, call};
+    let state = std::cell::RefCell::new(None::<crate::daemon::State>);
+    let denied = std::cell::Cell::new(false);
+    let send = |request: &Call| -> Result<crate::daemon::Reply> {
+        let reply = call(daemon, request);
+        match &reply {
+            Ok(reply) => {
+                if reply.state.is_some() {
+                    *state.borrow_mut() = reply.state.clone();
+                }
+            }
+            Err(error) => {
+                if error.to_string().starts_with("Not authorized") {
+                    denied.set(true);
+                }
+            }
+        }
+        reply
+    };
+    let status = (|| {
+        let mut first = match action {
+            Action::Admin(request) => Call::Host(request),
+            Action::ImportKey { path, fingerprint } => Call::Host(Request::RequireU2f {
+                credential: crate::security_key::read_u2f_credential(
+                    std::path::Path::new(&path),
+                    &fingerprint,
+                )?,
+            }),
+            Action::Service(verb) => Call::SetAccepting(verb == "start"),
+            Action::Setting { key, value } => Call::SetConfig { key, value },
+        };
+        let reply = send(&first);
+        if let Call::Host(request) = &mut first {
+            request.clear_password();
+        }
+        let reply = reply?;
+        // Service and setting changes answer with the daemon's state; the
+        // host's own status follows (it may be restarting).
+        let host = match reply.host {
+            Some(host) => host,
+            None => send(&Call::Host(Request::Status))?
+                .host
+                .context("the host did not answer")?,
+        };
+        Ok(serde_json::from_value(host)?)
+    })();
+    if state.borrow().is_none() {
+        // The host may be stopped; the daemon still knows its own state.
+        let _ = send(&Call::State);
+    }
+    let state = state.into_inner();
+    let service = state.as_ref().map(|state| {
+        if state.host_running {
+            "active"
+        } else if state.accepting {
+            "waiting"
+        } else {
+            "inactive"
+        }
+        .to_owned()
+    });
+    Reply {
+        status,
+        service,
+        background,
+        daemon: state,
+        denied: denied.get(),
+    }
 }
 
 /// `teleport host-manager`: the launcher's Settings window, opened at Host.

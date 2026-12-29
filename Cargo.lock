@@ -4761,6 +4761,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "x11rb",
  "x509-parser",
+ "zbus",
  "zeroize",
 ]
 

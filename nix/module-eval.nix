@@ -58,6 +58,18 @@ let
     };
   };
   plain = evaluate { };
+  # mode = "system": the daemon, its configuration file and the agent.
+  daemon = evaluate {
+    mode = "system";
+    listen = "0.0.0.0:4443";
+    audioSource = "out.monitor";
+    systemLogin = true;
+    sessions.max = 4;
+    extraArgs = [ "--clipboard-files" ];
+  };
+  daemonConfig = builtins.fromJSON (
+    builtins.unsafeDiscardStringContext daemon.environment.etc."teleport/host.json".text
+  );
   hostCommand = config: config.systemd.user.services.teleport-desktop.serviceConfig.ExecStart;
   settings = {
     sddmConf = unattended.environment.etc."sddm.conf.d/00-nixos.conf".source.text;
@@ -155,6 +167,36 @@ let
     (expect "only an allowed user logs in automatically" (
       lib.any (has "unattended.user must be one of") failures.foreignUser
     ))
+    (expect "system mode runs the daemon from boot as its own user" (
+      daemon.systemd.services.teleportd.wantedBy == [ "multi-user.target" ]
+      && daemon.systemd.services.teleportd.serviceConfig.User == "teleport"
+      && daemon.systemd.services.teleportd.serviceConfig.Restart == "always"
+      && has "teleport daemon" daemon.systemd.services.teleportd.serviceConfig.ExecStart
+      && daemon.users.users.teleport.isSystemUser
+      && daemon.security.polkit.enable
+    ))
+    (expect "system mode: the session runs the agent, not the host" (
+      has "teleport agent" (hostCommand daemon) && !(has "--listen" (hostCommand daemon))
+    ))
+    (expect "system mode: settings and fixed options reach the daemon" (
+      daemonConfig.users == [ "gamer" ]
+      && daemonConfig.local_overrides
+      && daemonConfig.settings.listen == "0.0.0.0:4443"
+      && daemonConfig.settings.audio_source == "out.monitor"
+      && daemonConfig.settings.max_sessions == 4
+      && lib.elem "--system-auth-helper" daemonConfig.extra_args
+      && lib.elem "--clipboard-files" daemonConfig.extra_args
+    ))
+    (expect "system mode refuses a managed option in extraArgs" (
+      lib.any (has "must not repeat an option") (failed (evaluate {
+        mode = "system";
+        extraArgs = [
+          "--audio-source"
+          "x"
+        ];
+      }))
+    ))
+    (expect "user mode has no daemon" (!(plain.systemd.services ? teleportd)))
   ];
   passed = lib.all (check: check) checks;
 in

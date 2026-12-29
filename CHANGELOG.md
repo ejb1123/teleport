@@ -4,6 +4,8 @@
 
 - One **Settings** window: stream settings and, on Linux hosts, this computer's host settings (account, trusted devices, Quick Support, sessions and sign-in security) share a sidebar. **Host settings** and `teleport host-manager` open it at the host sections.
 - Settings text fields, selected items and dropdowns use readable colours in light and dark themes.
+- **Always-on host service for Linux (opt-in, NixOS `mode = "system"`).** A system service, `teleport daemon`, runs from boot and owns the host's settings and admin access. Settings → This computer can stop and start the host and change its settings (**Configuration**), and asks for an administrator's password first. The desktop's user still answers their own guests without one. After a reboot the desktop is reachable once someone has logged in; connecting at the login screen is the next step (docs/design/system-daemon.md).
+- `teleport host-admin service start|stop|status` and `teleport host-admin config [KEY [VALUE|--reset]]` control that service from a terminal.
 
 ## 0.9.0
 

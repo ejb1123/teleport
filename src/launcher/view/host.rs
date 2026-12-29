@@ -17,6 +17,7 @@ pub(in crate::launcher) enum HostSection {
     Support,
     Sessions,
     Advanced,
+    Configuration,
 }
 
 pub(in crate::launcher) struct HostSettings {
@@ -39,6 +40,10 @@ pub(in crate::launcher) struct HostSettings {
     last_service_check: Option<Instant>,
     last_refresh: Option<Instant>,
     pending: Option<std::sync::mpsc::Receiver<Reply>>,
+    /// The system service's state, when one serves this computer.
+    daemon: Option<crate::daemon::State>,
+    /// Setting values being typed, by key.
+    edits: std::collections::BTreeMap<String, String>,
 }
 
 impl HostSettings {
@@ -62,6 +67,8 @@ impl HostSettings {
             last_service_check: None,
             last_refresh: None,
             pending: None,
+            daemon: None,
+            edits: Default::default(),
         }
     }
 
@@ -88,16 +95,27 @@ impl HostSettings {
             self.message = "Confirmation expired; no change made.".into();
         }
         if let Some(receiver) = &self.pending
-            && let Ok((result, state, background)) = receiver.try_recv()
+            && let Ok(reply) = receiver.try_recv()
         {
             self.pending = None;
-            if let Some(state) = state {
+            if let Some(state) = reply.service {
                 self.service_state = state;
             }
-            match result {
-                Ok(response) => self.apply(response, background),
+            if reply.daemon.is_some() {
+                self.daemon = reply.daemon;
+            }
+            match reply.status {
+                Ok(response) => self.apply(response, reply.background),
+                // A refused password changes nothing: keep what is shown.
+                Err(error) if reply.denied => self.message = format!("{error:#}"),
                 Err(error) => {
-                    self.message = format!("{error:#}");
+                    // With a system service, a stopped host is a normal state
+                    // that the header explains.
+                    if !(reply.background && self.daemon.is_some()) {
+                        self.message = format!("{error:#}");
+                    } else if self.message.starts_with("Checking") {
+                        self.message.clear();
+                    }
                     self.status = None;
                     self.pairing_code = None;
                     self.relay_pairing = None;
@@ -474,6 +492,14 @@ fn list_row(ui: &mut Ui, selected: bool, left: &str, right: &str) -> bool {
     response.clicked()
 }
 
+fn capitalized(text: &str) -> String {
+    let mut characters = text.chars();
+    characters
+        .next()
+        .map(|first| first.to_uppercase().chain(characters).collect())
+        .unwrap_or_default()
+}
+
 fn mono(ui: &mut Ui, text: &str) {
     ui.add(
         egui::Label::new(RichText::new(text).monospace().size(13.5))
@@ -495,14 +521,23 @@ impl Launcher {
         let mut pressed = None;
         let mut support_toggle = None;
         // Service state, always visible at the top of Host sections.
+        let daemon = host.daemon.clone();
+        let mut setting = None;
         ui.horizontal(|ui| {
-            let running = host.service_state == "active";
-            let (dot, label) = if current.is_some() {
-                (Color32::from_rgb(32, 177, 112), "Host service running")
-            } else if running {
-                (Color32::from_rgb(222, 160, 40), "Host service starting")
-            } else {
-                (Color32::from_gray(141), "Host service stopped")
+            let green = Color32::from_rgb(32, 177, 112);
+            let amber = Color32::from_rgb(222, 160, 40);
+            let grey = Color32::from_gray(141);
+            let (dot, label, stop) = match &daemon {
+                // System service: it is always there; this is about the host.
+                Some(state) if !state.accepting => (grey, "Not accepting connections", false),
+                Some(_) if current.is_some() => (green, "Host running", true),
+                Some(state) if state.user.is_none() => {
+                    (amber, "Waiting for someone to log in to the desktop", true)
+                }
+                Some(_) => (amber, "Host starting", true),
+                None if current.is_some() => (green, "Host service running", true),
+                None if host.service_state == "active" => (amber, "Host service starting", true),
+                None => (grey, "Host service stopped", false),
             };
             let (r, _) = ui.allocate_exact_size(vec2(10., 20.), Sense::hover());
             ui.painter().circle_filled(r.center(), 4.5, dot);
@@ -511,7 +546,7 @@ impl Launcher {
                 ui.label(RichText::new(format!("·  {}", s.listen)).color(muted(ui)));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if running || current.is_some() {
+                if stop {
                     if action(ui, host, control::STOP_SERVICE, "Stop", false) {
                         pressed = Some(control::STOP_SERVICE);
                     }
@@ -520,6 +555,13 @@ impl Launcher {
                 }
             });
         });
+        if daemon.is_some() {
+            ui.label(
+                RichText::new("Changes here ask for an administrator's password.")
+                    .size(13.)
+                    .color(muted(ui)),
+            );
+        }
         ui.add_space(10.);
         ui.separator();
         ui.add_space(12.);
@@ -974,7 +1016,178 @@ impl Launcher {
                         .color(muted(ui)),
                 );
             }
+            HostSection::Configuration => {
+                heading(
+                    ui,
+                    "Host configuration",
+                    "How this computer shares its desktop. Changing a setting restarts the host and ends its sessions.",
+                );
+                match &daemon {
+                    None => {
+                        ui.label(
+                            RichText::new(
+                                "Available when the Teleport system service runs on this computer. Without it, the host's options come from its service file.",
+                            )
+                            .color(muted(ui)),
+                        );
+                    }
+                    Some(state) => {
+                        if !state.local_overrides {
+                            ui.label(
+                                RichText::new("Managed by this computer's system configuration; shown for reference.")
+                                    .color(muted(ui)),
+                            );
+                            ui.add_space(8.);
+                        }
+                        let editable = state.local_overrides && host.pending.is_none();
+                        let rule = ui.visuals().widgets.noninteractive.bg_stroke;
+                        for (slot, entry) in state.settings.iter().enumerate() {
+                            let (row, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 52.),
+                                Sense::hover(),
+                            );
+                            if slot > 0 {
+                                ui.painter().hline(row.x_range(), row.top(), rule);
+                            }
+                            let cy = row.center().y;
+                            text(
+                                ui,
+                                row.left(),
+                                cy - if entry.changed { 8. } else { 0. },
+                                &entry.label,
+                                15.,
+                                ui.visuals().text_color(),
+                            );
+                            if entry.changed {
+                                text(
+                                    ui,
+                                    row.left(),
+                                    cy + 11.,
+                                    "Changed on this computer",
+                                    12.,
+                                    muted(ui),
+                                );
+                            }
+                            let mut right = row.right();
+                            let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(row));
+                            if !editable {
+                                ui.disable();
+                            }
+                            if entry.changed {
+                                let r = Rect::from_min_size(
+                                    pos2(right - 70., cy - 16.),
+                                    vec2(70., 32.),
+                                );
+                                if ui.place(r, Button::new("Reset").corner_radius(6)).clicked() {
+                                    host.edits.remove(&entry.key);
+                                    setting = Some((entry.key.clone(), None));
+                                }
+                                right -= 78.;
+                            }
+                            match entry.kind.as_str() {
+                                "flag" => {
+                                    let mut on = entry.value.as_bool().unwrap_or(false);
+                                    let r = Rect::from_min_size(
+                                        pos2(right - 30., cy - 16.),
+                                        vec2(30., 32.),
+                                    );
+                                    if ui.place(r, egui::Checkbox::without_text(&mut on)).changed()
+                                    {
+                                        setting = Some((entry.key.clone(), Some(on.into())));
+                                    }
+                                }
+                                "choice" => {
+                                    let now = entry.value.as_str().unwrap_or("").to_owned();
+                                    let mut chosen = now.clone();
+                                    let r = Rect::from_min_size(
+                                        pos2(right - 200., cy - 17.),
+                                        vec2(200., 34.),
+                                    );
+                                    let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(r));
+                                    egui::ComboBox::from_id_salt(("host-setting", &entry.key))
+                                        .width(200.)
+                                        .selected_text(if now.is_empty() {
+                                            "Default".to_owned()
+                                        } else {
+                                            capitalized(&now)
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            for choice in &entry.choices {
+                                                ui.selectable_value(
+                                                    &mut chosen,
+                                                    choice.clone(),
+                                                    capitalized(choice),
+                                                );
+                                            }
+                                        });
+                                    if chosen != now {
+                                        setting = Some((entry.key.clone(), Some(chosen.into())));
+                                    }
+                                }
+                                kind => {
+                                    let shown = match &entry.value {
+                                        serde_json::Value::String(text) => text.clone(),
+                                        serde_json::Value::Number(number) => number.to_string(),
+                                        _ => String::new(),
+                                    };
+                                    let edit = host
+                                        .edits
+                                        .entry(entry.key.clone())
+                                        .or_insert_with(|| shown.clone());
+                                    let dirty = *edit != shown;
+                                    if dirty {
+                                        let r = Rect::from_min_size(
+                                            pos2(right - 70., cy - 16.),
+                                            vec2(70., 32.),
+                                        );
+                                        let apply = ui.place(
+                                            r,
+                                            Button::new(
+                                                RichText::new("Apply").color(Color32::WHITE),
+                                            )
+                                            .fill(BLUE)
+                                            .corner_radius(6),
+                                        );
+                                        if apply.clicked() {
+                                            let value = if kind == "number" {
+                                                edit.trim()
+                                                    .parse::<u64>()
+                                                    .ok()
+                                                    .map(serde_json::Value::from)
+                                            } else {
+                                                Some(edit.trim().to_owned().into())
+                                            };
+                                            match value {
+                                                Some(value) => {
+                                                    setting = Some((entry.key.clone(), Some(value)))
+                                                }
+                                                None => {
+                                                    host.message = "Enter a whole number.".into()
+                                                }
+                                            }
+                                        }
+                                        right -= 78.;
+                                    }
+                                    let r = Rect::from_min_size(
+                                        pos2(right - 250., cy - 17.),
+                                        vec2(250., 34.),
+                                    );
+                                    ui.place(
+                                        r,
+                                        TextEdit::singleline(edit)
+                                            .id_salt(("host-setting", &entry.key))
+                                            .hint_text("Default")
+                                            .margin(vec2(10., 8.))
+                                            .desired_width(230.),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
+
         if host.status.is_none() {
             host.status = status;
         }
@@ -983,6 +1196,12 @@ impl Launcher {
         }
         if let Some(which) = support_toggle {
             host.toggle_support(which);
+        }
+        if let Some((key, value)) = setting
+            && host.pending.is_none()
+        {
+            host.edits.remove(&key);
+            host.send(Some(Action::Setting { key, value }));
         }
         if !host.message.is_empty() {
             ui.add_space(14.);
@@ -1005,6 +1224,20 @@ impl HostSettings {
         host.directory = Err("test".into());
         host.last_refresh = Some(Instant::now() + Duration::from_secs(3600));
         host.service_state = "active".into();
+        host.daemon = Some(crate::daemon::State {
+            accepting: true,
+            user: Some("ej".into()),
+            host_running: true,
+            local_overrides: true,
+            settings: serde_json::from_value(serde_json::json!([
+                {"key": "listen", "label": "Listen address", "kind": "address", "value": "0.0.0.0:4443", "changed": false},
+                {"key": "audio_source", "label": "Desktop audio source", "kind": "text", "value": "alsa_output.usb-PreSonus.monitor", "changed": true},
+                {"key": "clipboard", "label": "Allow clipboard sharing", "kind": "flag", "value": true, "changed": false},
+                {"key": "max_sessions", "label": "Sessions at once", "kind": "number", "value": 8, "changed": false},
+                {"key": "virtual_display", "label": "Virtual display", "kind": "choice", "choices": ["never", "fallback", "always"], "value": "never", "changed": false},
+            ]))
+            .unwrap(),
+        });
         host.message.clear();
         host.values[0] = "ej".into();
         host.status = Some(Response {

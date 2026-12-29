@@ -44,6 +44,7 @@ pub(super) fn sections() -> Vec<(&'static str, Vec<(&'static str, Section)>)> {
             ("Quick Support", Section::Host(HostSection::Support)),
             ("Sessions", Section::Host(HostSection::Sessions)),
             ("Sign-in security", Section::Host(HostSection::Advanced)),
+            ("Configuration", Section::Host(HostSection::Configuration)),
         ],
     ));
     groups

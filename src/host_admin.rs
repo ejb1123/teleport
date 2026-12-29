@@ -103,6 +103,21 @@ pub enum AdminCommand {
     TakeControl,
     /// Let guests take keyboard and mouse control again.
     ReleaseControl,
+    /// Start or stop accepting connections, or show the state (needs the
+    /// Teleport system service).
+    Service {
+        #[arg(value_parser = ["start", "stop", "status"])]
+        action: String,
+    },
+    /// Show host settings, or change one: `config KEY VALUE`,
+    /// `config KEY --reset` (needs the Teleport system service).
+    Config {
+        key: Option<String>,
+        value: Option<String>,
+        /// Return the setting to the system's value.
+        #[arg(long, requires = "key", conflicts_with = "value")]
+        reset: bool,
+    },
 }
 #[derive(Serialize, Deserialize)]
 pub enum Request {
@@ -216,8 +231,69 @@ pub fn default_directory() -> Result<PathBuf> {
             .join(".local/state/teleport/host"),
     )
 }
+/// Send a host request: through the system service when one serves this
+/// computer (it authorizes the caller), otherwise to this user's own host.
+fn send(identity_dir: &Option<PathBuf>, request: &Request) -> Result<Response> {
+    if identity_dir.is_none()
+        && let Some(daemon) = crate::daemon::directory()
+    {
+        // Borrowed, not cloned: the password stays in the caller's request.
+        let call = serde_json::json!({ "Host": request });
+        let reply = crate::daemon::call_value(&daemon, &call)?;
+        return Ok(serde_json::from_value(
+            reply.host.context("the host did not answer")?,
+        )?);
+    }
+    call(
+        &identity_dir.clone().map_or_else(default_directory, Ok)?,
+        request,
+    )
+}
+
+/// `service` and `config`: the system service's own requests.
+fn daemon_command(command: &AdminCommand) -> Result<Option<crate::daemon::Call>> {
+    use crate::daemon::Call;
+    Ok(Some(match command {
+        AdminCommand::Service { action } => match action.as_str() {
+            "start" => Call::SetAccepting(true),
+            "stop" => Call::SetAccepting(false),
+            _ => Call::State,
+        },
+        AdminCommand::Config { key: None, .. } => Call::State,
+        AdminCommand::Config {
+            key: Some(key),
+            value,
+            reset,
+        } => {
+            ensure!(
+                *reset || value.is_some(),
+                "give a value, or --reset to return to the system's value"
+            );
+            Call::SetConfig {
+                key: key.clone(),
+                // Numbers and true/false as such; everything else is text.
+                value: value.as_ref().map(|text| {
+                    serde_json::from_str::<serde_json::Value>(text)
+                        .ok()
+                        .filter(|v| v.is_boolean() || v.is_u64())
+                        .unwrap_or_else(|| text.clone().into())
+                }),
+            }
+        }
+        _ => return Ok(None),
+    }))
+}
+
 pub fn run(options: Options) -> Result<()> {
+    if let Some(call) = daemon_command(&options.command)? {
+        let daemon = crate::daemon::directory()
+            .context("this needs the Teleport system service (teleport daemon)")?;
+        let reply = crate::daemon::call(&daemon, &call)?;
+        println!("{}", serde_json::to_string_pretty(&reply.state)?);
+        return Ok(());
+    }
     let mut request = match options.command {
+        AdminCommand::Service { .. } | AdminCommand::Config { .. } => unreachable!(),
         AdminCommand::Status => Request::Status,
         AdminCommand::OpenSupport {
             view_only: false,
@@ -245,10 +321,7 @@ pub fn run(options: Options) -> Result<()> {
         }
         AdminCommand::DisablePassword => Request::DisablePassword,
         AdminCommand::RequireU2f { credential_file } => {
-            let status = call(
-                &options.identity_dir.clone().unwrap_or(default_directory()?),
-                &Request::Status,
-            )?;
+            let status = send(&options.identity_dir, &Request::Status)?;
             Request::RequireU2f {
                 credential: crate::security_key::read_u2f_credential(
                     &credential_file,
@@ -287,10 +360,7 @@ pub fn run(options: Options) -> Result<()> {
         AdminCommand::TakeControl => Request::TakeControl,
         AdminCommand::ReleaseControl => Request::ReleaseControl,
     };
-    let result = call(
-        &options.identity_dir.unwrap_or(default_directory()?),
-        &request,
-    );
+    let result = send(&options.identity_dir, &request);
     request.clear_password();
     let response = result?;
     println!("{}", serde_json::to_string_pretty(&response)?);
