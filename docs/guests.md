@@ -45,8 +45,8 @@ teleport host-admin create-invite --name Alice --uses 1 --minutes 60 \
   --permissions view,gamepad
 ```
 
-Or **Invite guest** in `teleport host-manager` (one use, one hour, view and
-gamepad). The response holds a link such as
+Or **Invite guest** under **Settings → Sessions** (`teleport host-manager`;
+one use, one hour, view and gamepad). The response holds a link such as
 `teleport://invite/<id>/<secret>` (plus the host's relay id when the host
 uses a relay). Treat it like a pairing code: anyone holding it can enroll a
 guest device until it is used up, expires or is revoked
@@ -186,7 +186,8 @@ connects (its client decides to send the microphone when it joins).
 
 A guest connection (unless trusted, see above) waits for an answer:
 
-- in the host settings window (`teleport host-manager`): **Allow** / **Deny**;
+- under **Settings → Sessions** (`teleport host-manager`): select the guest,
+  then **Allow** / **Deny**;
 - on the admin socket: `teleport host-admin sessions`, then
   `approve ID` or `deny ID`;
 - in an owner's connected client: a prompt over the video, Ctrl+Alt+Y to

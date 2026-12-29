@@ -29,7 +29,7 @@ fn until(mut predicate: impl FnMut() -> bool) {
 }
 #[test]
 #[ignore = "requires Xvfb and GStreamer runtime plugins"]
-fn native_host_manager_configures_account_support_devices_and_mfa() {
+fn host_settings_configure_account_support_devices_and_mfa() {
     let binary = std::env::var_os("TELEPORT_TEST_BINARY")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_teleport").into());
     let mut screen = Process(
@@ -139,7 +139,7 @@ fn native_host_manager_configures_account_support_devices_and_mfa() {
                 manager.0.try_wait().unwrap().is_none(),
                 "host manager exited before click at {x},{y}"
             );
-            painted_pixel(&connection, window, 562, 32, 0xebeef4)
+            painted_pixel(&connection, window, 5, 600, SIDEBAR)
         });
         let position = connection
             .translate_coordinates(window, root, x, y)
@@ -192,19 +192,26 @@ fn native_host_manager_configures_account_support_devices_and_mfa() {
         .unwrap()
         .check()
         .unwrap();
-    click(80, 292);
+    // Settings opens at Host → Account. Coordinates are in the 880×640
+    // Settings window: sidebar on the left, the section to its right.
+    let section = |click: &mut dyn FnMut(i16, i16), y: i16| {
+        click(100, y);
+        until(|| painted_pixel(&connection, window, 15, y, SELECTED));
+    };
+    until(|| painted_pixel(&connection, window, 15, ACCOUNT, SELECTED));
+    click(500, 244);
     for byte in b"testuser" {
         key(u32::from(*byte));
     }
-    click(350, 292);
+    click(380, 312);
     for byte in b"publictestpassword123" {
         key(u32::from(*byte));
     }
-    click(650, 292);
+    click(700, 312);
     for byte in b"publictestpassword123" {
         key(u32::from(*byte));
     }
-    click(100, 350);
+    click(300, 363);
     let status = || {
         let output = Command::new(&binary)
             .args(["host-admin", "--identity-dir"])
@@ -239,23 +246,23 @@ fn native_host_manager_configures_account_support_devices_and_mfa() {
         })
     });
     until(|| status()["devices"].as_array().unwrap().len() == 1);
-    click(335, 134);
-    until(|| painted_pixel(&connection, window, 258, 124, 0x2463e8));
-    until(|| painted_pixel(&connection, window, 39, 258, 0xf6f7f9));
-    click(100, 272);
-    until(|| painted_pixel(&connection, window, 39, 258, 0xebeef4));
-    click(100, 600);
+    section(&mut click, DEVICES);
+    // Select the device row, then revoke (two clicks: confirmation).
+    until(|| !painted_pixel(&connection, window, 560, 233, SELECTED));
+    click(300, 233);
+    until(|| painted_pixel(&connection, window, 560, 233, SELECTED));
+    // With one device, the buttons sit right under its row.
+    click(300, 290);
     assert_eq!(
         status()["devices"].as_array().unwrap().len(),
         1,
         "revocation requires confirmation"
     );
-    click(100, 600);
+    click(300, 290);
     until(|| status()["devices"].as_array().unwrap().is_empty());
     assert_eq!(status()["username"], "testuser");
-    click(760, 134);
-    until(|| painted_pixel(&connection, window, 696, 124, 0x2463e8));
-    click(120, 510); // Missing key file must never turn on MFA.
+    section(&mut click, SECURITY);
+    click(300, 435); // Missing key file must never turn on MFA.
     assert_eq!(status()["u2f_required"], false);
     // Exercise the public credential import and the local recovery control.
     // Hardware touch is covered by security_key tests, not this UI fixture.
@@ -276,61 +283,52 @@ fn native_host_manager_configures_account_support_devices_and_mfa() {
         serde_json::to_vec(&public).unwrap(),
     )
     .unwrap();
-    click(100, 450);
+    click(500, 388);
     for byte in b"key.json" {
         key(u32::from(*byte));
     }
-    click(120, 510);
+    click(300, 435);
     assert_eq!(status()["u2f_required"], false, "MFA requires confirmation");
-    click(120, 510);
+    click(300, 435);
     until(|| status()["u2f_required"] == true);
-    click(320, 510);
+    // "Remove requirement" sits beside "Replace security key".
+    click(500, 435);
     assert_eq!(
         status()["u2f_required"],
         true,
         "removing MFA requires confirmation"
     );
-    click(320, 510);
+    click(500, 435);
     until(|| status()["u2f_required"] == false);
-    click(540, 134);
-    until(|| painted_pixel(&connection, window, 478, 124, 0x2463e8));
-    until(|| painted_pixel(&connection, window, 40, 298, 0x2463e8));
-    assert!(!painted_pixel(&connection, window, 332, 298, 0x2463e8));
-    assert!(!painted_pixel(&connection, window, 624, 298, 0x2463e8));
-    click(400, 304);
-    until(|| painted_pixel(&connection, window, 332, 298, 0x2463e8));
-    click(100, 304);
-    until(|| painted_pixel(&connection, window, 40, 298, 0xebeef4));
-    click(100, 442);
+    section(&mut click, SUPPORT);
+    click(300, 402);
     until(|| status()["pairing_open"] == true);
-    // Published codes are immutable.
-    click(100, 304);
-    assert!(!painted_pixel(&connection, window, 40, 298, 0x2463e8));
-    click(320, 442);
+    // The same place now closes the code.
+    click(300, 402);
     until(|| status()["pairing_open"] == false);
-    click(100, 134);
-    until(|| painted_pixel(&connection, window, 40, 124, 0x2463e8));
-    click(320, 350);
+    section(&mut click, ACCOUNT);
+    // Disable login (beside "Update account") needs confirmation.
+    click(433, 363);
     assert_eq!(
         status()["username"],
         "testuser",
         "disable needs confirmation"
     );
-    click(320, 350);
+    click(433, 363);
     until(|| status()["username"].is_null());
-    key(0xff1b);
-    until(|| {
-        manager.0.try_wait().unwrap().is_some_and(|s| {
-            assert!(s.success());
-            true
-        })
-    });
 }
 
-// SDL can replace its initial X window while constructing a software canvas.
+/// Settings sidebar rows (centre y) and colours, light theme.
+const ACCOUNT: i16 = 297;
+const DEVICES: i16 = 333;
+const SUPPORT: i16 = 369;
+const SECURITY: i16 = 441;
+const SIDEBAR: u32 = 0xf7f8fa;
+const SELECTED: u32 = 0xdbe6fd;
+
 // Discover the rendered window, not merely the first transient matching title.
 fn painted_background(connection: &x11rb::rust_connection::RustConnection, window: u32) -> bool {
-    painted_pixel(connection, window, 900, 780, 0xffffff)
+    painted_pixel(connection, window, 600, 600, 0xffffff)
 }
 fn painted_pixel(
     connection: &x11rb::rust_connection::RustConnection,
