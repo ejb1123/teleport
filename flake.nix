@@ -137,6 +137,7 @@
                 # Not packaging/linux: the relocatable bundle's scripts must
                 # not rebuild the application.
                 ./packaging/pam
+                ./packaging/polkit
                 ./packaging/icons
                 ./packaging/teleport.desktop
                 ./packaging/teleport-open.desktop
@@ -199,7 +200,7 @@
             ''
             + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
               install -Dm644 packaging/teleport.desktop $out/share/applications/teleport.desktop
-              install -Dm644 packaging/linux/dev.teleport.policy $out/share/polkit-1/actions/dev.teleport.policy
+              install -Dm644 packaging/polkit/dev.teleport.policy $out/share/polkit-1/actions/dev.teleport.policy
               substituteInPlace $out/share/applications/teleport.desktop --replace-fail 'Exec=teleport' "Exec=$out/bin/teleport"
               install -Dm644 packaging/teleport-open.desktop $out/share/applications/teleport-open.desktop
               substituteInPlace $out/share/applications/teleport-open.desktop --replace-fail 'Exec=teleport' "Exec=$out/bin/teleport"
