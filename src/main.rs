@@ -10,6 +10,8 @@ mod client;
 mod clipboard;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod congestion;
+#[cfg(target_os = "linux")]
+mod daemon;
 #[cfg(any(windows, target_os = "macos", all(test, target_os = "linux")))]
 mod direct_host;
 mod discovery;
@@ -212,6 +214,13 @@ enum Command {
     /// Manage the local host from its desktop or an authenticated SSH session.
     #[cfg(target_os = "linux")]
     HostAdmin(host_admin::Options),
+    /// The always-on system service: admin access, configuration and whether
+    /// the host accepts connections (docs/design/system-daemon.md).
+    #[cfg(target_os = "linux")]
+    Daemon(daemon::Options),
+    /// Run the host in this desktop session as the system service directs.
+    #[cfg(target_os = "linux")]
+    Agent(daemon::AgentOptions),
     /// Share a Linux desktop (or a synthetic test screen).
     #[cfg(target_os = "linux")]
     Host(Box<host::Options>),
@@ -439,7 +448,10 @@ fn run(command: Option<Command>) -> Result<()> {
     // Linux package wrapper before this process starts.
     // The launcher windows (including host settings) need no media.
     #[cfg(target_os = "linux")]
-    let settings_only = matches!(&cli.command, Some(Command::HostManager));
+    let settings_only = matches!(
+        &cli.command,
+        Some(Command::HostManager | Command::Daemon(_) | Command::Agent(_))
+    );
     #[cfg(not(target_os = "linux"))]
     let settings_only = false;
     #[cfg(not(windows))]
@@ -563,6 +575,10 @@ fn run(command: Option<Command>) -> Result<()> {
         Some(Command::Host(options)) => runtime.block_on(direct_host::run(options)),
         #[cfg(target_os = "linux")]
         Some(Command::HostManager) => host_ui::run(),
+        #[cfg(target_os = "linux")]
+        Some(Command::Daemon(options)) => runtime.block_on(daemon::run(options)),
+        #[cfg(target_os = "linux")]
+        Some(Command::Agent(options)) => runtime.block_on(daemon::agent(options)),
         // Handled before media initialisation.
         #[cfg(target_os = "linux")]
         Some(

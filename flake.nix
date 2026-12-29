@@ -5,7 +5,7 @@
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
 
   outputs =
-    { nixpkgs, ... }:
+    { self, nixpkgs, ... }:
     let
       systems = [
         "x86_64-linux"
@@ -110,6 +110,11 @@
           pipewire-hdr = import ./nix/pipewire-hdr-check.nix { inherit pkgs; };
           # NixOS module options (SDDM autologin, lock, WoL), evaluated only.
           module-eval = import ./nix/module-eval.nix { inherit nixpkgs system; };
+          # mode = "system" in a VM: the daemon from boot, polkit, the agent.
+          daemon = import ./nix/daemon-test.nix {
+            inherit pkgs;
+            package = self.packages.${system}.default;
+          };
         }
       );
       packages = forAllSystems (
@@ -132,6 +137,7 @@
                 # Not packaging/linux: the relocatable bundle's scripts must
                 # not rebuild the application.
                 ./packaging/pam
+                ./packaging/polkit
                 ./packaging/icons
                 ./packaging/teleport.desktop
                 ./packaging/teleport-open.desktop
@@ -194,6 +200,7 @@
             ''
             + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
               install -Dm644 packaging/teleport.desktop $out/share/applications/teleport.desktop
+              install -Dm644 packaging/polkit/dev.teleport.policy $out/share/polkit-1/actions/dev.teleport.policy
               substituteInPlace $out/share/applications/teleport.desktop --replace-fail 'Exec=teleport' "Exec=$out/bin/teleport"
               install -Dm644 packaging/teleport-open.desktop $out/share/applications/teleport-open.desktop
               substituteInPlace $out/share/applications/teleport-open.desktop --replace-fail 'Exec=teleport' "Exec=$out/bin/teleport"

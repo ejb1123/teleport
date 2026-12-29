@@ -91,6 +91,8 @@ fn host_settings_configure_account_support_devices_and_mfa() {
             .arg("host-manager")
             .current_dir(home.path())
             .env("TELEPORT_THEME", "light")
+            // Never the machine's own system service.
+            .env("TELEPORT_DAEMON_DIR", home.path().join("no-daemon"))
             .env("HOME", home.path())
             .env("DISPLAY", &display)
             .env("SDL_VIDEODRIVER", "x11")

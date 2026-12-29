@@ -40,6 +40,8 @@ fn teleport(display: &str) -> Command {
     }
     command
         .env("TELEPORT_THEME", "light")
+        // Never the machine's own system service.
+        .env("TELEPORT_DAEMON_DIR", "/nonexistent/teleport-daemon")
         .env_remove("WAYLAND_DISPLAY")
         .env("SDL_VIDEODRIVER", "x11")
         .env("DISPLAY", display)
