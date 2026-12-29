@@ -102,11 +102,11 @@ pkgs.testers.runNixOSTest {
         assert state()["host_running"] is True
 
     with subtest("the host gets the system's settings, then local changes"):
-        machine.succeed("pgrep -af 'teleport host' | grep -- '--max-sessions 4'")
+        machine.succeed("pgrep -af 'bin/[.]?teleport[^ ]* host' | grep -- '--max-sessions 4'")
         # Root is always authorized.
         machine.succeed("teleport host-admin config max_sessions 2")
         machine.wait_until_succeeds(
-            "pgrep -af 'teleport host' | grep -- '--max-sessions 2'", timeout=60
+            "pgrep -af 'bin/[.]?teleport[^ ]* host' | grep -- '--max-sessions 2'", timeout=60
         )
         machine.succeed("grep max_sessions /var/lib/teleport/settings.json")
 
@@ -119,7 +119,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("stopping ends the host; the daemon stays and starts it again"):
         machine.succeed("teleport host-admin service stop")
-        machine.wait_until_fails("pgrep -f 'teleport host --'", timeout=30)
+        machine.wait_until_fails("pgrep -f 'bin/[.]?teleport[^ ]* host --'", timeout=30)
         assert state()["host_running"] is False
         machine.succeed("teleport host-admin service start")
         machine.wait_until_succeeds("su - bob -c 'teleport host-admin status'", timeout=60)
