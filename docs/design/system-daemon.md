@@ -1,7 +1,9 @@
 # Always-on host daemon with admin-authorized settings
 
-**Status:** Proposed. Nothing is built yet. The decisions in
-[§9](#9-decisions) need EJ's answers before phase 1 starts.
+**Status:** Accepted. EJ approved the proposed answers to every decision in
+[§9](#9-decisions) on 2026-12-29. Phase 1 is built, with the differences
+listed in [§8.1](#81-phase-1-as-built); see
+[docs/system-service.md](../system-service.md) for how to use it.
 **Date:** 2026-12-29.
 **Asked for by:** EJ, 2026-12-29: "the service that starts should always run
 and we can control it since it is always online, allowing for the user's
@@ -268,13 +270,33 @@ matching config keys, so the PreSonus monitor source on EJ-DESKTOP becomes
    network-free, and the session agent loses the host key.
 4. **Later:** virtual desktops for logged-out users; multi-user sessions.
 
+### 8.1 Phase 1 as built
+
+Phase 1 was kept smaller than the list above. Where it differs:
+
+- **The agent dials the daemon.** The session's `teleport-desktop` unit runs
+  `teleport agent`, which connects to `/run/teleport/agent.sock`; the daemon
+  does not start it. The daemon accepts one desktop at a time, from a user
+  in `users`.
+- **The identity stays in the user's home** (`~/.local/state/teleport/host`)
+  and the host key is not handed over by file descriptor. So there is no
+  migration, and the desktop's user can still reach their own host's admin
+  socket directly, without the administrator's password. The password
+  protects the host from other local users. Phase 3 closes this.
+- **Configuration is JSON, not TOML:** `/etc/teleport/host.json` and
+  `/var/lib/teleport/settings.json` (§5 otherwise holds).
+- **Reading state never asks polkit.** Only changes are authorized.
+- **No "Make changes" lock state in Settings.** Each change asks when it is
+  made; polkit remembers the answer for a few minutes.
+- **NixOS only.** The .deb, .rpm and Arch packages do not set the daemon up.
+
 Each phase is one or more PRs, with the existing Xvfb, namespace and
 `host_ui` tests extended. Phase 2 needs a VM test with SDDM, because KMS
 capture cannot be tested under Xvfb.
 
 ## 9. Decisions
 
-| # | Question | Options | Proposed |
+| # | Question | Options | Decided (2026-12-29) |
 |---|---|---|---|
 | D1 | Who runs `teleportd` | (a) root (b) `teleport` user, with agents started through systemd and a polkit rule | **(b)** |
 | D2 | Where QUIC terminates in phases 1 and 2 | (a) in `teleportd` from the start (b) in the session agent until phase 3 | **(b)**: ship the always-on daemon sooner |
