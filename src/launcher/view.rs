@@ -4,20 +4,62 @@ use egui::{
     Align2, Button, Color32, FontId, Rect, RichText, Sense, Stroke, TextEdit, Ui, pos2, vec2,
 };
 use egui_software_backend::{App, SoftwareBackend, SoftwareBackendAppConfiguration};
+#[cfg(target_os = "linux")]
+pub(super) mod host;
+#[cfg(target_os = "linux")]
+use host::HostSection;
 const BLUE: Color32 = Color32::from_rgb(36, 99, 232);
 const WIDTH: f32 = 640.;
+/// The Settings window: a sidebar of sections beside their content.
+const SETTINGS_SIZE: [f32; 2] = [880., 640.];
+const SIDEBAR: f32 = 212.;
+const SETTINGS_HEADER: f32 = 60.;
+
+/// What a Settings sidebar entry shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Section {
+    /// An index into `SETTINGS_TABS`.
+    Stream(usize),
+    #[cfg(target_os = "linux")]
+    Host(HostSection),
+}
+
+/// Sidebar groups and their entries, in order.
+pub(super) fn sections() -> Vec<(&'static str, Vec<(&'static str, Section)>)> {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut groups = vec![(
+        "STREAM",
+        SETTINGS_TABS
+            .iter()
+            .enumerate()
+            .map(|(i, (label, _))| (*label, Section::Stream(i)))
+            .collect(),
+    )];
+    #[cfg(target_os = "linux")]
+    groups.push((
+        "THIS COMPUTER (HOST)",
+        vec![
+            ("Account", Section::Host(HostSection::Account)),
+            ("Trusted devices", Section::Host(HostSection::Devices)),
+            ("Quick Support", Section::Host(HostSection::Support)),
+            ("Sessions", Section::Host(HostSection::Sessions)),
+            ("Sign-in security", Section::Host(HostSection::Advanced)),
+        ],
+    ));
+    groups
+}
 const ROW: f32 = 82.;
 const HEADER: f32 = 56.;
 const FOOT: f32 = 62.;
 
-pub(super) fn run(mut launcher: Launcher) -> Result<()> {
-    let height = launcher.height();
-    launcher.last_height = height;
+pub(super) fn run(mut launcher: Launcher, title: &str) -> Result<()> {
+    let size = launcher.size();
+    launcher.last_size = size;
     let mut app = Some(launcher);
     let viewport = egui::ViewportBuilder::default()
-        .with_title("Teleport")
-        .with_inner_size([WIDTH, height])
-        .with_min_inner_size([600., 260.])
+        .with_title(title)
+        .with_inner_size(size)
+        .with_min_inner_size(min_size(app.as_ref().expect("launcher")))
         .with_icon(egui::IconData {
             rgba: crate::windowing::ICON_RGBA.to_vec(),
             width: 64,
@@ -77,8 +119,51 @@ fn configure(ctx: &egui::Context, dark: bool) {
             Color32::from_rgb(33, 35, 42)
         });
         v.text_cursor.blink = false;
-        v.selection.bg_fill = BLUE;
-        v.selection.stroke = Stroke::new(1_f32, BLUE);
+        // Selected list items and text: a tint with readable text on it
+        // (never blue text on a blue fill).
+        v.selection.bg_fill = if dark {
+            Color32::from_rgb(39, 67, 124)
+        } else {
+            Color32::from_rgb(219, 230, 253)
+        };
+        v.selection.stroke = Stroke::new(
+            1.5_f32,
+            if dark {
+                Color32::from_rgb(164, 194, 255)
+            } else {
+                Color32::from_rgb(22, 64, 170)
+            },
+        );
+        // Text fields: a clear well with high-contrast text and a dimmer hint.
+        v.extreme_bg_color = if dark {
+            Color32::from_rgb(22, 23, 27)
+        } else {
+            Color32::WHITE
+        };
+        v.text_edit_bg_color = Some(v.extreme_bg_color);
+        v.weak_text_color = Some(if dark {
+            Color32::from_gray(128)
+        } else {
+            Color32::from_gray(150)
+        });
+        v.faint_bg_color = if dark {
+            Color32::from_gray(40)
+        } else {
+            Color32::from_rgb(244, 246, 250)
+        };
+        v.widgets.noninteractive.bg_stroke = Stroke::new(
+            1_f32,
+            if dark {
+                Color32::from_gray(64)
+            } else {
+                Color32::from_gray(222)
+            },
+        );
+        v.widgets.hovered.weak_bg_fill = if dark {
+            Color32::from_gray(48)
+        } else {
+            Color32::from_rgb(238, 241, 246)
+        };
         v.widgets.inactive.bg_fill = if dark {
             Color32::from_gray(53)
         } else {
@@ -227,7 +312,7 @@ impl App for Desktop {
         {
             ui.ctx().request_repaint();
         }
-        let interval = if app.worker.is_some() || app.power.is_some() {
+        let interval = if app.worker.is_some() || app.power.is_some() || app.host_shown() {
             Some(Duration::from_millis(100))
         } else if app.child.is_some() {
             Some(Duration::from_millis(500))
@@ -243,38 +328,73 @@ impl App for Desktop {
     }
 }
 
+fn min_size(app: &Launcher) -> [f32; 2] {
+    if app.approval.is_none() && app.page == Page::Settings {
+        [760., 520.]
+    } else if app.approval.is_some() || app.page == Page::Auth {
+        [600., 420.]
+    } else {
+        [600., 260.]
+    }
+}
+
 impl Launcher {
+    #[cfg(test)]
     fn height(&self) -> f32 {
+        self.size()[1]
+    }
+    /// The window size each page wants. The window is resized only when
+    /// this changes, never on ordinary repaints.
+    fn size(&self) -> [f32; 2] {
         if self.approval.is_some() {
-            return 432.;
+            return [WIDTH, 432.];
         }
         match self.page {
-            Page::Home => HEADER + FOOT + ROW * self.profiles.len().clamp(2, 7) as f32,
-            Page::Add => 350.,
-            Page::Auth => 432.,
-            Page::Relay => 516.,
-            Page::Settings => 566.,
+            Page::Home => [
+                WIDTH,
+                HEADER + FOOT + ROW * self.profiles.len().clamp(2, 7) as f32,
+            ],
+            Page::Add => [WIDTH, 350.],
+            Page::Auth => [WIDTH, 432.],
+            Page::Relay => [WIDTH, 516.],
+            Page::Settings => SETTINGS_SIZE,
         }
     }
-    fn draw(&mut self, root: &mut Ui) {
-        let height = self.height();
-        if height != self.last_height {
-            root.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::MinInnerSize(vec2(
-                    600.,
-                    if self.approval.is_some() || self.page == Page::Auth {
-                        420.
-                    } else {
-                        260.
-                    },
-                )));
-            root.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(
-                    root.max_rect().width(),
-                    height,
-                )));
-            self.last_height = height;
+    /// Whether a Host settings section is on screen (it refreshes every second).
+    fn host_shown(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.page == Page::Settings
+            && self.approval.is_none()
+            && matches!(self.section(), Section::Host(_))
+        {
+            return true;
         }
+        false
+    }
+    fn section(&self) -> Section {
+        sections()
+            .into_iter()
+            .flat_map(|(_, entries)| entries)
+            .nth(self.settings_tab)
+            .map_or(Section::Stream(0), |(_, section)| section)
+    }
+    /// Open Settings at the first Host section.
+    #[cfg(target_os = "linux")]
+    pub(super) fn open_host_settings(&mut self) {
+        self.page = Page::Settings;
+        self.settings_tab = SETTINGS_TABS.len();
+        self.status.clear();
+    }
+    fn draw(&mut self, root: &mut Ui) {
+        let size = self.size();
+        if size != self.last_size {
+            root.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min_size(self).into()));
+            root.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::InnerSize(size.into()));
+            self.last_size = size;
+        }
+        let height = size[1];
         if root.input(|i| {
             i.events
                 .iter()
@@ -305,6 +425,14 @@ impl Launcher {
                     self.home(ui);
                     return;
                 }
+                if self.page == Page::Settings {
+                    if esc && !egui::Popup::is_any_open(ui.ctx()) {
+                        self.cancel();
+                        return;
+                    }
+                    self.settings(ui);
+                    return;
+                }
                 if esc && self.worker.is_none() && !egui::Popup::is_any_open(ui.ctx()) {
                     self.cancel();
                     return;
@@ -330,6 +458,8 @@ impl Launcher {
             });
     }
     fn cancel(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.host.clear_secrets();
         self.page = Page::Home;
         self.secret.zeroize();
         self.relay_key.zeroize();
@@ -564,14 +694,8 @@ impl Launcher {
                 )
                 .clicked()
         {
-            match crate::self_exe().and_then(|exe| Command::new(exe).arg("host-manager").spawn()) {
-                Ok(mut child) => {
-                    std::thread::spawn(move || {
-                        let _ = child.wait();
-                    });
-                }
-                Err(e) => self.status = format!("Could not open host settings: {e}"),
-            }
+            #[cfg(target_os = "linux")]
+            self.open_host_settings();
         }
         let [size, rate, _] = self.stream.labels();
         let summary = format!("{size}   ·   {rate}");
@@ -670,7 +794,6 @@ impl Launcher {
         let y = ui.max_rect().top();
         let w = ui.max_rect().width();
         let title = match self.page {
-            Page::Settings => "Stream settings",
             Page::Add => "Add desktop",
             Page::Auth => "Sign in",
             Page::Relay => "Relay settings",
@@ -678,14 +801,6 @@ impl Launcher {
         };
         let ink = ui.visuals().text_color();
         text(ui, 24., y + 32., title, 22., ink);
-        if self.page == Page::Settings {
-            if button(ui, rect(w - 112., y + 15., 88., 35.), "Done", true).clicked() {
-                self.cancel();
-                return;
-            }
-            self.settings(ui, y);
-            return;
-        }
         if self.page != Page::Add
             && let Some(profile) = &self.selected
         {
@@ -951,48 +1066,158 @@ impl Launcher {
         );
     }
 
-    fn settings(&mut self, ui: &mut Ui, y: f32) {
-        let w = ui.max_rect().width();
-        for (i, (label, _)) in SETTINGS_TABS.iter().enumerate() {
-            let step = (w - 40.) / 4.;
-            if button(
-                ui,
-                rect(24. + step * i as f32, y + 66., step - 8., 36.),
-                label,
-                self.settings_tab == i,
-            )
-            .clicked()
-            {
-                self.settings_tab = i;
-                self.status.clear();
-            }
+    /// The Settings window: header, sidebar, and the chosen section.
+    fn settings(&mut self, ui: &mut Ui) {
+        let full = ui.max_rect();
+        let (w, h) = (full.width(), full.height());
+        let dark = ui.visuals().dark_mode;
+        let ink = ui.visuals().text_color();
+        let dim = muted(ui);
+        text(ui, 24., SETTINGS_HEADER / 2., "Settings", 20., ink);
+        if button(
+            ui,
+            rect(w - 104., (SETTINGS_HEADER - 36.) / 2., 84., 36.),
+            "Done",
+            true,
+        )
+        .clicked()
+        {
+            self.cancel();
+            return;
         }
-        for (slot, &index) in SETTINGS_TABS[self.settings_tab].1.iter().enumerate() {
-            let cy = y + 133. + slot as f32 * 48.;
-            line(ui, cy + 24., 24.);
-            let value = rect(w - 294., cy - 17., 270., 34.);
+        line(ui, SETTINGS_HEADER, 0.);
+        // Sidebar.
+        let side = rect(0., SETTINGS_HEADER + 1., SIDEBAR, h - SETTINGS_HEADER - 1.);
+        ui.painter().rect_filled(
+            side,
+            0,
+            if dark {
+                Color32::from_rgb(36, 37, 42)
+            } else {
+                Color32::from_rgb(247, 248, 250)
+            },
+        );
+        ui.painter().vline(
+            SIDEBAR,
+            side.y_range(),
+            ui.visuals().widgets.noninteractive.bg_stroke,
+        );
+        let mut y = SETTINGS_HEADER + 18.;
+        let mut index = 0;
+        for (group, entries) in sections() {
+            text(ui, 22., y + 6., group, 11.5, dim);
+            y += 22.;
+            for (label, _) in entries {
+                let r = rect(10., y, SIDEBAR - 20., 34.);
+                let response = ui
+                    .interact(r, ui.id().with(("settings-section", index)), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let selected = self.settings_tab == index;
+                let fill = if selected {
+                    ui.visuals().selection.bg_fill
+                } else if response.hovered() {
+                    ui.visuals().widgets.hovered.weak_bg_fill
+                } else {
+                    Color32::TRANSPARENT
+                };
+                ui.painter().rect_filled(r, 6, fill);
+                text(
+                    ui,
+                    22.,
+                    r.center().y,
+                    label,
+                    14.5,
+                    if selected {
+                        ui.visuals().selection.stroke.color
+                    } else {
+                        ink
+                    },
+                );
+                if response.clicked() && !selected {
+                    #[cfg(target_os = "linux")]
+                    self.host.clear_secrets();
+                    self.settings_tab = index;
+                    self.status.clear();
+                }
+                y += 36.;
+                index += 1;
+            }
+            y += 14.;
+        }
+        // Content.
+        let section = self.section();
+        let content = rect(
+            SIDEBAR + 1.,
+            SETTINGS_HEADER + 1.,
+            w - SIDEBAR - 1.,
+            h - SETTINGS_HEADER - 1.,
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt(("settings-content", self.settings_tab))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin {
+                            left: 28,
+                            right: 28,
+                            top: 22,
+                            bottom: 22,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            match section {
+                                Section::Stream(tab) => self.stream_settings(ui, tab),
+                                #[cfg(target_os = "linux")]
+                                Section::Host(section) => self.host_section(ui, section),
+                            }
+                        });
+                });
+        });
+    }
+
+    /// One Stream tab: a row per setting, its control on the right.
+    fn stream_settings(&mut self, ui: &mut Ui, tab: usize) {
+        let (title, rows) = SETTINGS_TABS[tab];
+        ui.label(RichText::new(title).size(17.).strong());
+        ui.add_space(2.);
+        ui.label(
+            RichText::new("Used for your next connection from this computer.").color(muted(ui)),
+        );
+        ui.add_space(10.);
+        let ink = ui.visuals().text_color();
+        let rule = ui.visuals().widgets.noninteractive.bg_stroke;
+        for (slot, &index) in rows.iter().enumerate() {
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.), Sense::hover());
+            if slot > 0 {
+                ui.painter().hline(row.x_range(), row.top(), rule);
+            }
+            let cy = row.center().y;
+            let lx = row.left();
+            let value = Rect::from_min_size(pos2(row.right() - 270., cy - 17.), vec2(270., 34.));
+            let check = Rect::from_min_size(pos2(row.right() - 30., cy - 16.), vec2(30., 32.));
             macro_rules! select {
                 ($title:expr,$var:expr,$list:expr) => {{
-                    text(ui, 24., cy, $title, 15., ui.visuals().text_color());
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(value), |ui| {
+                    text(ui, lx, cy, $title, 15., ink);
+                    // A child that does not move the row layout.
+                    let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(value));
+                    {
                         egui::ComboBox::from_id_salt(index)
                             .width(270.)
+                            .height(320.)
                             .selected_text($list[$var].0)
                             .show_ui(ui, |ui| {
                                 for (i, (label, _)) in $list.iter().enumerate() {
                                     ui.selectable_value(&mut $var, i, *label);
                                 }
                             });
-                    });
+                    }
                 }};
             }
             macro_rules! toggle {
                 ($title:expr,$var:expr) => {{
-                    text(ui, 24., cy, $title, 15., ui.visuals().text_color());
-                    ui.place(
-                        rect(w - 62., cy - 16., 38., 32.),
-                        egui::Checkbox::without_text(&mut $var),
-                    );
+                    text(ui, lx, cy, $title, 15., ink);
+                    ui.place(check, egui::Checkbox::without_text(&mut $var));
                 }};
             }
             match index {
@@ -1006,20 +1231,19 @@ impl Launcher {
                     }
                 }
                 4 => {
-                    ui.add_enabled_ui(cfg!(target_os = "macos"), |ui| {
-                        text(
-                            ui,
-                            24.,
-                            cy,
-                            "HDR preview (macOS)",
-                            15.,
-                            ui.visuals().text_color(),
-                        );
-                        ui.place(
-                            rect(w - 62., cy - 16., 38., 32.),
-                            egui::Checkbox::without_text(&mut self.hdr),
-                        );
-                    });
+                    let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(row));
+                    if !cfg!(target_os = "macos") {
+                        ui.disable();
+                    }
+                    text(
+                        ui,
+                        lx,
+                        cy,
+                        "HDR preview (macOS)",
+                        15.,
+                        ui.visuals().text_color(),
+                    );
+                    ui.place(check, egui::Checkbox::without_text(&mut self.hdr));
                     if self.hdr {
                         self.codec = 2;
                     }
@@ -1030,14 +1254,7 @@ impl Launcher {
                     let target = self.selected.as_ref().map_or("", |p| p.address.as_str());
                     let now = std::time::Instant::now();
                     let waiting = self.agent_consent.awaiting_for(target, now);
-                    text(
-                        ui,
-                        24.,
-                        cy,
-                        "SSH agent forwarding",
-                        15.,
-                        ui.visuals().text_color(),
-                    );
+                    text(ui, lx, cy, "SSH agent forwarding", 15., ink);
                     if !target.is_empty()
                         && button(
                             ui,
@@ -1068,7 +1285,7 @@ impl Launcher {
                     }
                 }
                 8 => {
-                    text(ui, 24., cy, "Decoder", 15., ui.visuals().text_color());
+                    text(ui, lx, cy, "Decoder", 15., ink);
                     if button(ui, value, self.decoder.label(), false).clicked() {
                         self.decoder.toggle();
                     }
@@ -1091,14 +1308,7 @@ impl Launcher {
                 24 => toggle!("Record session metrics", self.record_metrics),
                 25 => select!("Scroll device", self.scroll_device, SCROLL_DEVICE),
                 26 => {
-                    text(
-                        ui,
-                        24.,
-                        cy,
-                        "Gamepad buttons",
-                        15.,
-                        ui.visuals().text_color(),
-                    );
+                    text(ui, lx, cy, "Gamepad buttons", 15., ink);
                     if button(ui, value, "Remap buttons", false).clicked() {
                         match remap::Editor::open() {
                             Ok(editor) => self.remap_editor = Some(editor),
@@ -1109,10 +1319,10 @@ impl Launcher {
                 _ => unreachable!(),
             }
         }
-        ui.place(
-            rect(24., y + 500., w - 48., 60.),
-            egui::Label::new(RichText::new(&self.status).color(muted(ui))).wrap(),
-        );
+        if !self.status.is_empty() {
+            ui.add_space(14.);
+            ui.label(RichText::new(&self.status).color(muted(ui)));
+        }
     }
 }
 
@@ -1185,9 +1395,110 @@ mod tests {
             );
         }
     }
+    /// Settings must not flicker: with nothing changing, consecutive frames
+    /// (pointer resting over the content) are identical in every section.
+    #[test]
+    fn settings_frames_are_stable() {
+        use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
+        let count: usize = sections().iter().map(|(_, e)| e.len()).sum();
+        for dark in [false, true] {
+            for tab in 0..count {
+                let mut app = sample();
+                #[cfg(target_os = "linux")]
+                {
+                    app.host = host::HostSettings::sample();
+                }
+                app.page = Page::Settings;
+                app.settings_tab = tab;
+                let ctx = egui::Context::default();
+                configure(&ctx, dark);
+                let [w, h] = app.size();
+                let mut renderer = EguiSoftwareRender::new(ColorFieldOrder::Rgba);
+                let mut frames = Vec::new();
+                for _ in 0..6 {
+                    let out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(rect(0., 0., w, h)),
+                            events: vec![egui::Event::PointerMoved(pos2(500., 300.))],
+                            ..Default::default()
+                        },
+                        |ui| app.draw(ui),
+                    );
+                    assert!(
+                        out.platform_output.commands.is_empty() || frames.is_empty(),
+                        "section {tab} keeps issuing commands"
+                    );
+                    let primitives = ctx.tessellate(out.shapes, out.pixels_per_point);
+                    let mut pixels = vec![[0u8; 4]; (w * h) as usize];
+                    renderer.render(
+                        &mut BufferMutRef::new(&mut pixels, w as _, h as _),
+                        &primitives,
+                        &out.textures_delta,
+                        out.pixels_per_point,
+                    );
+                    frames.push(pixels);
+                }
+                for pair in frames[2..].windows(2) {
+                    assert!(
+                        pair[0] == pair[1],
+                        "section {tab} (dark: {dark}) changes between frames"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Render every Settings section, light and dark, as RGBA files in
+    /// `$TELEPORT_UI_DUMP` (for looking at the layout).
+    #[test]
+    #[ignore = "writes images for manual review"]
+    fn dump_settings() {
+        use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
+        // CI runs ignored tests too; without a place to write, do nothing.
+        let Some(dir) = std::env::var_os("TELEPORT_UI_DUMP").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let count: usize = sections().iter().map(|(_, e)| e.len()).sum();
+        for dark in [false, true] {
+            for tab in 0..count {
+                let mut app = sample();
+                #[cfg(target_os = "linux")]
+                {
+                    app.host = host::HostSettings::sample();
+                }
+                app.page = Page::Settings;
+                app.settings_tab = tab;
+                let ctx = egui::Context::default();
+                configure(&ctx, dark);
+                let [w, h] = app.size();
+                let mut renderer = EguiSoftwareRender::new(ColorFieldOrder::Rgba);
+                let mut pixels = vec![[0u8; 4]; (w * h) as usize];
+                for _ in 0..3 {
+                    let out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(rect(0., 0., w, h)),
+                            ..Default::default()
+                        },
+                        |ui| app.draw(ui),
+                    );
+                    let primitives = ctx.tessellate(out.shapes, out.pixels_per_point);
+                    pixels.fill([0; 4]);
+                    renderer.render(
+                        &mut BufferMutRef::new(&mut pixels, w as _, h as _),
+                        &primitives,
+                        &out.textures_delta,
+                        out.pixels_per_point,
+                    );
+                }
+                let name = format!("{}-{tab}-{w}x{h}.rgba", if dark { "dark" } else { "light" });
+                std::fs::write(dir.join(name), pixels.concat()).unwrap();
+            }
+        }
+    }
     fn frame(ctx: &egui::Context, app: &mut Launcher, events: Vec<egui::Event>) {
+        let [w, h] = app.size();
         let input = egui::RawInput {
-            screen_rect: Some(rect(0., 0., WIDTH, app.height())),
+            screen_rect: Some(rect(0., 0., w, h)),
             events,
             ..Default::default()
         };
@@ -1210,6 +1521,20 @@ mod tests {
         }
         frame(ctx, app, vec![]);
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn host_device_rows_select_on_click() {
+        let ctx = egui::Context::default();
+        configure(&ctx, false);
+        let mut app = sample();
+        app.host = host::HostSettings::sample();
+        app.page = Page::Settings;
+        app.settings_tab = SETTINGS_TABS.len() + 1;
+        frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, 300., 233.);
+        assert_eq!(app.host.selected_device(), Some("dev-0"));
+    }
+
     #[test]
     fn approval_requires_its_own_click() {
         let ctx = egui::Context::default();
@@ -1283,7 +1608,8 @@ mod tests {
         click(&ctx, &mut app, 543., 411.);
         click(&ctx, &mut app, 75., 333.);
         assert!(app.page == Page::Settings);
-        click(&ctx, &mut app, 597., 325.);
+        // Display: VSync is the fifth row.
+        click(&ctx, &mut app, 837., 384.);
         assert!(app.stream.vsync);
     }
 }

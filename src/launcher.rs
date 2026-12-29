@@ -548,7 +548,9 @@ struct Launcher {
     power: Option<std::sync::mpsc::Receiver<String>>,
     sleep_armed: Option<(String, std::time::Instant)>,
     focus: bool,
-    last_height: f32,
+    last_size: [f32; 2],
+    #[cfg(target_os = "linux")]
+    host: view::host::HostSettings,
 }
 impl Launcher {
     fn new(profiles: Vec<Profile>) -> Self {
@@ -605,7 +607,9 @@ impl Launcher {
             power: None,
             sleep_armed: None,
             focus: false,
-            last_height: 0.0,
+            last_size: [0.0; 2],
+            #[cfg(target_os = "linux")]
+            host: view::host::HostSettings::new(),
         }
     }
     fn poll(&mut self) -> Result<()> {
@@ -1207,7 +1211,14 @@ impl Drop for Launcher {
     }
 }
 pub fn run() -> Result<()> {
-    view::run(Launcher::new(crate::profiles::load()?))
+    view::run(Launcher::new(crate::profiles::load()?), "Teleport")
+}
+/// The launcher opened at Settings → Host (`teleport host-manager`).
+#[cfg(target_os = "linux")]
+pub fn run_host_settings() -> Result<()> {
+    let mut launcher = Launcher::new(crate::profiles::load()?);
+    launcher.open_host_settings();
+    view::run(launcher, "Teleport Host Settings")
 }
 fn append_code(code: &mut String, text: &str) {
     // Do not silently convert arbitrary clipboard text into a valid code.

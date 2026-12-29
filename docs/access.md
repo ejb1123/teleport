@@ -17,15 +17,17 @@ security audit.
 ## Configure the host
 
 Start a persistent host (`--identity-dir`) or use the existing NixOS user service.
-On Linux, choose **Host settings** in the native launcher, or run:
+On Linux, choose **Host settings** in the native launcher (it opens
+**Settings** at the host sections), or run:
 
 ```sh
 teleport host-manager
 ```
 
-Under **Teleport account**, enter a username and passphrase, confirm the
-passphrase and choose **Save account**.
-The settings window also manages Quick Support, guest requests and enrolled devices.
+Under **Account**, enter a username and passphrase, confirm the
+passphrase and choose **Create account**.
+The other host sections manage trusted devices, Quick Support, sessions and
+guest requests, and security-key sign-in.
 Service start/stop controls target
 `teleport-desktop.service`; they do not install that service or edit NixOS config.
 The default identity directory is `$HOME/.local/state/teleport/host`.

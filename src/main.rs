@@ -369,8 +369,10 @@ fn main() -> Result<()> {
     // Winit prefers Wayland even when the advertised socket has gone away.
     // Keep the X11 fallback for the launcher in a stale Wayland session.
     #[cfg(target_os = "linux")]
-    if matches!(&cli.command, None | Some(Command::Launcher))
-        && std::env::var_os("DISPLAY").is_some()
+    if matches!(
+        &cli.command,
+        None | Some(Command::Launcher | Command::HostManager)
+    ) && std::env::var_os("DISPLAY").is_some()
         && std::env::var_os("WAYLAND_SOCKET").is_none()
         && let Some(name) = std::env::var_os("WAYLAND_DISPLAY")
         && !std::env::var_os("XDG_RUNTIME_DIR")
@@ -435,11 +437,18 @@ fn run(command: Option<Command>) -> Result<()> {
     // The launcher and key diagnostics do not need media plugin discovery.
     // SDL is still linked: its load-time library selection is isolated by the
     // Linux package wrapper before this process starts.
+    // The launcher windows (including host settings) need no media.
+    #[cfg(target_os = "linux")]
+    let settings_only = matches!(&cli.command, Some(Command::HostManager));
+    #[cfg(not(target_os = "linux"))]
+    let settings_only = false;
     #[cfg(not(windows))]
-    if !matches!(
-        &cli.command,
-        None | Some(Command::Launcher | Command::SecurityKey { .. })
-    ) {
+    if !settings_only
+        && !matches!(
+            &cli.command,
+            None | Some(Command::Launcher | Command::SecurityKey { .. })
+        )
+    {
         gstreamer::init()?;
     }
     let runtime = tokio::runtime::Runtime::new()?;
