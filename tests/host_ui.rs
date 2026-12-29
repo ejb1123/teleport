@@ -249,8 +249,12 @@ fn host_settings_configure_account_support_devices_and_mfa() {
     section(&mut click, DEVICES);
     // Select the device row, then revoke (two clicks: confirmation).
     until(|| !painted_pixel(&connection, window, 560, 233, SELECTED));
-    click(300, 233);
-    until(|| painted_pixel(&connection, window, 560, 233, SELECTED));
+    // The window polls the host: the row may appear a moment after the
+    // device does, so click until it is there to take the click.
+    until(|| {
+        click(300, 233);
+        painted_pixel(&connection, window, 560, 233, SELECTED)
+    });
     // With one device, the buttons sit right under its row.
     click(300, 290);
     assert_eq!(
