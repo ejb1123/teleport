@@ -188,13 +188,15 @@ let
       && lib.elem "--clipboard-files" daemonConfig.extra_args
     ))
     (expect "system mode refuses a managed option in extraArgs" (
-      lib.any (has "must not repeat an option") (failed (evaluate {
-        mode = "system";
-        extraArgs = [
-          "--audio-source"
-          "x"
-        ];
-      }))
+      lib.any (has "must not repeat an option") (
+        failed (evaluate {
+          mode = "system";
+          extraArgs = [
+            "--audio-source"
+            "x"
+          ];
+        })
+      )
     ))
     (expect "user mode has no daemon" (!(plain.systemd.services ? teleportd)))
   ];
