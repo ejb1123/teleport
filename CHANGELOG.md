@@ -1,6 +1,6 @@
 # Teleport release notes
 
-## Unreleased
+## 0.10.0
 
 - One **Settings** window: stream settings and, on Linux hosts, this computer's host settings (account, trusted devices, Quick Support, sessions and sign-in security) share a sidebar. **Host settings** and `teleport host-manager` open it at the host sections.
 - Settings text fields, selected items and dropdowns use readable colours in light and dark themes.
