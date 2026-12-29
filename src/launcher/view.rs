@@ -1455,7 +1455,10 @@ mod tests {
     #[ignore = "writes images for manual review"]
     fn dump_settings() {
         use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
-        let dir = std::path::PathBuf::from(std::env::var("TELEPORT_UI_DUMP").unwrap());
+        // CI runs ignored tests too; without a place to write, do nothing.
+        let Some(dir) = std::env::var_os("TELEPORT_UI_DUMP").map(std::path::PathBuf::from) else {
+            return;
+        };
         let count: usize = sections().iter().map(|(_, e)| e.len()).sum();
         for dark in [false, true] {
             for tab in 0..count {
