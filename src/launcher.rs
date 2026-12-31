@@ -1,10 +1,10 @@
 //! Native connection manager. Streaming runs in a separate process.
 pub(crate) mod remap;
+mod sessions;
 mod view;
 use crate::profiles::Profile;
 use anyhow::{Context, Result};
 use std::{
-    io::{BufRead, BufReader},
     path::PathBuf,
     process::{Child, Command, Stdio},
     time::Duration,
@@ -508,9 +508,10 @@ struct Launcher {
     status: String,
     worker: Option<WorkerReceiver>,
     approval: Option<Approval>,
+    /// A single-use sign-in waiting for its session to start; the session
+    /// then owns it.
     ephemeral: Option<tempfile::TempDir>,
-    child: Option<Child>,
-    progress: Option<std::sync::mpsc::Receiver<String>>,
+    sessions: sessions::Sessions,
     connect_requested: bool,
     auth_requested: bool,
     stream: StreamPreferences,
@@ -568,8 +569,7 @@ impl Launcher {
             worker: None,
             approval: None,
             ephemeral: None,
-            child: None,
-            progress: None,
+            sessions: sessions::Sessions::default(),
             connect_requested: false,
             auth_requested: false,
             stream: StreamPreferences::default(),
@@ -718,11 +718,6 @@ impl Launcher {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        if let Some(receiver) = &self.progress {
-            while let Ok(message) = receiver.try_recv() {
-                self.status = message;
-            }
-        }
         if let Some(receiver) = &self.power {
             loop {
                 match receiver.try_recv() {
@@ -735,27 +730,17 @@ impl Launcher {
                 }
             }
         }
-        if let Some(process) = self.child.as_mut()
-            && let Some(exit) = process.try_wait()?
-        {
-            self.child = None;
-            self.progress = None;
+        let (progress, ended) = self.sessions.poll()?;
+        for update in progress {
+            self.status = self.session_message(&update.address, &update.label, &update.message);
+        }
+        if !ended.is_empty() {
             // The session may have saved the host's wake info (G23).
             if let Ok(loaded) = crate::profiles::load() {
                 self.profiles = loaded;
-                if self.ephemeral.is_none() {
-                    self.selected = self
-                        .profiles
-                        .iter()
-                        .find(|p| {
-                            self.selected
-                                .as_ref()
-                                .is_some_and(|s| s.address == p.address)
-                        })
-                        .cloned();
-                }
             }
-            if self.ephemeral.take().is_some() {
+            // A sign-in waiting for its session keeps its session profile.
+            if self.ephemeral.is_none() {
                 self.selected = self
                     .profiles
                     .iter()
@@ -766,13 +751,18 @@ impl Launcher {
                     })
                     .cloned();
             }
-            self.agent_consent.clear();
-            if exit.success() {
-                self.status = "Disconnected. Your desktop is saved for next time.".into();
+        }
+        for end in ended {
+            self.forget_agent_consent(&end.address);
+            let message = if end.success {
+                "Disconnected. Your desktop is saved for next time."
             } else {
-                self.page = Page::Auth;
-                self.status = "Connection failed. Check the network, or sign in again. Saved identity remains pinned.".into();
-            }
+                if self.is_selected(&end.address) {
+                    self.page = Page::Auth;
+                }
+                "Connection failed. Check the network, or sign in again. Saved identity remains pinned."
+            };
+            self.status = self.session_message(&end.address, &end.label, message);
         }
         Ok(())
     }
@@ -780,7 +770,7 @@ impl Launcher {
         if self.auth_requested
             && self.worker.is_none()
             && self.approval.is_none()
-            && self.child.is_none()
+            && !self.selected_running()
         {
             self.auth_requested = false;
             if let Some(profile) = self.selected.clone() {
@@ -865,13 +855,17 @@ impl Launcher {
                 }
             }
         }
-        if self.connect_requested
-            && self.worker.is_none()
-            && self.approval.is_none()
-            && self.child.is_none()
-        {
+        if self.connect_requested && self.worker.is_none() && self.approval.is_none() {
             self.connect_requested = false;
-            if let Some(profile) = self.selected.as_ref() {
+            if let Some(profile) = self.selected.as_ref()
+                && self.sessions.contains(&profile.address)
+            {
+                // One session per desktop: its window is already open.
+                self.status = format!(
+                    "{} already has a session. Disconnect it to start another.",
+                    profile.label()
+                );
+            } else if let Some(profile) = self.selected.as_ref() {
                 if let Some(credential) = &profile.pairing_file {
                     let result: Result<Child> = (|| {
                         profile
@@ -959,36 +953,26 @@ impl Launcher {
                         command.stdin(Stdio::null()).stdout(Stdio::piped());
                         Ok(command.spawn()?)
                     })();
+                    // The session owns its single-use sign-in from here on.
+                    let ephemeral = self.ephemeral.take();
+                    let single_use = ephemeral.is_some();
+                    let result = result.and_then(|process| {
+                        self.sessions
+                            .start(&profile.address, profile.label(), process, ephemeral)
+                    });
                     match result {
-                        Ok(mut process) => {
-                            let output = process.stdout.take().context("missing client output")?;
-                            let (sender, receiver) = std::sync::mpsc::sync_channel(16);
-                            std::thread::spawn(move || {
-                                for line in BufReader::new(output).lines().map_while(Result::ok) {
-                                    println!("{line}");
-                                    if line.contains("desktop connected") {
-                                        let relayed = line.contains("path=relay")
-                                            || line.contains("path=\"relay\"");
-                                        let _ = sender.try_send(
-                                            if relayed {
-                                                "Connected through the relay (end-to-end encrypted). Your native desktop is ready."
-                                            } else {
-                                                "Connected. Your native desktop is ready."
-                                            }
-                                            .to_owned(),
-                                        );
-                                    }
-                                }
-                            });
-                            self.progress = Some(receiver);
-                            self.child = Some(process);
+                        Ok(()) => {
                             self.page = Page::Home;
-                            self.status = "Connecting with the saved host identity...".into();
+                            self.status = self
+                                .sessions
+                                .status(&profile.address)
+                                .unwrap_or_default()
+                                .to_owned();
                         }
                         Err(error) => {
                             // Never retry a one-time ticket or fall back to
                             // the desktop's previously remembered credential.
-                            if self.ephemeral.take().is_some() {
+                            if single_use {
                                 self.selected = self
                                     .profiles
                                     .iter()
@@ -1099,29 +1083,43 @@ impl Launcher {
             self.focus = true;
         }
     }
-    fn disconnect(&mut self) {
-        if let Some(mut process) = self.child.take() {
-            let _ = process.kill();
-            let _ = process.wait();
-            self.progress = None;
-            if self.ephemeral.take().is_some() {
-                self.selected = self
-                    .profiles
-                    .iter()
-                    .find(|p| {
-                        self.selected
-                            .as_ref()
-                            .is_some_and(|s| s.address == p.address)
-                    })
-                    .cloned();
+    /// End the desktop's session, if it has one.
+    fn disconnect(&mut self, address: &str) {
+        if let Some(end) = self.sessions.stop(address) {
+            if end.single_use && self.is_selected(address) {
+                self.selected = self.profiles.iter().find(|p| p.address == address).cloned();
             }
+            self.forget_agent_consent(address);
+            self.status = self.session_message(address, &end.label, "Disconnected.");
+        }
+    }
+    fn is_selected(&self, address: &str) -> bool {
+        self.selected.as_ref().is_some_and(|p| p.address == address)
+    }
+    /// Whether the selected desktop has a session (connecting or connected).
+    fn selected_running(&self) -> bool {
+        self.selected
+            .as_ref()
+            .is_some_and(|p| self.sessions.contains(&p.address))
+    }
+    /// SSH-agent consent is never carried into another session of the desktop.
+    fn forget_agent_consent(&mut self, address: &str) {
+        if self.agent_consent.address == address {
             self.agent_consent.clear();
-            self.status = "Disconnected.".into();
+        }
+    }
+    /// A session's status line, named after its desktop unless it is the
+    /// selected one.
+    fn session_message(&self, address: &str, label: &str, message: &str) -> String {
+        if self.is_selected(address) {
+            message.to_owned()
+        } else {
+            format!("{label}: {message}")
         }
     }
     fn power(&mut self, suspend: bool) {
         if self.power.is_none()
-            && self.child.is_none()
+            && !self.selected_running()
             && let Some(profile) = self.selected.clone()
             && let Some(wake) = profile.wake.clone()
         {
@@ -1205,9 +1203,9 @@ impl Launcher {
 
 impl Drop for Launcher {
     fn drop(&mut self) {
-        if self.ephemeral.is_some() {
-            self.disconnect();
-        }
+        // A single-use sign-in lives only as long as the launcher, so its
+        // session ends here; remembered desktops keep running.
+        self.sessions.stop_single_use();
     }
 }
 pub fn run() -> Result<()> {
@@ -1525,5 +1523,73 @@ mod tests {
         assert!(code.is_empty());
         super::append_code(&mut code, "1234567");
         assert!(code.is_empty());
+    }
+
+    /// Sessions are kept per desktop: a second desktop does not disturb the
+    /// first, a desktop is never connected twice, Disconnect ends only its
+    /// own desktop, and closing the launcher ends only single-use sessions.
+    #[cfg(unix)]
+    #[test]
+    fn sessions_are_kept_per_desktop() -> anyhow::Result<()> {
+        use std::process::{Command, Stdio};
+        let profile = |name: &str, address: &str| crate::profiles::Profile {
+            name: name.into(),
+            address: address.into(),
+            pairing_file: None,
+            fingerprint: None,
+            relay: None,
+            wake: None,
+        };
+        let client = || {
+            Command::new("sh")
+                .args(["-c", "sleep 30"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .spawn()
+        };
+        let mut launcher = super::Launcher::new(vec![
+            profile("Studio", "studio:4443"),
+            profile("Laptop", "laptop:4443"),
+        ]);
+        let ticket = tempfile::tempdir()?;
+        let ticket_path = ticket.path().to_owned();
+        launcher
+            .sessions
+            .start("studio:4443", "Studio", client()?, Some(ticket))?;
+        launcher
+            .sessions
+            .start("laptop:4443", "Laptop", client()?, None)?;
+
+        // Laptop is selected (the last saved desktop): connecting it again
+        // starts nothing.
+        assert!(launcher.selected_running());
+        launcher.connect_requested = true;
+        launcher.submit()?;
+        assert!(!launcher.connect_requested);
+        assert_eq!(launcher.sessions.len(), 2);
+        assert!(launcher.status.contains("already has a session"));
+
+        // Ending Studio's session leaves Laptop's running, and its status
+        // names the desktop because Studio is not the selected one.
+        launcher.disconnect("studio:4443");
+        assert!(!launcher.sessions.contains("studio:4443"));
+        assert!(launcher.sessions.contains("laptop:4443"));
+        assert_eq!(launcher.status, "Studio: Disconnected.");
+        assert!(!ticket_path.exists());
+
+        // Closing the launcher keeps a remembered desktop's session running
+        // (its window stays open); a single-use one would end.
+        let ticket = tempfile::tempdir()?;
+        let ticket_path = ticket.path().to_owned();
+        launcher
+            .sessions
+            .start("studio:4443", "Studio", client()?, Some(ticket))?;
+        launcher.sessions.stop_single_use();
+        assert!(!ticket_path.exists());
+        assert!(launcher.sessions.contains("laptop:4443"));
+        launcher.disconnect("laptop:4443");
+        assert_eq!(launcher.status, "Disconnected.");
+        assert!(launcher.sessions.is_empty());
+        Ok(())
     }
 }

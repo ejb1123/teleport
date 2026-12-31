@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **The launcher connects to several desktops at once.** Each saved desktop has its own session: connect another while one is open, and each row shows **Connecting** or **In use** with its own **Disconnect**. Connecting a desktop that already has a session starts nothing. Closing the launcher still ends only one-session sign-ins.
 - **macOS: a host service (new; its installer and password dialog are untested).** `sudo teleport daemon install` sets up a launchd daemon and a session agent that run the Mac host for members of the `teleport` group; `teleport host-admin service` and `config` start, stop and configure it after macOS's administrator dialog. The Mac host itself is still the preview host. See docs/system-service.md, "On macOS".
 
 ## 0.11.0

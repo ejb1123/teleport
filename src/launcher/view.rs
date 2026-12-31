@@ -293,7 +293,7 @@ impl App for Desktop {
         let old = (
             app.page,
             app.approval.is_some(),
-            app.child.is_some(),
+            app.sessions.len(),
             app.worker.is_some(),
         );
         if let Err(err) = app.poll() {
@@ -307,7 +307,7 @@ impl App for Desktop {
             != (
                 app.page,
                 app.approval.is_some(),
-                app.child.is_some(),
+                app.sessions.len(),
                 app.worker.is_some(),
             )
         {
@@ -315,7 +315,7 @@ impl App for Desktop {
         }
         let interval = if app.worker.is_some() || app.power.is_some() || app.host_shown() {
             Some(Duration::from_millis(100))
-        } else if app.child.is_some() {
+        } else if !app.sessions.is_empty() {
             Some(Duration::from_millis(500))
         } else if app.profiles.iter().any(presence_shown) || app.agent_consent.pending.is_some() {
             Some(Duration::from_secs(1))
@@ -482,15 +482,13 @@ impl Launcher {
         let foot = ui.max_rect().bottom() - FOOT;
         let ink = ui.visuals().text_color();
         let dim = muted(ui);
-        let idle = self.child.is_none();
         text(ui, 23., 28., "Teleport", 19., ink);
-        if idle
-            && ui
-                .place(
-                    rect(w - 156., 10., 140., 36.),
-                    Button::new("+  Add desktop").frame(false),
-                )
-                .clicked()
+        if ui
+            .place(
+                rect(w - 156., 10., 140., 36.),
+                Button::new("+  Add desktop").frame(false),
+            )
+            .clicked()
         {
             self.agent_consent.clear();
             self.name.clear();
@@ -526,7 +524,9 @@ impl Launcher {
                             .selected
                             .as_ref()
                             .is_some_and(|p| p.address == profile.address);
-                        let running = selected && !idle;
+                        // Each desktop may have its own session.
+                        let connected = self.sessions.connected(&profile.address);
+                        let running = connected.is_some();
                         let state = if running {
                             State::Online
                         } else {
@@ -590,7 +590,11 @@ impl Launcher {
                                 ui,
                                 dot.x + 11.,
                                 y,
-                                if running { "In use" } else { state.label() },
+                                match connected {
+                                    Some(true) => "In use",
+                                    Some(false) => "Connecting",
+                                    None => state.label(),
+                                },
                                 14.,
                                 dim,
                             );
@@ -603,18 +607,17 @@ impl Launcher {
                             "Connect"
                         };
                         let mut command = None;
-                        if (idle || running)
-                            && button(
-                                ui,
-                                rect(right - 149., y - 18., 105., 36.),
-                                action,
-                                idle && !wake,
-                            )
-                            .clicked()
+                        if button(
+                            ui,
+                            rect(right - 149., y - 18., 105., 36.),
+                            action,
+                            !running && !wake,
+                        )
+                        .clicked()
                         {
                             command = Some(action);
                         }
-                        if idle {
+                        if !running {
                             let dots = ui.place(
                                 rect(right - 38., y - 18., 38., 36.),
                                 Button::new("•••").frame(false),
@@ -643,8 +646,15 @@ impl Launcher {
                                 });
                         }
                         if running && command.is_some() {
-                            self.disconnect();
-                        } else if idle && (active || command.is_some()) {
+                            let address = profile.address.clone();
+                            self.disconnect(&address);
+                        } else if running && active {
+                            // Select it, so Disconnect and Enter act on it.
+                            self.choose(index);
+                            let address = &self.profiles[index].address;
+                            self.status =
+                                self.sessions.status(address).unwrap_or_default().to_owned();
+                        } else if active || command.is_some() {
                             self.choose(index);
                             match command {
                                 Some("Connect") => self.connect_requested = true,
@@ -676,13 +686,12 @@ impl Launcher {
             },
         );
         line(ui, foot, 0.);
-        if idle
-            && ui
-                .place(
-                    rect(12., foot + 12., 158., 38.),
-                    Button::new("⚙  Stream settings").frame(false),
-                )
-                .clicked()
+        if ui
+            .place(
+                rect(12., foot + 12., 158., 38.),
+                Button::new("⚙  Stream settings").frame(false),
+            )
+            .clicked()
         {
             self.page = Page::Settings;
             self.status.clear();
@@ -723,8 +732,7 @@ impl Launcher {
             )
             .on_hover_text(label);
         }
-        if idle
-            && self.page == Page::Home
+        if self.page == Page::Home
             && !egui::Popup::is_any_open(ui.ctx())
             && ui.input(|i| i.key_pressed(egui::Key::Enter))
             && self.selected.is_some()
