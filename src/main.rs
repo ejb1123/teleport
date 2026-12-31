@@ -10,7 +10,7 @@ mod client;
 mod clipboard;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod congestion;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod daemon;
 #[cfg(any(windows, target_os = "macos", all(test, target_os = "linux")))]
 mod direct_host;
@@ -214,12 +214,15 @@ enum Command {
     /// Manage the local host from its desktop or an authenticated SSH session.
     #[cfg(target_os = "linux")]
     HostAdmin(host_admin::Options),
+    /// Start, stop and configure this Mac's host service.
+    #[cfg(target_os = "macos")]
+    HostAdmin(daemon::AdminOptions),
     /// The always-on system service: admin access, configuration and whether
-    /// the host accepts connections (docs/design/system-daemon.md).
-    #[cfg(target_os = "linux")]
+    /// the host accepts connections (docs/system-service.md).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Daemon(daemon::Options),
     /// Run the host in this desktop session as the system service directs.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Agent(daemon::AgentOptions),
     /// Share a Linux desktop (or a synthetic test screen).
     #[cfg(target_os = "linux")]
@@ -452,7 +455,13 @@ fn run(command: Option<Command>) -> Result<()> {
         &cli.command,
         Some(Command::HostManager | Command::Daemon(_) | Command::Agent(_))
     );
-    #[cfg(not(target_os = "linux"))]
+    // The host service's own commands need none either.
+    #[cfg(target_os = "macos")]
+    let settings_only = matches!(
+        &cli.command,
+        Some(Command::Daemon(_) | Command::Agent(_) | Command::HostAdmin(_))
+    );
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let settings_only = false;
     #[cfg(not(windows))]
     if !settings_only
@@ -575,10 +584,12 @@ fn run(command: Option<Command>) -> Result<()> {
         Some(Command::Host(options)) => runtime.block_on(direct_host::run(options)),
         #[cfg(target_os = "linux")]
         Some(Command::HostManager) => host_ui::run(),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Some(Command::Daemon(options)) => runtime.block_on(daemon::run(options)),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Some(Command::Agent(options)) => runtime.block_on(daemon::agent(options)),
+        #[cfg(target_os = "macos")]
+        Some(Command::HostAdmin(options)) => daemon::admin_command(options),
         // Handled before media initialisation.
         #[cfg(target_os = "linux")]
         Some(

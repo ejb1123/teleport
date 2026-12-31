@@ -252,33 +252,10 @@ fn send(identity_dir: &Option<PathBuf>, request: &Request) -> Result<Response> {
 
 /// `service` and `config`: the system service's own requests.
 fn daemon_command(command: &AdminCommand) -> Result<Option<crate::daemon::Call>> {
-    use crate::daemon::Call;
     Ok(Some(match command {
-        AdminCommand::Service { action } => match action.as_str() {
-            "start" => Call::SetAccepting(true),
-            "stop" => Call::SetAccepting(false),
-            _ => Call::State,
-        },
-        AdminCommand::Config { key: None, .. } => Call::State,
-        AdminCommand::Config {
-            key: Some(key),
-            value,
-            reset,
-        } => {
-            ensure!(
-                *reset || value.is_some(),
-                "give a value, or --reset to return to the system's value"
-            );
-            Call::SetConfig {
-                key: key.clone(),
-                // Numbers and true/false as such; everything else is text.
-                value: value.as_ref().map(|text| {
-                    serde_json::from_str::<serde_json::Value>(text)
-                        .ok()
-                        .filter(|v| v.is_boolean() || v.is_u64())
-                        .unwrap_or_else(|| text.clone().into())
-                }),
-            }
+        AdminCommand::Service { action } => crate::daemon::service_call(action),
+        AdminCommand::Config { key, value, reset } => {
+            crate::daemon::config_call(key.as_deref(), value.as_deref(), *reset)?
         }
         _ => return Ok(None),
     }))

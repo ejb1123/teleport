@@ -76,7 +76,10 @@ Non-goals, for later:
 - creating a new virtual desktop for a user who is not logged in
   (NoMachine "virtual desktops"; see [virtual-display](../virtual-display.md));
 - several simultaneous desktops of different users;
-- Windows and macOS daemons (their direct hosts stay as they are).
+- a Windows daemon. (A macOS daemon was a non-goal of this design and was
+  added after phase 1 in a reduced form: the same daemon and agent around
+  the Mac's direct host, authorized by Authorization Services and run by
+  launchd; see [the host service](../system-service.md), "On macOS".)
 
 ## 3. Architecture
 
