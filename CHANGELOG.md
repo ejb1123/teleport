@@ -6,6 +6,7 @@
 - macOS: when the service is installed but there is no account yet, the home screen shows **Finish setting up sharing for this Mac**, which opens the Account section. **✕** puts it away for good.
 - macOS: without a Teleport account, the agent no longer starts the host only to have it exit ("no Teleport account configured") and restart it every 10 seconds, filling `~/Library/Logs/Teleport/agent.log`. It logs one line, checks again every 5 seconds, and starts the host once the account exists. `teleport host-admin service status` shows `"needs_setup": true` and says how to set it up.
 - macOS: `teleport daemon install` and the Homebrew caveats point to the app for the account and listen address instead of the two commands.
+- **macOS hosts: privacy mode (black screen while connected).** With `teleport host --privacy-mode request` (or the host service's **Privacy mode** setting, `teleport host-admin config privacy_mode request`), a viewer connecting with **Host screen: private** (`--privacy`) turns the Mac's displays black for the session while the stream keeps showing the desktop; `always` does it for every session. The displays come back when the session ends, and also when the host is stopped, crashes or hangs: a helper process holds the blanking and macOS undoes it when that helper exits. Clients now say in the session when a host does not allow privacy mode, instead of only logging it. See docs/virtual-display.md, "macOS".
 
 ## 0.12.0
 
