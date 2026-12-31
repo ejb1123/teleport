@@ -23,8 +23,8 @@ pub use dependency::Missing;
 pub use dependency::missing as missing_dependency;
 #[cfg(target_os = "macos")]
 pub use platform::{
-    AdminOptions, ServiceCommand, admin_command, default_identity, install_from_app,
-    service_command,
+    AdminOptions, LaunchdJobs, ServiceCommand, admin_command, default_identity, install_from_app,
+    job_program, launchd_jobs, service_command,
 };
 use platform::{KEYS, Request};
 use serde::{Deserialize, Serialize};
@@ -186,6 +186,10 @@ pub struct State {
     /// Changes with every change of this state (`Call::WaitChange`).
     #[serde(default)]
     pub generation: u64,
+    /// The daemon's Teleport version. Daemons of 0.12 and earlier leave it
+    /// out: the app then knows the service is older than itself.
+    #[serde(default)]
+    pub version: Option<String>,
     /// Whether local changes to settings are allowed at all.
     pub local_overrides: bool,
     pub settings: Vec<Setting>,
@@ -490,6 +494,7 @@ impl Daemon {
             host_failed: self.agent.as_ref().is_some_and(|a| a.failed),
             host_missing: self.agent.as_ref().and_then(|a| a.missing),
             generation: *self.changes.borrow(),
+            version: Some(env!("CARGO_PKG_VERSION").into()),
             local_overrides: self.config.local_overrides(),
             settings: self.config.settings(),
         }
@@ -1623,11 +1628,18 @@ mod agent_tests {
             }
         ));
         let mut json = serde_json::to_value(&state).unwrap();
-        for key in ["needs_setup", "host_failed", "host_missing", "generation"] {
+        for key in [
+            "needs_setup",
+            "host_failed",
+            "host_missing",
+            "generation",
+            "version",
+        ] {
             json.as_object_mut().unwrap().remove(key);
         }
         let old: State = serde_json::from_value(json).unwrap();
-        assert!(!old.needs_setup && old.generation == 0);
+        assert!(!old.needs_setup && old.generation == 0 && old.version.is_none());
+        assert_eq!(state.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
         daemon.lock().await.agent = None;
         assert!(!daemon.lock().await.state().needs_setup);
     }

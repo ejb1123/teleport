@@ -74,6 +74,140 @@ pub(in crate::launcher) fn account_values(
     ))
 }
 
+/// This copy of Teleport, which the service should run.
+#[derive(Clone, Debug)]
+pub(in crate::launcher) struct App {
+    /// Its program, as the installer would write it into the jobs.
+    pub executable: String,
+    /// Its version: this launcher's, or the newer one that replaced it on
+    /// disk while it runs (`follow_app`).
+    pub version: String,
+}
+
+impl App {
+    fn this() -> Self {
+        Self {
+            executable: crate::self_exe()
+                .ok()
+                .and_then(|path| std::fs::canonicalize(path).ok())
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
+            version: env!("CARGO_PKG_VERSION").into(),
+        }
+    }
+}
+
+/// The sharing service compared with this app.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::launcher) enum Health {
+    /// Its launchd jobs are not there: Install.
+    NotInstalled,
+    /// It runs this app's program and version.
+    Current,
+    /// `daemon install` again fixes it; why.
+    Update(String),
+}
+
+/// Compare the service (its launchd jobs, and its state when it answers)
+/// with this app.
+pub(in crate::launcher) fn health(
+    jobs: &crate::daemon::LaunchdJobs,
+    state: Option<&State>,
+    app: &App,
+) -> Health {
+    let Some(daemon) = &jobs.daemon else {
+        return Health::NotInstalled;
+    };
+    // A copy in a home folder cannot be the service's (the installer
+    // refuses it): no point asking to switch to it.
+    if !app.executable.is_empty() && !app.executable.starts_with("/Users/") {
+        for plist in [Some(daemon), jobs.agent.as_ref()] {
+            let program = plist.and_then(|plist| crate::daemon::job_program(plist));
+            if program.as_deref() != Some(app.executable.as_str()) {
+                return Health::Update(match program {
+                    Some(program) => {
+                        format!("The sharing service runs another copy of Teleport ({program}).")
+                    }
+                    None => "Part of the sharing service is missing.".into(),
+                });
+            }
+        }
+    }
+    let Some(state) = state else {
+        return Health::Update("The sharing service is installed but not running.".into());
+    };
+    match &state.version {
+        None => Health::Update(format!(
+            "The sharing service is from Teleport 0.12 or earlier; this is {}.",
+            app.version
+        )),
+        Some(version) if *version != app.version => Health::Update(format!(
+            "The sharing service is Teleport {version}; this is {}.",
+            app.version
+        )),
+        Some(_) => Health::Current,
+    }
+}
+
+/// The version `teleport --version` prints ("teleport 0.13.0").
+fn version_of(executable: &Path) -> Option<String> {
+    let output = std::process::Command::new(executable)
+        .arg("--version")
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let version = text.split_whitespace().last()?;
+    (output.status.success() && version.starts_with(|c: char| c.is_ascii_digit()))
+        .then(|| version.to_owned())
+}
+
+/// Which file a path is now (replaced: another).
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// Follow this app's program on disk: an upgrade (Homebrew moves the old
+/// bundle out of its folder and the new one in) replaces it while the
+/// launcher runs. Watches the folder holding the bundle and the bundle's
+/// `Contents/MacOS`; on a change to another file, asks it its version.
+fn follow_app(executable: PathBuf, send: impl Fn(Event) -> bool + Send + Sync + 'static) {
+    let (Some(programs), Some(folder)) = (
+        executable.parent().map(Path::to_owned),
+        executable.ancestors().nth(4).map(Path::to_owned),
+    ) else {
+        return;
+    };
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(file_id(&executable)));
+    let send = std::sync::Arc::new(send);
+    for directory in [programs, folder] {
+        // Armed here, before this returns: no change after it is missed.
+        let Ok(mut watch) = crate::path_watch::PathWatch::new(&directory) else {
+            continue;
+        };
+        let (seen, send, executable) = (seen.clone(), send.clone(), executable.clone());
+        std::thread::spawn(move || {
+            while watch.wait().is_ok() {
+                let now = file_id(&executable);
+                let changed = {
+                    let mut seen = seen.lock().unwrap_or_else(|p| p.into_inner());
+                    let changed = now.is_some() && now != *seen;
+                    if now.is_some() {
+                        *seen = now;
+                    }
+                    changed
+                };
+                if changed
+                    && let Some(version) = version_of(&executable)
+                    && !send(Event::App { version })
+                {
+                    return;
+                }
+            }
+        });
+    }
+}
+
 enum Job {
     Account {
         username: String,
@@ -84,7 +218,10 @@ enum Job {
         value: Option<serde_json::Value>,
     },
     Service(bool),
-    Install,
+    /// `daemon install`; `update`: it was there, older or elsewhere.
+    Install {
+        update: bool,
+    },
 }
 
 /// What the launcher learns, from a finished job or a watch.
@@ -93,7 +230,10 @@ enum Event {
     Daemon {
         installed: bool,
         state: Option<State>,
+        jobs: crate::daemon::LaunchdJobs,
     },
+    /// This app's program was replaced on disk by this version.
+    App { version: String },
     /// This Mac's account and fingerprint.
     Account {
         account: Result<Option<String>, String>,
@@ -129,6 +269,7 @@ fn follow_daemon(send: impl Fn(Event) -> bool) {
             if !send(Event::Daemon {
                 installed: directory.is_some(),
                 state: state.clone(),
+                jobs: crate::daemon::launchd_jobs(),
             }) {
                 return;
             }
@@ -223,9 +364,13 @@ fn run(identity: &Path, job: Job) -> Event {
                     "Sharing is off.".into()
                 }
             }),
-        Job::Install => {
-            crate::daemon::install_from_app().map(|()| "The sharing service is installed.".into())
-        }
+        Job::Install { update } => crate::daemon::install_from_app().map(|_| {
+            if update {
+                "Updated. Waiting for the sharing service to start…".into()
+            } else {
+                "The sharing service is installed.".into()
+            }
+        }),
     };
     Event::Done {
         result: result.map_err(|e| format!("{e:#}")),
@@ -259,6 +404,12 @@ pub(in crate::launcher) struct MacHost {
     edits: std::collections::BTreeMap<String, String>,
     /// The home screen's reminder was put away.
     dismissed: bool,
+    /// The service's launchd jobs as installed.
+    jobs: crate::daemon::LaunchdJobs,
+    /// This app, which the service should run.
+    app: App,
+    /// An update ran: say so when the service answers as this app.
+    updating: bool,
 }
 
 impl MacHost {
@@ -285,6 +436,9 @@ impl MacHost {
             pending: false,
             go_to: None,
             edits: Default::default(),
+            jobs: Default::default(),
+            app: App::this(),
+            updating: false,
         };
         host.dismissed = host.dismissed_file().is_some_and(|file| file.exists());
         host
@@ -341,6 +495,9 @@ impl MacHost {
             std::thread::spawn(move || follow_daemon(daemon));
             let account = send(sender.clone(), ctx.clone());
             std::thread::spawn(move || follow_account(&identity, account));
+            let app = send(sender.clone(), ctx.clone());
+            let executable = PathBuf::from(&self.app.executable);
+            follow_app(executable, app);
             self.events = Some((sender, receiver));
         }
         let mut events = Vec::new();
@@ -354,10 +511,23 @@ impl MacHost {
 
     fn apply(&mut self, event: Event) {
         match event {
-            Event::Daemon { installed, state } => {
+            Event::Daemon {
+                installed,
+                state,
+                jobs,
+            } => {
                 self.installed = installed;
                 self.state = state;
+                self.jobs = jobs;
+                if self.updating && self.health() == Health::Current {
+                    self.updating = false;
+                    self.message = format!(
+                        "The sharing service is updated to Teleport {}.",
+                        self.app.version
+                    );
+                }
             }
+            Event::App { version } => self.app.version = version,
             Event::Account {
                 account,
                 fingerprint,
@@ -370,6 +540,9 @@ impl MacHost {
                 saved_account,
             } => {
                 self.pending = false;
+                if result.is_err() {
+                    self.updating = false;
+                }
                 self.message = result.unwrap_or_else(|error| error);
                 if saved_account {
                     self.account_edited = false;
@@ -456,13 +629,28 @@ impl MacHost {
         self.start(Job::Setting { key, value }, ctx);
     }
 
-    fn install(&mut self, ctx: &egui::Context) {
+    pub(in crate::launcher) fn install(&mut self, ctx: &egui::Context) {
         if self.pending {
             return;
         }
+        let update = matches!(self.health(), Health::Update(_));
         self.confirm = None;
+        self.updating = update;
         self.message = "Waiting for macOS…".into();
-        self.start(Job::Install, ctx);
+        self.start(Job::Install { update }, ctx);
+    }
+
+    pub(in crate::launcher) fn health(&self) -> Health {
+        health(&self.jobs, self.state.as_ref(), &self.app)
+    }
+
+    /// Why the home screen asks to update the service, if it does: not
+    /// while an install runs.
+    pub(in crate::launcher) fn update_needed(&self) -> Option<String> {
+        match self.health() {
+            Health::Update(reason) if !self.pending => Some(reason),
+            _ => None,
+        }
     }
 
     /// The status line: a dot, what is going on, and whether Stop (true)
@@ -585,7 +773,25 @@ impl Launcher {
                     "Share this Mac",
                     "Let your other devices connect to this Mac's screen.",
                 );
-                if !host.installed {
+                if let Health::Update(reason) = host.health() {
+                    caption(ui, "TELEPORT WAS UPDATED");
+                    ui.label(format!(
+                        "{reason} Update the sharing service to match this app. \
+                         macOS asks for an administrator's password."
+                    ));
+                    ui.add_space(10.);
+                    if action(ui, host, "install", "Update sharing service", true) {
+                        click = Some(Click::Install);
+                    }
+                    ui.add_space(10.);
+                    ui.label(RichText::new("Or in Terminal:").color(muted(ui)));
+                    mono(
+                        ui,
+                        &format!("sudo '{}' daemon install", host.app.executable),
+                    );
+                    ui.add_space(16.);
+                }
+                if !host.installed && host.health() == Health::NotInstalled {
                     ui.label(
                         "Sharing needs Teleport's service, which runs in the background. \
                          Installing it changes the system, so macOS asks for an administrator's password.",
@@ -838,6 +1044,7 @@ impl MacHost {
             host_failed: false,
             host_missing: None,
             generation: 0,
+            version: Some(env!("CARGO_PKG_VERSION").into()),
             local_overrides: true,
             settings: serde_json::from_value(serde_json::json!([
                 {"key": "listen", "label": "Listen address", "kind": "address", "value": "127.0.0.1:4443", "changed": false},
@@ -855,6 +1062,18 @@ impl MacHost {
             state.host_running = name.is_some();
         }
     }
+    /// The service installed from `executable`, its daemon at `version`
+    /// (`None`: a 0.12 daemon, which does not say), and this app.
+    pub(in crate::launcher) fn set_service(&mut self, executable: &str, version: Option<&str>) {
+        self.app = App {
+            executable: APP.into(),
+            version: "0.13.0".into(),
+        };
+        self.jobs = crate::daemon::LaunchdJobs::for_executable(executable);
+        if let Some(state) = &mut self.state {
+            state.version = version.map(str::to_owned);
+        }
+    }
     pub(in crate::launcher) fn message(&self) -> &str {
         &self.message
     }
@@ -864,8 +1083,163 @@ impl MacHost {
 }
 
 #[cfg(test)]
+pub(in crate::launcher) const APP: &str = "/Applications/Teleport.app/Contents/MacOS/teleport";
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The service matches this app only when its jobs run this app's
+    /// program and the daemon says it is this app's version. A 0.12
+    /// daemon says nothing, so it is older.
+    #[test]
+    fn the_service_is_compared_with_this_app() {
+        use crate::daemon::LaunchdJobs;
+        let app = App {
+            executable: APP.into(),
+            version: "0.13.0".into(),
+        };
+        let mut state = MacHost::sample().state.unwrap();
+        state.version = Some("0.13.0".into());
+        let jobs = LaunchdJobs::for_executable(APP);
+        assert_eq!(
+            health(&LaunchdJobs::default(), None, &app),
+            Health::NotInstalled
+        );
+        assert_eq!(health(&jobs, Some(&state), &app), Health::Current);
+        // Installed but not loaded: no daemon answers.
+        assert!(
+            matches!(health(&jobs, None, &app), Health::Update(r) if r.contains("not running"))
+        );
+        // A daemon of 0.12, whose state has no version at all.
+        let mut old = serde_json::to_value(&state).unwrap();
+        old.as_object_mut().unwrap().remove("version");
+        let old: State = serde_json::from_value(old).unwrap();
+        assert!(matches!(health(&jobs, Some(&old), &app), Health::Update(r) if r.contains("0.12")));
+        // Another version.
+        state.version = Some("0.12.5".into());
+        assert!(
+            matches!(health(&jobs, Some(&state), &app), Health::Update(r) if r.contains("0.12.5"))
+        );
+        state.version = Some("0.13.0".into());
+        // Jobs that run another copy (an old Teleport.app moved elsewhere).
+        let elsewhere =
+            LaunchdJobs::for_executable("/Applications/Old/Teleport.app/Contents/MacOS/teleport");
+        assert!(
+            matches!(health(&elsewhere, Some(&state), &app), Health::Update(r) if r.contains("/Applications/Old/"))
+        );
+        // Only the agent's job runs another copy.
+        let mixed = LaunchdJobs {
+            agent: elsewhere.agent.clone(),
+            ..jobs.clone()
+        };
+        assert!(matches!(
+            health(&mixed, Some(&state), &app),
+            Health::Update(_)
+        ));
+        let no_agent = LaunchdJobs {
+            agent: None,
+            ..jobs.clone()
+        };
+        assert!(
+            matches!(health(&no_agent, Some(&state), &app), Health::Update(r) if r.contains("missing"))
+        );
+        // A copy in a home folder (a build) cannot be the service's: only
+        // the version counts.
+        let build = App {
+            executable: "/Users/ej/teleport/target/debug/teleport".into(),
+            ..app.clone()
+        };
+        assert_eq!(health(&elsewhere, Some(&state), &build), Health::Current);
+    }
+
+    /// The program was replaced on disk by a newer version: the service is
+    /// now older than the app. After Update, the service answering as this
+    /// version says it is done.
+    #[test]
+    fn an_upgrade_on_disk_asks_for_an_update_until_the_service_matches() {
+        let mut host = MacHost::sample();
+        host.set_service(APP, Some("0.13.0"));
+        assert_eq!(host.update_needed(), None);
+        host.apply(Event::App {
+            version: "0.13.1".into(),
+        });
+        assert!(host.update_needed().unwrap().contains("0.13.1"));
+        let ctx = egui::Context::default();
+        host.install(&ctx);
+        assert!(host.updating);
+        host.apply(Event::Done {
+            result: Ok("Updated. Waiting for the sharing service to start…".into()),
+            saved_account: false,
+        });
+        assert!(host.updating);
+        let mut state = host.state.clone().unwrap();
+        state.version = Some("0.13.1".into());
+        host.apply(Event::Daemon {
+            installed: true,
+            state: Some(state),
+            jobs: crate::daemon::LaunchdJobs::for_executable(APP),
+        });
+        assert!(!host.updating && host.update_needed().is_none());
+        assert!(host.message.contains("updated to Teleport 0.13.1"));
+        // A failed or cancelled dialog says why and stops waiting.
+        host.apply(Event::App {
+            version: "0.13.2".into(),
+        });
+        host.install(&ctx);
+        host.apply(Event::Done {
+            result: Err("Cancelled. Nothing was installed.".into()),
+            saved_account: false,
+        });
+        assert!(!host.updating && host.message.starts_with("Cancelled"));
+        assert!(host.update_needed().is_some());
+    }
+
+    /// Homebrew's upgrade: the old bundle moves out of the folder and the
+    /// new one in. The launcher hears of it and asks the new program.
+    #[test]
+    fn a_replaced_bundle_reports_its_version() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let bundle = |name: &str, version: &str| {
+            let programs = root.path().join(name).join("Contents/MacOS");
+            std::fs::create_dir_all(&programs).unwrap();
+            let program = programs.join("teleport");
+            std::fs::write(&program, format!("#!/bin/sh\necho teleport {version}\n")).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let folder = root.path().join("Applications");
+        std::fs::create_dir(&folder).unwrap();
+        bundle("Applications/Teleport.app", "0.13.0");
+        let executable =
+            std::fs::canonicalize(folder.join("Teleport.app/Contents/MacOS/teleport")).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        follow_app(executable, move |event| sender.send(event).is_ok());
+        bundle("staged.app", "0.13.1");
+        std::fs::rename(folder.join("Teleport.app"), root.path().join("old.app")).unwrap();
+        std::fs::rename(root.path().join("staged.app"), folder.join("Teleport.app")).unwrap();
+        // Waits for the report (the watch's event), not for a time.
+        let version = loop {
+            if let Event::App { version } = receiver.recv().unwrap() {
+                break version;
+            }
+        };
+        assert_eq!(version, "0.13.1");
+    }
+
+    #[test]
+    fn the_version_is_read_from_the_program() {
+        // This test binary is no teleport: no version.
+        let this = std::env::current_exe().unwrap();
+        assert!(file_id(&this).is_some());
+        assert_eq!(file_id(Path::new("/nonexistent/teleport")), None);
+        let script = tempfile::tempdir().unwrap();
+        let program = script.path().join("teleport");
+        std::fs::write(&program, "#!/bin/sh\necho \"teleport 0.13.0\"\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(version_of(&program).as_deref(), Some("0.13.0"));
+    }
 
     #[test]
     fn listen_addresses_say_who_can_connect() {
@@ -979,6 +1353,7 @@ mod tests {
         host.apply(Event::Daemon {
             installed: false,
             state: None,
+            jobs: Default::default(),
         });
         assert_eq!(host.status().1, "The sharing service is not installed");
         let mut state = MacHost::sample().state.unwrap();
@@ -987,6 +1362,7 @@ mod tests {
         host.apply(Event::Daemon {
             installed: true,
             state: Some(state),
+            jobs: Default::default(),
         });
         assert_eq!(host.status().2, Some(false), "Start tries again");
     }

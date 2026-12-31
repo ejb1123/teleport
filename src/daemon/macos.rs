@@ -763,6 +763,46 @@ fn install(user: Option<String>, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
+/// The launchd jobs as installed (`None`: not there or unreadable), for
+/// the app to compare with itself. Both files are world-readable.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaunchdJobs {
+    pub daemon: Option<String>,
+    pub agent: Option<String>,
+}
+
+pub fn launchd_jobs() -> LaunchdJobs {
+    LaunchdJobs {
+        daemon: std::fs::read_to_string(DAEMON_PLIST).ok(),
+        agent: std::fs::read_to_string(AGENT_PLIST).ok(),
+    }
+}
+
+impl LaunchdJobs {
+    /// The jobs this program would install from `executable`.
+    #[cfg(test)]
+    pub fn for_executable(executable: &str) -> Self {
+        Self {
+            daemon: Some(daemon_plist(executable)),
+            agent: Some(agent_plist(executable)),
+        }
+    }
+}
+
+/// The program a job runs: the first of its `ProgramArguments`, as the
+/// installer writes them.
+pub fn job_program(plist: &str) -> Option<String> {
+    let after = &plist[plist.find("<key>ProgramArguments</key>")?..];
+    let start = after.find("<string>")? + "<string>".len();
+    let end = start + after[start..].find("</string>")?;
+    Some(
+        after[start..end]
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&"),
+    )
+}
+
 /// The command that installs the service for `user` with `executable`, run
 /// as root (the launcher has macOS ask for an administrator's password).
 /// Both go in as arguments: nothing is parsed by a shell.
@@ -783,7 +823,7 @@ fn install_script(executable: &str, user: &str) -> Vec<String> {
 
 /// Install the service from the app: `teleport daemon install --user ME`
 /// as root, after macOS's administrator dialog. Blocks until it is done.
-pub fn install_from_app() -> Result<()> {
+pub fn install_from_app() -> Result<String> {
     let executable = std::fs::canonicalize(crate::self_exe()?)?;
     let executable = executable
         .to_str()
@@ -799,7 +839,7 @@ pub fn install_from_app() -> Result<()> {
         .output()
         .context("run osascript")?;
     if output.status.success() {
-        return Ok(());
+        return Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned());
     }
     let error = String::from_utf8_lossy(&output.stderr);
     // -128: the user clicked Cancel.
@@ -963,6 +1003,18 @@ mod tests {
         wait_exit(pid).unwrap();
         let mut child = child;
         child.wait().unwrap();
+    }
+
+    #[test]
+    fn a_job_names_the_program_it_runs() {
+        let jobs = LaunchdJobs::for_executable("/Applications/A & B.app/Contents/MacOS/teleport");
+        for plist in [jobs.daemon.unwrap(), jobs.agent.unwrap()] {
+            assert_eq!(
+                job_program(&plist).as_deref(),
+                Some("/Applications/A & B.app/Contents/MacOS/teleport")
+            );
+        }
+        assert_eq!(job_program("<plist></plist>"), None);
     }
 
     #[test]

@@ -395,10 +395,11 @@ impl Launcher {
             Page::Settings => SETTINGS_SIZE,
         }
     }
-    /// The height of the home screen's setup reminder, when it shows.
+    /// The height of the home screen's banner (update the service, or
+    /// finish setting up), when it shows.
     fn banner(&self) -> f32 {
         #[cfg(target_os = "macos")]
-        if self.mac.reminder() {
+        if self.mac.update_needed().is_some() || self.mac.reminder() {
             return BANNER;
         }
         0.
@@ -533,6 +534,35 @@ impl Launcher {
         );
         line(ui, HEADER + BANNER, 0.);
         let y = HEADER + BANNER / 2.;
+        // After an upgrade whose service step failed (no Terminal for its
+        // password): one click reinstalls the service from this app.
+        if let Some(reason) = self.mac.update_needed() {
+            text(
+                ui,
+                23.,
+                y,
+                "Teleport was updated — update the sharing service",
+                15.,
+                ui.visuals().text_color(),
+            );
+            let update = button(ui, rect(w - 186., y - 16., 116., 32.), "Update", true)
+                .on_hover_text(reason);
+            if update.clicked() {
+                let ctx = ui.ctx().clone();
+                self.mac.install(&ctx);
+            }
+            if ui
+                .place(
+                    rect(w - 60., y - 16., 40., 32.),
+                    Button::new("⚙").frame(false),
+                )
+                .on_hover_text("Details in Settings → This Mac")
+                .clicked()
+            {
+                self.open_mac_settings(MacSection::Sharing);
+            }
+            return;
+        }
         text(
             ui,
             23.,
@@ -1833,6 +1863,36 @@ mod tests {
         click(&ctx, &mut app, 230., foot + 31.);
         assert!(app.page == Page::Settings);
         assert_eq!(app.section(), Section::Mac(MacSection::Sharing));
+    }
+
+    /// After an upgrade whose service step failed, the home screen asks
+    /// to update the service, above the setup reminder, until it matches.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_outdated_service_shows_the_update_banner() {
+        let ctx = egui::Context::default();
+        configure(&ctx, false);
+        let mut app = sample();
+        let plain = app.height();
+        app.mac = mac_host::MacHost::sample();
+        app.mac.set_account(Some("ej"));
+        app.mac.set_service(mac_host::APP, None);
+        assert!(app.mac.update_needed().is_some());
+        assert_eq!(app.height(), plain + BANNER);
+        frame(&ctx, &mut app, vec![]);
+        // Update asks macOS (no dialog in tests: nothing runs).
+        click(&ctx, &mut app, 640. - 186. + 58., HEADER + BANNER / 2.);
+        assert_eq!(app.mac.message(), "Waiting for macOS…");
+        assert!(app.page == Page::Home);
+        // The gear opens the details.
+        click(&ctx, &mut app, 640. - 40., HEADER + BANNER / 2.);
+        assert!(app.page == Page::Settings);
+        assert_eq!(app.section(), Section::Mac(MacSection::Sharing));
+        app.cancel();
+        // A matching service: no banner.
+        app.mac.set_service(mac_host::APP, Some("0.13.0"));
+        assert!(app.mac.update_needed().is_none());
+        assert_eq!(app.height(), plain);
     }
 
     #[test]
