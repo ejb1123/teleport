@@ -4,6 +4,7 @@
 
 - **macOS: a host service (new; its installer and password dialog are untested).** `sudo teleport daemon install` sets up a launchd daemon and a session agent that run the Mac host for members of the `teleport` group; `teleport host-admin service` and `config` start, stop and configure it after macOS's administrator dialog. The Mac host itself is still the preview host. See docs/system-service.md, "On macOS".
 - macOS: running `sudo teleport daemon install` a second time no longer leaves the daemon stopped. launchd refused to load the daemon again while it was still removing the old copy; the installer now waits for it.
+- macOS, Homebrew: the cask installs the host service after installing the app, and reloads it with the new app on every `brew upgrade` (it asks for an administrator's password). `brew uninstall` removes the service's launchd jobs, and `--zap` its settings and logs too.
 
 ## 0.11.0
 

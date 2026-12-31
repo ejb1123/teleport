@@ -161,8 +161,9 @@ Status: new; tested without installing (see the end of this section). The Mac
 host is still the preview host: the main screen, H.264, one guest at a
 time, signed in with this Mac's Teleport account.
 
-Install the service once, from the app's command-line program (Homebrew
-links it as `teleport-desktop`; otherwise
+The Homebrew cask installs the service itself, and reloads it on every
+upgrade. Otherwise, install it once from the app's command-line program
+(Homebrew links it as `teleport-desktop`; otherwise
 `/Applications/Teleport.app/Contents/MacOS/teleport`):
 
 ```sh

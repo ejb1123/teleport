@@ -288,8 +288,13 @@ brew install ejb1123/teleport/teleport-desktop          # Linux (Linuxbrew)
 ```
 
 The cask installs `Teleport.app` from the release .dmg (Apple silicon or
-Intel), links the command-line client as `teleport-desktop`, and `brew
-uninstall --zap` also removes `~/Library/Application Support/Teleport` (saved
+Intel), links the command-line client as `teleport-desktop`, and then runs
+`sudo teleport daemon install` (it asks for your password) to install the host
+service, or on `brew upgrade` to reload it with the new app. If that step
+fails, for example in an upgrade with nobody to type the password, the app
+stays installed and the caveats give the command. `brew uninstall` unloads
+and removes the service's two launchd jobs. `brew uninstall --zap` also
+removes the service's settings and logs under `/Library`, and `~/Library/Application Support/Teleport` (saved
 desktops and remembered device credentials), `~/Library/Caches/Teleport` and the
 app's preferences and saved state. Until releases are notarised, macOS
 blocks the ad-hoc signed app: right-click → Open, or

@@ -27,7 +27,26 @@ cask "teleport-desktop" do
   app "Teleport.app"
   binary "#{appdir}/Teleport.app/Contents/MacOS/teleport", target: "teleport-desktop"
 
+  # The host service (docs/system-service.md, "On macOS"): installed, or on an
+  # upgrade reloaded with the new app, after every install. It asks for an
+  # administrator's password. A failure (no password, e.g. an unattended
+  # upgrade) leaves the app installed; the caveats name the command.
+  # sudo sets SUDO_USER, which `daemon install` takes as the desktop's user.
+  postflight_steps do
+    run "Teleport.app/Contents/MacOS/teleport", args: ["daemon", "install"],
+        base: :appdir, sudo: true, must_succeed: false
+  end
+
+  # Unload and remove both launchd jobs. Homebrew runs this on an upgrade too,
+  # before the postflight above loads the new app's jobs.
+  uninstall launchctl: [
+    "dev.teleport.agent",
+    "dev.teleport.daemon",
+  ]
+
   zap trash: [
+    "/Library/Application Support/Teleport",
+    "/Library/Logs/Teleport",
     "~/Library/Application Support/Teleport",
     "~/Library/Caches/Teleport",
     "~/Library/Preferences/dev.teleport.Teleport.plist",
@@ -41,5 +60,12 @@ cask "teleport-desktop" do
       xattr -dr com.apple.quarantine #{appdir}/Teleport.app
 
     The command-line client is linked as `teleport-desktop`.
+
+    The host service is installed (and reloaded on every upgrade). If that
+    step failed above, run:
+      sudo teleport-desktop daemon install
+    Once, to share this Mac: set its Teleport account and listen address:
+      teleport-desktop host --identity-dir "$HOME/Library/Application Support/Teleport/host" --set-password NAME
+      teleport-desktop host-admin config listen 0.0.0.0:4443
   EOS
 end
