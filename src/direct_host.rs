@@ -123,6 +123,9 @@ async fn launch(options: Options, display: impl FnOnce(SocketAddr, &str)) -> Res
         input=options.input, clipboard=options.clipboard, audio=options.audio,
         "direct host ready"
     );
+    // Tell the agent that started this host (the macOS host service).
+    #[cfg(target_os = "macos")]
+    crate::daemon::signal_ready();
     while let Some(request) = server.accept().await {
         if !access.authorized(request.path()) {
             let _ = request.close(403).await;

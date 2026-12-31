@@ -114,6 +114,27 @@ fn try_lock_database(dir: &std::path::Path) -> Result<Option<fs::File>> {
     }
 }
 
+/// Whether another process (a host) holds `dir`'s account database.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn database_busy(dir: &Path) -> bool {
+    let path = dir.join("direct-host.lock");
+    fs::OpenOptions::new()
+        .read(true)
+        .open(path)
+        .is_ok_and(|file| matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)))
+}
+
+/// Block until no process holds `dir`'s account database: the lock's
+/// release (the holder's exit) ends the wait.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn wait_database_free(dir: &Path) -> Result<()> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .open(dir.join("direct-host.lock"))?;
+    file.lock()?;
+    Ok(())
+}
+
 /// The username of the Teleport account kept in `dir`, read without
 /// creating or locking anything. `None` when there is no account (or no
 /// database yet): the host cannot start with `--password-login`.
@@ -399,7 +420,15 @@ mod tests {
             Saved::Busy
         );
         assert_eq!(stored_account(&dir)?.as_deref(), Some("studio"));
+        assert!(database_busy(&dir));
+        // Waiting for the database ends with the holder letting go.
+        let waiter = {
+            let dir = dir.clone();
+            std::thread::spawn(move || wait_database_free(&dir))
+        };
         drop(lock);
+        waiter.join().unwrap()?;
+        assert!(!database_busy(&dir));
         assert_eq!(
             save_account(&dir, "other", "another strong passphrase")?,
             Saved::Saved

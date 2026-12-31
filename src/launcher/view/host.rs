@@ -485,6 +485,8 @@ impl Launcher {
                 // System service: it is always there; this is about the host.
                 Some(state) if !state.accepting => (grey, "Not accepting connections", false),
                 Some(_) if current.is_some() => (green, "Host running", true),
+                // It waits for a change; Start tries again.
+                Some(state) if state.host_failed => (grey, "Host failed to start", false),
                 Some(state) if state.user.is_none() => {
                     (amber, "Waiting for someone to log in to the desktop", true)
                 }
@@ -1042,6 +1044,8 @@ impl HostSettings {
             user: Some("ej".into()),
             host_running: true,
             needs_setup: false,
+            host_failed: false,
+            generation: 0,
             local_overrides: true,
             settings: serde_json::from_value(serde_json::json!([
                 {"key": "listen", "label": "Listen address", "kind": "address", "value": "0.0.0.0:4443", "changed": false},
