@@ -1217,6 +1217,7 @@ impl HostSettings {
             host_failed: false,
             host_missing: None,
             generation: 0,
+            version: Some(env!("CARGO_PKG_VERSION").into()),
             local_overrides: true,
             settings: serde_json::from_value(serde_json::json!([
                 {"key": "listen", "label": "Listen address", "kind": "address", "value": "0.0.0.0:4443", "changed": false},

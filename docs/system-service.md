@@ -185,10 +185,37 @@ existing account signs out the devices that used the old one; while
 sharing is on, the app stops it for the change and starts it again (macOS
 asks for the password).
 
+#### After an update
+
+When Teleport is updated (`brew upgrade`, or a new Teleport.app), the
+service has to be reloaded with the new app, which needs an administrator's
+password. The Homebrew cask does it, but that step fails without a
+terminal to ask in (an unattended upgrade). **If the service step failed,
+open Teleport and click Update**: the home screen then says "Teleport was
+updated — update the sharing service", and **Settings → This Mac →
+Sharing** has **Update sharing service**. macOS asks for the password; the
+app follows the service as it comes back and says when it runs the new
+version, or shows the installer's error.
+
+The app asks for this when:
+
+- the service's launchd jobs exist but the daemon is not running (an
+  upgrade unloaded it and nothing loaded it again),
+- the jobs run another copy of Teleport than the app you opened (a
+  Teleport.app elsewhere), or
+- the daemon is another version than the app (0.12 daemons do not report
+  one, so they count as older).
+
+It checks at launch, when the service starts or stops, and when the app
+on disk is replaced while the launcher runs (it watches the folder holding
+Teleport.app and its `Contents/MacOS`, and asks the new program its
+version). The command below does the same as **Update**.
+
 ### Or with commands
 
 The Homebrew cask installs the service itself, and reloads it on every
-upgrade. Otherwise, install it once from the app's command-line program
+upgrade (if that step failed, open Teleport and click **Update**, above).
+Otherwise, install it once from the app's command-line program
 (Homebrew links it as `teleport-desktop`; otherwise
 `/Applications/Teleport.app/Contents/MacOS/teleport`):
 
