@@ -691,8 +691,9 @@ PipeWire and FFmpeg, vendored crates) in one GitHub Actions cache entry per
 runner OS (`.github/actions/nix`, `.github/actions/nix-cache-save`), saved
 when `flake.nix`, `flake.lock`, `nix/`, `Cargo.toml` or `Cargo.lock` change;
 the branch's older entry is then deleted. The release jobs restore the one
-`main` saved. The Intel macOS build has no such cache, as CI does not run on
-Intel.
+`main` saved; for Intel macOS, CI's `macos-intel-cache` job fills it on
+`main` whenever those files change. Teleport's own version is kept out of
+the dependency derivation, so a release's version bump reuses it.
 
 `linux-test` covers: .deb on Ubuntu 22.04 and 24.04 and Debian 12 and 13;
 .rpm on Fedora (latest), openSUSE Tumbleweed, Leap 15.6 and Leap 16.0; the

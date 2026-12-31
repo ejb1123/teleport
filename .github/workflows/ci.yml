@@ -151,3 +151,30 @@ jobs:
         with:
           key: ${{ steps.nix.outputs.key }}
           hit: ${{ steps.nix.outputs.hit }}
+
+  # Fills the Nix store cache for Intel macOS, so the release's
+  # macos-15-intel job restores the Cargo dependencies and patched
+  # GStreamer instead of building them (about 25 of its 39 minutes). Runs
+  # on main and by hand, and builds only when no cache exists for the
+  # current Nix and Cargo files; `nix build` also runs the package's tests.
+  macos-intel-cache:
+    if: github.event_name != 'pull_request'
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - id: nix
+        uses: ./.github/actions/nix
+        with:
+          only-if-uncached: 'true'
+      - if: steps.nix.outputs.cached != 'true'
+        name: Build wrapped native package
+        run: nix build --print-build-logs
+      - if: steps.nix.outputs.cached != 'true'
+        uses: ./.github/actions/nix-cache-save
+        with:
+          key: ${{ steps.nix.outputs.key }}
+          hit: ${{ steps.nix.outputs.hit }}

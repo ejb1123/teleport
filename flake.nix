@@ -5,7 +5,8 @@
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
   # Builds the Cargo dependencies as their own derivation (keyed on
   # Cargo.lock), so a source change recompiles only this crate.
-  inputs.crane.url = "github:ipetkov/crane";
+  # v0.24 is the last release that supports nixpkgs 26.05 (v0.25 needs 26.11).
+  inputs.crane.url = "github:ipetkov/crane/v0.24.0";
 
   outputs =
     {
@@ -157,12 +158,11 @@
             # Cargo.toml is the one place the version is set (docs/distribution.md).
             version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
             inherit src;
-            cargoVendorDir = craneLib.vendorCargoDeps {
-              inherit src;
-              # moq-net from the fork in Cargo.toml's [patch.crates-io].
-              outputHashes."git+https://github.com/ejb1123/moq?rev=a9f1502854b60c2ee3b8cdf62a80cab1e4eceec8#a9f1502854b60c2ee3b8cdf62a80cab1e4eceec8" =
-                "sha256-QZOxhfXR1qr7gxGUTmUtltm/Zntt/hDn6o2HsBu2s48=";
-            };
+            # Git dependencies (moq-net from the fork in Cargo.toml's
+            # [patch.crates-io]) are fetched with builtins.fetchGit at the
+            # revision Cargo.lock pins, so changing that revision needs no
+            # hash here.
+            cargoVendorDir = craneLib.vendorCargoDeps { inherit src; };
             nativeBuildInputs = [
               pkgs.pkg-config
               pkgs.cmake
@@ -174,9 +174,36 @@
           # Compiled dependencies (release, including dev-dependencies for the
           # tests); rebuilt only when Cargo.lock, Cargo.toml or the toolchain
           # and libraries change. CI caches it (.github/actions/nix).
+          # Teleport's own version is left out (0.0.0 in Cargo.toml and
+          # Cargo.lock), so a release's version bump reuses them too.
           cargoArtifacts = craneLib.buildDepsOnly (
             cargoArgs
             // {
+              version = "0.0.0";
+              src = null;
+              dummySrc = craneLib.mkDummySrc {
+                # Without Cargo.lock, which comes normalised below.
+                src = pkgs.lib.fileset.toSource {
+                  root = ./.;
+                  fileset = pkgs.lib.fileset.unions [
+                    ./Cargo.toml
+                    ./src
+                  ];
+                };
+                cleanCargoTomlFilter =
+                  path:
+                  path != [
+                    "package"
+                    "version"
+                  ]
+                  && craneLib.filters.cargoTomlDefault path;
+                cargoLock = builtins.toFile "Cargo.lock" (
+                  builtins.replaceStrings
+                    [ "name = \"teleport\"\nversion = \"${cargoArgs.version}\"\n" ]
+                    [ "name = \"teleport\"\nversion = \"0.0.0\"\n" ]
+                    (builtins.readFile ./Cargo.lock)
+                );
+              };
               # Only `cargo build` and `cargo test` run here; skip crane's
               # `cargo check` pass, whose metadata nothing reuses.
               cargoCheckCommand = "true";

@@ -122,8 +122,12 @@ let
           ../packaging/windows
         ];
       };
-      cargoLock.lockFile = ../Cargo.lock;
-      cargoLock.outputHashes."moq-net-0.2.20" = "sha256-QZOxhfXR1qr7gxGUTmUtltm/Zntt/hDn6o2HsBu2s48=";
+      cargoLock = {
+        lockFile = ../Cargo.lock;
+        # Git dependencies (the moq-net fork) at the revision Cargo.lock
+        # pins, without a hash to update when it changes.
+        allowBuiltinFetchGit = true;
+      };
       nativeBuildInputs = [ w.buildPackages.pkg-config ];
       buildInputs = libraries;
       # Tests run on Linux; the Wine smoke test is docs/windows.md.
