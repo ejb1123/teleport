@@ -108,10 +108,6 @@ pub fn host_arguments(args: &[String], identity: &Path) -> Vec<OsString> {
     command
 }
 
-pub fn own_host() -> bool {
-    false
-}
-
 // ------------------------------------------------------------ authorization
 
 #[repr(C)]

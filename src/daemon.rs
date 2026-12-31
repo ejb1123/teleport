@@ -1041,6 +1041,7 @@ pub fn directory() -> Option<PathBuf> {
 /// requests go to this user's own host: no daemon runs, or it has no desktop
 /// session's agent while this user runs a session host of their own (the
 /// user unit of installs older than the daemon; `teleport host` by hand).
+#[cfg(target_os = "linux")]
 pub fn serving() -> Option<PathBuf> {
     let directory = directory()?;
     let agent = call(&directory, &Call::State)
