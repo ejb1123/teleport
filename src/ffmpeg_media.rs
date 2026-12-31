@@ -3084,6 +3084,7 @@ fn start(
                             // Reopen the encoder so its next output is an IDR that
                             // starts a fresh group; persistent failure stays fatal.
                             encode_failures += 1;
+                            crate::prometheus::host::encode_error();
                             if encode_failures > MAX_CONSECUTIVE_ENCODE_FAILURES
                                 && let Some(path) = &import
                             {
@@ -3116,6 +3117,11 @@ fn start(
                             let captured_at = packet.pts.and_then(|pts| captured.remove(&pts));
                             let capture = captured_at.map(|at| at.elapsed());
                             metrics.record_packet(packet.bytes.len(), key);
+                            crate::prometheus::host::frame_encoded(
+                                packet.bytes.len(),
+                                key,
+                                elapsed.map(|elapsed| elapsed.as_micros() as u64),
+                            );
                             metrics.encode_us.store(
                                 elapsed.map_or(0, |elapsed| elapsed.as_micros().max(1) as u64),
                                 Ordering::Relaxed,

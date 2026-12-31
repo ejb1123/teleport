@@ -75,6 +75,12 @@ pub const KEYS: &[Key] = &[
         label: "Privacy mode (black screen while connected)",
         kind: Kind::Choice(&["off", "request", "always"]),
     },
+    Key {
+        name: "prometheus",
+        flag: "--prometheus",
+        label: "Prometheus metrics (this computer only)",
+        kind: Kind::Metrics,
+    },
 ];
 
 /// The direct host takes no requests while it runs: nothing to pass on.

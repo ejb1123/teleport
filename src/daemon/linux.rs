@@ -81,6 +81,12 @@ pub const KEYS: &[Key] = &[
         label: "Privacy mode",
         kind: Kind::Choice(&["off", "request", "always"]),
     },
+    Key {
+        name: "prometheus",
+        flag: "--prometheus",
+        label: "Prometheus metrics (this computer only)",
+        kind: Kind::Metrics,
+    },
 ];
 
 /// The authorization a host request needs. `owner`: the caller is the user

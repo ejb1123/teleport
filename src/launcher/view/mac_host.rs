@@ -234,10 +234,12 @@ enum Event {
     },
     /// This app's program was replaced on disk by this version.
     App { version: String },
-    /// This Mac's account and fingerprint.
+    /// This Mac's account and fingerprint, and how the host's Prometheus
+    /// page last started (all in the identity directory).
     Account {
         account: Result<Option<String>, String>,
         fingerprint: Option<String>,
+        metrics: Option<crate::prometheus::Status>,
     },
     /// A job finished: what to say, and whether it saved the account.
     Done {
@@ -250,6 +252,7 @@ fn account_event(identity: &Path) -> Event {
     Event::Account {
         account: portable_identity::stored_account(identity).map_err(|e| format!("{e:#}")),
         fingerprint: portable_identity::fingerprint(identity).ok().flatten(),
+        metrics: crate::prometheus::read_status(identity),
     }
 }
 
@@ -405,6 +408,8 @@ pub(in crate::launcher) struct MacHost {
     state: Option<State>,
     account: Result<Option<String>, String>,
     fingerprint: Option<String>,
+    /// How the host's Prometheus page last started.
+    metrics: Option<crate::prometheus::Status>,
     /// Username, passphrase, confirmation.
     values: Zeroizing<[String; 3]>,
     account_edited: bool,
@@ -445,6 +450,7 @@ impl MacHost {
             state: None,
             account: Ok(None),
             fingerprint: None,
+            metrics: None,
             values: Zeroizing::new(std::array::from_fn(|_| String::new())),
             account_edited: false,
             confirm: None,
@@ -548,9 +554,11 @@ impl MacHost {
             Event::Account {
                 account,
                 fingerprint,
+                metrics,
             } => {
                 self.account = account;
                 self.fingerprint = fingerprint;
+                self.metrics = metrics;
             }
             Event::Done {
                 result,
@@ -943,9 +951,14 @@ impl Launcher {
                             ui.add_space(8.);
                         }
                         let editable = state.local_overrides && !host.pending;
-                        if let Some((key, value)) =
-                            settings_rows(ui, &state, &mut host.edits, editable, &mut host.message)
-                        {
+                        if let Some((key, value)) = settings_rows(
+                            ui,
+                            &state,
+                            &mut host.edits,
+                            editable,
+                            &mut host.message,
+                            host.metrics.as_ref(),
+                        ) {
                             click = Some(Click::Setting(key, value));
                         }
                     }
@@ -1354,6 +1367,7 @@ mod tests {
         host.apply(Event::Account {
             account: Ok(Some("ej".into())),
             fingerprint: Some("ab".repeat(32)),
+            metrics: None,
         });
         assert!(!host.reminder());
         host.pending = true;

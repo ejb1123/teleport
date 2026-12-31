@@ -204,7 +204,8 @@ pub struct State {
 pub struct Setting {
     pub key: String,
     pub label: String,
-    /// "address", "text", "number", "flag" or "choice".
+    /// "address", "text", "number", "flag", "choice" or "metrics" (on/off
+    /// or a loopback address: `crate::prometheus::setting`).
     pub kind: String,
     #[serde(default)]
     pub choices: Vec<String>,
@@ -221,8 +222,14 @@ enum Kind {
     Address,
     Text,
     Choice(&'static [&'static str]),
-    Number { min: u64, max: u64 },
+    Number {
+        min: u64,
+        max: u64,
+    },
     Flag,
+    /// Prometheus metrics: off, on, or a loopback address
+    /// (`crate::prometheus::setting`).
+    Metrics,
 }
 struct Key {
     name: &'static str,
@@ -270,6 +277,9 @@ fn validate(key: &str, value: &Value) -> Result<()> {
             );
         }
         Kind::Flag => ensure!(value.is_boolean(), "expected true or false"),
+        Kind::Metrics => {
+            crate::prometheus::setting(value)?;
+        }
     }
     Ok(())
 }
@@ -335,6 +345,12 @@ impl Config {
             match (&key.kind, self.value(key.name).0) {
                 (Kind::Flag, Value::Bool(true)) => args.push(key.flag.into()),
                 (Kind::Flag, _) => {}
+                (Kind::Metrics, value) => {
+                    // One argument: the flag's value is optional.
+                    if let Ok(Some(address)) = crate::prometheus::setting(&value) {
+                        args.push(format!("{}={address}", key.flag));
+                    }
+                }
                 (_, Value::String(text)) if !text.is_empty() => {
                     args.extend([key.flag.into(), text]);
                 }
@@ -354,6 +370,7 @@ impl Config {
                     Kind::Text => ("text", vec![]),
                     Kind::Number { .. } => ("number", vec![]),
                     Kind::Flag => ("flag", vec![]),
+                    Kind::Metrics => ("metrics", vec![]),
                     Kind::Choice(choices) => {
                         ("choice", choices.iter().map(|c| (*c).to_owned()).collect())
                     }
@@ -1713,6 +1730,67 @@ mod agent_tests {
             Call::WaitChange { generation: 0 }.action(false),
             Action::Status
         );
+    }
+}
+
+#[cfg(test)]
+mod prometheus_tests {
+    use super::*;
+
+    /// Configurations from before the setting still load (it is off), and
+    /// the setting reaches the host as `--prometheus ADDRESS`, loopback only.
+    #[test]
+    fn the_prometheus_setting_round_trips() {
+        let old_system: SystemConfig =
+            serde_json::from_str(r#"{"settings": {"listen": "127.0.0.1:4443"}}"#).unwrap();
+        let old_local: Local =
+            serde_json::from_str(r#"{"accepting": true, "overrides": {}}"#).unwrap();
+        let config = Config {
+            system: old_system,
+            local: old_local,
+        };
+        assert!(!config.args().iter().any(|a| a.starts_with("--prometheus")));
+        let shown = config.settings();
+        let row = shown.iter().find(|s| s.key == "prometheus").unwrap();
+        assert_eq!((row.kind.as_str(), &row.value), ("metrics", &Value::Null));
+        for (value, args) in [
+            (serde_json::json!(true), Some("127.0.0.1:14480")),
+            (serde_json::json!("on"), Some("127.0.0.1:14480")),
+            (serde_json::json!("[::1]:9999"), Some("[::1]:9999")),
+            (serde_json::json!("off"), None),
+            (serde_json::json!(false), None),
+        ] {
+            validate("prometheus", &value).unwrap();
+            let mut local = Local::default();
+            local.overrides.insert("prometheus".into(), value.clone());
+            let saved: Local =
+                serde_json::from_slice(&serde_json::to_vec(&local).unwrap()).unwrap();
+            let config = Config {
+                system: SystemConfig::default(),
+                local: saved,
+            };
+            let given = config
+                .args()
+                .into_iter()
+                .find_map(|a| a.strip_prefix("--prometheus=").map(str::to_owned));
+            assert_eq!(given.as_deref(), args, "{value}");
+        }
+        for value in ["0.0.0.0:14480", "192.168.1.2:14480", "--input"] {
+            assert!(
+                validate("prometheus", &serde_json::json!(value)).is_err(),
+                "{value}"
+            );
+        }
+        // host-admin config prometheus on|off|ADDRESS
+        for text in ["on", "off", "127.0.0.1:14490", "true"] {
+            let Call::SetConfig {
+                value: Some(value), ..
+            } = config_call(Some("prometheus"), Some(text), false).unwrap()
+            else {
+                panic!("{text}");
+            };
+            validate("prometheus", &value).unwrap();
+        }
     }
 }
 
