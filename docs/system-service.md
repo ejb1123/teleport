@@ -161,6 +161,32 @@ Status: new; tested without installing (see the end of this section). The Mac
 host is still the preview host: the main screen, H.264, one guest at a
 time, signed in with this Mac's Teleport account.
 
+### Set up sharing in the app
+
+Open Teleport and click **Share this Mac** at the bottom of the window (or
+**Settings → This Mac**). When the service is installed but the Mac has no
+Teleport account yet, the home screen says **Finish setting up sharing for
+this Mac**; **Set up** goes to the same place.
+
+1. **Sharing**: if the service is not installed, **Install sharing
+   service** installs it (macOS asks for an administrator's password).
+2. **Account**: choose a username and a passphrase of at least 12
+   characters, then **Create account**. It is written to
+   `~/Library/Application Support/Teleport/host`, as `--set-password`
+   does, and sharing starts within a few seconds.
+3. **Sharing → Who can connect**: **Only this Mac** (`127.0.0.1:4443`,
+   where it starts) or **Other computers on my network** (`0.0.0.0:4443`).
+   macOS asks for an administrator's password.
+
+The Sharing section also shows whether sharing is on (with **Start** and
+**Stop**) and the host fingerprint, which devices show the first time they
+connect. **Options** has the service's other settings. Changing an
+existing account signs out the devices that used the old one; while
+sharing is on, the app stops it for the change and starts it again (macOS
+asks for the password).
+
+### Or with commands
+
 The Homebrew cask installs the service itself, and reloads it on every
 upgrade. Otherwise, install it once from the app's command-line program
 (Homebrew links it as `teleport-desktop`; otherwise
@@ -176,7 +202,7 @@ service account `_teleport`, writes
 jobs: `dev.teleport.daemon` (from boot, as `_teleport`) and
 `dev.teleport.agent` (in the desktop session of every member of the
 `teleport` group; another user's agent is refused once and stops). Then, as
-yourself:
+yourself, if you do not use the app:
 
 ```sh
 # Once: this Mac's Teleport account (it asks for a passphrase; Ctrl-C after).
@@ -184,6 +210,11 @@ teleport host --identity-dir "$HOME/Library/Application Support/Teleport/host" -
 teleport host-admin config listen 0.0.0.0:4443    # it starts at 127.0.0.1:4443
 teleport host-admin service status
 ```
+
+Until the account exists the agent does not start the host: it logs one
+line ("not starting the host: this Mac has no Teleport account yet…"),
+checks again every 5 seconds, and starts the host once the account is
+there. `host-admin service status` shows `"needs_setup": true` meanwhile.
 
 macOS asks once to let Teleport record the screen, and for keyboard and
 mouse control (`input`) to let it control the computer (System Settings →
@@ -202,16 +233,20 @@ service.
 
 What is different from Linux:
 
-- Settings in the launcher has no **This computer** section on macOS yet;
-  use the commands above.
-- The Mac host has no admin socket: guests, trusted devices and the
-  account are not managed through the daemon. The account is set with
-  `--set-password`, as before.
+- Settings → **This Mac** has Sharing, Account and Options; Linux's
+  trusted devices, Quick Support, sessions and sign-in security are not
+  there yet.
+- The Mac host has no admin socket: guests and trusted devices are not
+  managed through the daemon. The app writes the account to your own
+  identity directory itself (no administrator's password, as with
+  `--set-password`).
 - Tested on a Mac (macOS 26, Apple silicon), without installing: the
   daemon and agent in private mode start the Mac host with the daemon's
   settings, apply changes, stop and start it; the installer's `--dry-run`
-  prints the expected steps. **Never run:** the installer itself, the
-  launchd jobs, and the administrator dialog. Try
+  prints the expected steps. **Never run:** the installer itself (also from
+  the app's **Install sharing service**), the launchd jobs, and the
+  administrator dialog. The This Mac settings are tested by rendering
+  them, not by clicking through them on a Mac. Try
   `sudo teleport daemon install --dry-run` first.
 - macOS keeps system services out of `~/Documents`, `~/Downloads` and
   `~/Desktop`: run `teleport` from /Applications (or Homebrew), not from a

@@ -61,11 +61,9 @@ cask "teleport-desktop" do
 
     The command-line client is linked as `teleport-desktop`.
 
-    The host service is installed (and reloaded on every upgrade). If that
-    step failed above, run:
-      sudo teleport-desktop daemon install
-    Once, to share this Mac: set its Teleport account and listen address:
-      teleport-desktop host --identity-dir "$HOME/Library/Application Support/Teleport/host" --set-password NAME
-      teleport-desktop host-admin config listen 0.0.0.0:4443
+    To share this Mac: open Teleport → Settings → This Mac (or click
+    "Share this Mac"). Create its account there and choose who can connect.
+    The host service is installed (and reloaded on every upgrade); if that
+    step failed above, Settings → This Mac → Sharing installs it.
   EOS
 end

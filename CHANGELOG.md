@@ -1,5 +1,12 @@
 # Teleport release notes
 
+## Unreleased
+
+- **macOS: set up sharing in the app.** **Settings → This Mac** (or **Share this Mac** on the home screen) has **Sharing**, **Account** and **Options**. Create or change this Mac's Teleport account there (the same rules and file as `teleport host --set-password`), choose **Only this Mac** or **Other computers on my network**, start or stop sharing, see the host fingerprint, and change the service's other settings. If the service is not installed, **Install sharing service** installs it after macOS's administrator dialog. No Terminal needed. See docs/system-service.md, "On macOS".
+- macOS: when the service is installed but there is no account yet, the home screen shows **Finish setting up sharing for this Mac**, which opens the Account section. **✕** puts it away for good.
+- macOS: without a Teleport account, the agent no longer starts the host only to have it exit ("no Teleport account configured") and restart it every 10 seconds, filling `~/Library/Logs/Teleport/agent.log`. It logs one line, checks again every 5 seconds, and starts the host once the account exists. `teleport host-admin service status` shows `"needs_setup": true` and says how to set it up.
+- macOS: `teleport daemon install` and the Homebrew caveats point to the app for the account and listen address instead of the two commands.
+
 ## 0.12.0
 
 - **Stream settings while connected.** The session toolbar's new sliders button, or **Ctrl+Alt+O** (Control+Option+O on macOS), opens a panel with every stream setting. Audio, mouse, scrolling, keys, pacing and overlays change at once; size, frame rate, bitrate, encoder preset and host display go to the host, and the panel shows whether it applied them; codec, 4:4:4, 10-bit, HDR, decoder, vsync, audio quality and the microphone apply with a quick reconnect. See docs/keyboard-capture.md, "Stream settings panel".

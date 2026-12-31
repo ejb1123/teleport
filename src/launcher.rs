@@ -558,6 +558,8 @@ struct Launcher {
     last_size: [f32; 2],
     #[cfg(target_os = "linux")]
     host: view::host::HostSettings,
+    #[cfg(target_os = "macos")]
+    mac: view::mac_host::MacHost,
 }
 impl Launcher {
     fn new(profiles: Vec<Profile>) -> Self {
@@ -617,6 +619,8 @@ impl Launcher {
             last_size: [0.0; 2],
             #[cfg(target_os = "linux")]
             host: view::host::HostSettings::new(),
+            #[cfg(target_os = "macos")]
+            mac: view::mac_host::MacHost::new(),
         }
     }
     fn poll(&mut self) -> Result<()> {

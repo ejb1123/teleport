@@ -6,8 +6,14 @@ use egui::{
 use egui_software_backend::{App, SoftwareBackend, SoftwareBackendAppConfiguration};
 #[cfg(target_os = "linux")]
 pub(super) mod host;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod host_parts;
+#[cfg(target_os = "macos")]
+pub(super) mod mac_host;
 #[cfg(target_os = "linux")]
 use host::HostSection;
+#[cfg(target_os = "macos")]
+use mac_host::MacSection;
 const BLUE: Color32 = Color32::from_rgb(36, 99, 232);
 const WIDTH: f32 = 640.;
 /// The Settings window: a sidebar of sections beside their content.
@@ -22,11 +28,13 @@ pub(super) enum Section {
     Stream(usize),
     #[cfg(target_os = "linux")]
     Host(HostSection),
+    #[cfg(target_os = "macos")]
+    Mac(MacSection),
 }
 
 /// Sidebar groups and their entries, in order.
 pub(super) fn sections() -> Vec<(&'static str, Vec<(&'static str, Section)>)> {
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(unused_mut))]
     let mut groups = vec![(
         "STREAM",
         SETTINGS_TABS
@@ -47,8 +55,30 @@ pub(super) fn sections() -> Vec<(&'static str, Vec<(&'static str, Section)>)> {
             ("Configuration", Section::Host(HostSection::Configuration)),
         ],
     ));
+    #[cfg(target_os = "macos")]
+    groups.push((
+        "THIS MAC (SHARING)",
+        vec![
+            ("Sharing", Section::Mac(MacSection::Sharing)),
+            ("Account", Section::Mac(MacSection::Account)),
+            ("Options", Section::Mac(MacSection::Options)),
+        ],
+    ));
     groups
 }
+
+/// The sidebar position of `section`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn tab_of(section: Section) -> usize {
+    sections()
+        .into_iter()
+        .flat_map(|(_, entries)| entries)
+        .position(|(_, s)| s == section)
+        .unwrap_or(0)
+}
+/// The home screen's "finish setting up" strip (macOS).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const BANNER: f32 = 52.;
 const ROW: f32 = 82.;
 const HEADER: f32 = 56.;
 const FOOT: f32 = 62.;
@@ -355,7 +385,7 @@ impl Launcher {
         match self.page {
             Page::Home => [
                 WIDTH,
-                HEADER + FOOT + ROW * self.profiles.len().clamp(2, 7) as f32,
+                HEADER + self.banner() + FOOT + ROW * self.profiles.len().clamp(2, 7) as f32,
             ],
             Page::Add | Page::Edit => [WIDTH, 350.],
             Page::Delete => [WIDTH, 300.],
@@ -373,7 +403,29 @@ impl Launcher {
         {
             return true;
         }
+        #[cfg(target_os = "macos")]
+        if self.page == Page::Settings
+            && self.approval.is_none()
+            && matches!(self.section(), Section::Mac(_))
+        {
+            return true;
+        }
         false
+    }
+    /// The height of the home screen's setup reminder, when it shows.
+    fn banner(&self) -> f32 {
+        #[cfg(target_os = "macos")]
+        if self.mac.reminder() {
+            return BANNER;
+        }
+        0.
+    }
+    /// Open Settings at a This Mac section.
+    #[cfg(target_os = "macos")]
+    pub(super) fn open_mac_settings(&mut self, section: MacSection) {
+        self.page = Page::Settings;
+        self.settings_tab = tab_of(Section::Mac(section));
+        self.status.clear();
     }
     fn section(&self) -> Section {
         sections()
@@ -464,6 +516,8 @@ impl Launcher {
     fn cancel(&mut self) {
         #[cfg(target_os = "linux")]
         self.host.clear_secrets();
+        #[cfg(target_os = "macos")]
+        self.mac.clear_secrets();
         self.page = Page::Home;
         self.secret.zeroize();
         self.relay_key.zeroize();
@@ -479,6 +533,44 @@ impl Launcher {
         self.agent_consent.select(&profile.address);
         self.selected = Some(profile.clone());
         self.ephemeral = None;
+    }
+    /// "Finish setting up sharing for this Mac", below the header: opens
+    /// This Mac → Account, or goes away for good.
+    #[cfg(target_os = "macos")]
+    fn setup_banner(&mut self, ui: &mut Ui, w: f32) {
+        let strip = rect(0., HEADER, w, BANNER);
+        ui.painter().rect_filled(
+            strip,
+            0,
+            if ui.visuals().dark_mode {
+                Color32::from_rgb(52, 46, 30)
+            } else {
+                Color32::from_rgb(255, 247, 224)
+            },
+        );
+        line(ui, HEADER + BANNER, 0.);
+        let y = HEADER + BANNER / 2.;
+        text(
+            ui,
+            23.,
+            y,
+            "Finish setting up sharing for this Mac",
+            15.,
+            ui.visuals().text_color(),
+        );
+        if button(ui, rect(w - 186., y - 16., 116., 32.), "Set up", true).clicked() {
+            self.open_mac_settings(MacSection::Account);
+        }
+        if ui
+            .place(
+                rect(w - 60., y - 16., 40., 32.),
+                Button::new("✕").frame(false),
+            )
+            .on_hover_text("Don't show this again")
+            .clicked()
+        {
+            self.mac.dismiss();
+        }
     }
     fn home(&mut self, ui: &mut Ui) {
         let w = ui.max_rect().width();
@@ -501,18 +593,25 @@ impl Launcher {
             self.focus = true;
         }
         line(ui, HEADER, 0.);
+        #[cfg(target_os = "macos")]
+        self.mac.check_home();
+        let top = HEADER + self.banner();
+        #[cfg(target_os = "macos")]
+        if top > HEADER {
+            self.setup_banner(ui, w);
+        }
         if self.profiles.is_empty() {
-            text(ui, 26., HEADER + 58., "No desktops yet", 20., ink);
+            text(ui, 26., top + 58., "No desktops yet", 20., ink);
             text(
                 ui,
                 26.,
-                HEADER + 90.,
+                top + 90.,
                 "Add a desktop by name and address. Sign in when you connect.",
                 15.,
                 dim,
             );
         }
-        let list = rect(0., HEADER, w, foot - HEADER);
+        let list = rect(0., top, w, foot - top);
         ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("desktops")
@@ -729,9 +828,19 @@ impl Launcher {
             #[cfg(target_os = "linux")]
             self.open_host_settings();
         }
+        #[cfg(target_os = "macos")]
+        if ui
+            .place(
+                rect(172., foot + 12., 124., 38.),
+                Button::new("Share this Mac").frame(false),
+            )
+            .clicked()
+        {
+            self.open_mac_settings(MacSection::Sharing);
+        }
         let [size, rate, _] = self.stream.labels();
         let summary = format!("{size}   ·   {rate}");
-        let left = if cfg!(target_os = "linux") {
+        let left = if cfg!(any(target_os = "linux", target_os = "macos")) {
             300.
         } else {
             177.
@@ -1272,6 +1381,8 @@ impl Launcher {
                 if response.clicked() && !selected {
                     #[cfg(target_os = "linux")]
                     self.host.clear_secrets();
+                    #[cfg(target_os = "macos")]
+                    self.mac.clear_secrets();
                     self.settings_tab = index;
                     self.status.clear();
                 }
@@ -1306,6 +1417,8 @@ impl Launcher {
                                 Section::Stream(tab) => self.stream_settings(ui, tab),
                                 #[cfg(target_os = "linux")]
                                 Section::Host(section) => self.host_section(ui, section),
+                                #[cfg(target_os = "macos")]
+                                Section::Mac(section) => self.mac_section(ui, section),
                             }
                         });
                 });
@@ -1570,6 +1683,10 @@ mod tests {
                 {
                     app.host = host::HostSettings::sample();
                 }
+                #[cfg(target_os = "macos")]
+                {
+                    app.mac = mac_host::MacHost::sample();
+                }
                 app.page = Page::Settings;
                 app.settings_tab = tab;
                 let ctx = egui::Context::default();
@@ -1627,6 +1744,10 @@ mod tests {
                 #[cfg(target_os = "linux")]
                 {
                     app.host = host::HostSettings::sample();
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    app.mac = mac_host::MacHost::sample();
                 }
                 app.page = Page::Settings;
                 app.settings_tab = tab;
@@ -1695,6 +1816,40 @@ mod tests {
         frame(&ctx, &mut app, vec![]);
         click(&ctx, &mut app, 300., 233.);
         assert_eq!(app.host.selected_device(), Some("dev-0"));
+    }
+
+    /// macOS: with the service installed and no account, the home screen
+    /// offers to finish setting up; Set up opens This Mac → Account, and
+    /// the reminder can be put away.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn setup_reminder_opens_the_account_section() {
+        let ctx = egui::Context::default();
+        configure(&ctx, false);
+        let mut app = sample();
+        let plain = app.height();
+        app.mac = mac_host::MacHost::sample();
+        assert_eq!(app.height(), plain + BANNER);
+        frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, 640. - 186. + 58., HEADER + BANNER / 2.);
+        assert!(app.page == Page::Settings);
+        assert_eq!(app.section(), Section::Mac(MacSection::Account));
+        app.cancel();
+        assert!(app.page == Page::Home);
+        click(&ctx, &mut app, 640. - 40., HEADER + BANNER / 2.);
+        assert!(!app.mac.reminder());
+        assert_eq!(app.height(), plain);
+        // With an account there is nothing to finish.
+        app.mac = mac_host::MacHost::sample();
+        app.mac.set_account(Some("ej"));
+        assert_eq!(app.height(), plain);
+        // The footer's Share this Mac opens the Sharing section.
+        app.page = Page::Home;
+        frame(&ctx, &mut app, vec![]);
+        let foot = app.height() - FOOT;
+        click(&ctx, &mut app, 230., foot + 31.);
+        assert!(app.page == Page::Settings);
+        assert_eq!(app.section(), Section::Mac(MacSection::Sharing));
     }
 
     #[test]

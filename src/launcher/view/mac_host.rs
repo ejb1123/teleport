@@ -1,0 +1,921 @@
+//! "This Mac" in the launcher's Settings window: set this Mac up to be
+//! shared without Terminal. The Teleport account is written straight to the
+//! user's own identity directory, as `teleport host --set-password` does;
+//! the sharing service's state and settings go through the system daemon,
+//! where macOS asks for an administrator's password.
+use super::host_parts::{caption, heading, input, mono, settings_rows};
+use super::*;
+use crate::daemon::{Call, State};
+use crate::portable_identity::{self, Saved};
+use anyhow::{Context, ensure};
+use std::{
+    path::Path,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+const DANGER: Color32 = Color32::from_rgb(200, 48, 48);
+const GREEN: Color32 = Color32::from_rgb(32, 177, 112);
+const AMBER: Color32 = Color32::from_rgb(222, 160, 40);
+/// The port the host listens on unless told otherwise.
+const PORT: u16 = 4443;
+/// A confirmation click must follow within this.
+const CONFIRM: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::launcher) enum MacSection {
+    Sharing,
+    Account,
+    /// The service's other settings.
+    Options,
+}
+
+/// Who may connect, from the listen address.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::launcher) enum Reach {
+    /// The loopback address: only this Mac (the service's first setting).
+    ThisMac,
+    /// Every address: other computers on the network.
+    Network,
+    /// One particular address, set by hand.
+    Other,
+}
+
+/// Who may connect with `listen` (a setting's value; null: the host's
+/// default, 127.0.0.1:4443), and its port.
+pub(in crate::launcher) fn reach(listen: &serde_json::Value) -> (Reach, u16) {
+    let Some(text) = listen.as_str() else {
+        return (Reach::ThisMac, PORT);
+    };
+    match text.parse::<std::net::SocketAddr>() {
+        Ok(address) if address.ip().is_loopback() => (Reach::ThisMac, address.port()),
+        Ok(address) if address.ip().is_unspecified() => (Reach::Network, address.port()),
+        Ok(address) => (Reach::Other, address.port()),
+        Err(_) => (Reach::Other, PORT),
+    }
+}
+
+/// The listen address for a choice, keeping the port.
+pub(in crate::launcher) fn listen_for(choice: Reach, port: u16) -> Option<String> {
+    match choice {
+        Reach::ThisMac => Some(format!("127.0.0.1:{port}")),
+        Reach::Network => Some(format!("0.0.0.0:{port}")),
+        Reach::Other => None,
+    }
+}
+
+/// Check the account form (the rules `--set-password` applies) and take
+/// the passphrase out of it. The confirmation is wiped either way it goes
+/// through; on an error the fields stay for correcting.
+pub(in crate::launcher) fn account_values(
+    values: &mut [String; 3],
+) -> anyhow::Result<(String, Zeroizing<String>)> {
+    crate::access::validate_username(&values[0])?;
+    crate::access::validate_password(&values[1])?;
+    ensure!(values[1] == values[2], "The passphrases do not match.");
+    values[2].zeroize();
+    Ok((
+        values[0].clone(),
+        Zeroizing::new(std::mem::take(&mut values[1])),
+    ))
+}
+
+enum Job {
+    Refresh,
+    Account {
+        username: String,
+        password: Zeroizing<String>,
+    },
+    Setting {
+        key: String,
+        value: Option<serde_json::Value>,
+    },
+    Service(bool),
+    Install,
+}
+
+/// What a job found out, and what to say about it.
+struct Outcome {
+    installed: bool,
+    state: Option<State>,
+    account: Result<Option<String>, String>,
+    fingerprint: Option<String>,
+    result: Result<Option<String>, String>,
+    saved_account: bool,
+}
+
+/// What this Mac's sharing looks like right now (local files and the
+/// daemon's state; no password asked).
+fn look(
+    identity: &Path,
+) -> (
+    bool,
+    Option<State>,
+    Result<Option<String>, String>,
+    Option<String>,
+) {
+    let daemon = crate::daemon::directory();
+    let state = daemon
+        .as_deref()
+        .and_then(|directory| crate::daemon::call(directory, &Call::State).ok())
+        .and_then(|reply| reply.state);
+    (
+        daemon.is_some(),
+        state,
+        portable_identity::stored_account(identity).map_err(|e| format!("{e:#}")),
+        portable_identity::fingerprint(identity).ok().flatten(),
+    )
+}
+
+/// Save the account. The running host holds its database, so it is
+/// stopped through the daemon for the change and started again after it.
+fn save_account(identity: &Path, username: &str, password: &str) -> anyhow::Result<String> {
+    if portable_identity::save_account(identity, username, password)? == Saved::Saved {
+        return Ok("Account saved.".into());
+    }
+    let directory = crate::daemon::directory()
+        .context("Another Teleport host is using this Mac's account. Quit it, then try again.")?;
+    let accepting = crate::daemon::call(&directory, &Call::State)?
+        .state
+        .is_some_and(|state| state.accepting);
+    ensure!(
+        accepting,
+        "Another Teleport host is using this Mac's account. Quit it, then try again."
+    );
+    crate::daemon::call(&directory, &Call::SetAccepting(false))?;
+    // The host ends its sessions first; the agent gives it 10 seconds.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let saved = loop {
+        match portable_identity::save_account(identity, username, password) {
+            Ok(Saved::Busy) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            other => break other,
+        }
+    };
+    let restarted = crate::daemon::call(&directory, &Call::SetAccepting(true));
+    ensure!(
+        saved? == Saved::Saved,
+        "Sharing did not stop in time. Nothing was changed."
+    );
+    restarted.context("Account saved, but sharing did not start again. Click Start.")?;
+    Ok("Account saved. Sharing restarted with it.".into())
+}
+
+fn run(identity: &Path, job: Job) -> Outcome {
+    let mut saved_account = false;
+    let result = match job {
+        Job::Refresh => Ok(None),
+        Job::Account { username, password } => {
+            let result = save_account(identity, &username, &password);
+            saved_account = result.is_ok();
+            result.map(Some)
+        }
+        Job::Setting { key, value } => crate::daemon::directory()
+            .context("The sharing service is not installed.")
+            .and_then(|directory| crate::daemon::call(&directory, &Call::SetConfig { key, value }))
+            .map(|_| Some("Saved. Sharing restarts with the new setting.".into())),
+        Job::Service(on) => crate::daemon::directory()
+            .context("The sharing service is not installed.")
+            .and_then(|directory| crate::daemon::call(&directory, &Call::SetAccepting(on)))
+            .map(|_| {
+                Some(if on {
+                    "Sharing is on.".into()
+                } else {
+                    "Sharing is off.".into()
+                })
+            }),
+        Job::Install => crate::daemon::install_from_app()
+            .map(|()| Some("The sharing service is installed.".into())),
+    };
+    let (installed, state, account, fingerprint) = look(identity);
+    Outcome {
+        installed,
+        state,
+        account,
+        fingerprint,
+        result: result.map_err(|e| format!("{e:#}")),
+        saved_account,
+    }
+}
+
+pub(in crate::launcher) struct MacHost {
+    /// This user's host identity directory.
+    identity: Result<PathBuf, String>,
+    /// Look at the system at all (off in tests).
+    probe: bool,
+    /// The sharing service is installed (its admin socket exists).
+    installed: bool,
+    state: Option<State>,
+    account: Result<Option<String>, String>,
+    fingerprint: Option<String>,
+    /// Username, passphrase, confirmation.
+    values: Zeroizing<[String; 3]>,
+    account_edited: bool,
+    /// The button waiting for a second click, and since when.
+    confirm: Option<(&'static str, Instant)>,
+    message: String,
+    pending: Option<mpsc::Receiver<Outcome>>,
+    last_refresh: Option<Instant>,
+    /// The section to show next (after saving the account).
+    go_to: Option<MacSection>,
+    edits: std::collections::BTreeMap<String, String>,
+    /// The home screen's reminder was put away.
+    dismissed: bool,
+    last_home_check: Option<Instant>,
+}
+
+impl MacHost {
+    pub(in crate::launcher) fn new() -> Self {
+        let probe = !cfg!(test);
+        let identity = if probe {
+            crate::daemon::default_identity().map_err(|e| format!("{e:#}"))
+        } else {
+            Err("test".into())
+        };
+        let mut host = Self {
+            dismissed: false,
+            identity,
+            probe,
+            installed: false,
+            state: None,
+            account: Ok(None),
+            fingerprint: None,
+            values: Zeroizing::new(std::array::from_fn(|_| String::new())),
+            account_edited: false,
+            confirm: None,
+            message: String::new(),
+            pending: None,
+            last_refresh: None,
+            go_to: None,
+            edits: Default::default(),
+            last_home_check: None,
+        };
+        host.dismissed = host.dismissed_file().is_some_and(|file| file.exists());
+        host.check_home();
+        host
+    }
+
+    /// Where putting the home reminder away is remembered.
+    fn dismissed_file(&self) -> Option<PathBuf> {
+        let identity = self.identity.as_ref().ok()?;
+        Some(identity.parent()?.join("setup-reminder-dismissed"))
+    }
+
+    /// Forget typed passphrases (leaving the page or the window).
+    pub(in crate::launcher) fn clear_secrets(&mut self) {
+        self.values[1].zeroize();
+        self.values[2].zeroize();
+        self.confirm = None;
+    }
+
+    /// Whether the home screen asks to finish setting up: the service is
+    /// installed, but this Mac has no account yet.
+    pub(in crate::launcher) fn reminder(&self) -> bool {
+        !self.dismissed && self.installed && matches!(self.account, Ok(None))
+    }
+
+    pub(in crate::launcher) fn dismiss(&mut self) {
+        self.dismissed = true;
+        if self.probe
+            && let Some(file) = self.dismissed_file()
+        {
+            if let Some(parent) = file.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(file, b"");
+        }
+    }
+
+    /// The home screen's quick look: two file checks, at most every few
+    /// seconds.
+    pub(in crate::launcher) fn check_home(&mut self) {
+        if !self.probe
+            || self
+                .last_home_check
+                .is_some_and(|when| when.elapsed() < Duration::from_secs(5))
+        {
+            return;
+        }
+        self.last_home_check = Some(Instant::now());
+        self.installed = crate::daemon::directory().is_some();
+        if let Ok(identity) = &self.identity {
+            self.account =
+                portable_identity::stored_account(identity).map_err(|e| format!("{e:#}"));
+        }
+    }
+
+    fn start(&mut self, job: Job) {
+        let Ok(identity) = self.identity.clone() else {
+            return;
+        };
+        if !self.probe {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(run(&identity, job));
+        });
+        self.pending = Some(receiver);
+        self.last_refresh = Some(Instant::now());
+    }
+
+    /// Collect a finished job; refresh every two seconds while shown.
+    fn poll(&mut self) {
+        if self
+            .confirm
+            .is_some_and(|(_, when)| when.elapsed() > CONFIRM)
+        {
+            self.confirm = None;
+            self.message = "Confirmation expired; no change made.".into();
+        }
+        if let Some(receiver) = &self.pending
+            && let Ok(outcome) = receiver.try_recv()
+        {
+            self.pending = None;
+            self.installed = outcome.installed;
+            self.state = outcome.state;
+            self.account = outcome.account;
+            self.fingerprint = outcome.fingerprint;
+            match outcome.result {
+                Ok(Some(message)) => self.message = message,
+                Ok(None) => {}
+                Err(error) => self.message = error,
+            }
+            if outcome.saved_account {
+                self.account_edited = false;
+                self.go_to = Some(MacSection::Sharing);
+                if self.state.as_ref().is_some_and(|s| s.accepting) {
+                    self.message
+                        .push_str(" Next, choose who can connect. Sharing starts within seconds.");
+                }
+            }
+        }
+        if self.pending.is_none()
+            && self
+                .last_refresh
+                .is_none_or(|when| when.elapsed() >= Duration::from_secs(2))
+        {
+            self.start(Job::Refresh);
+        }
+    }
+
+    /// A risky button needs a second click within `CONFIRM`.
+    fn confirmed(&mut self, button: &'static str, warning: &str) -> bool {
+        if self.confirm.is_some_and(|(b, _)| b == button) {
+            self.confirm = None;
+            return true;
+        }
+        self.confirm = Some((button, Instant::now()));
+        self.message = warning.into();
+        false
+    }
+
+    fn save_account(&mut self) {
+        if self.pending.is_some() {
+            return;
+        }
+        let existing = matches!(&self.account, Ok(Some(_)));
+        if existing
+            && !self.confirmed(
+                "account",
+                "Changing the account signs out devices that signed in with the old one. Click again to confirm.",
+            )
+        {
+            return;
+        }
+        match account_values(&mut self.values) {
+            Ok((username, password)) => {
+                self.message = "Saving…".into();
+                self.start(Job::Account { username, password });
+            }
+            Err(error) => self.message = format!("{error:#}"),
+        }
+    }
+
+    fn service(&mut self, on: bool) {
+        if self.pending.is_some()
+            || (!on
+                && !self.confirmed(
+                    "stop",
+                    "Stop sharing and end connected sessions? Click again to confirm.",
+                ))
+        {
+            return;
+        }
+        self.message = "Waiting for macOS…".into();
+        self.start(Job::Service(on));
+    }
+
+    fn setting(&mut self, key: String, value: Option<serde_json::Value>) {
+        if self.pending.is_some() {
+            return;
+        }
+        self.edits.remove(&key);
+        self.message = "Waiting for macOS…".into();
+        self.start(Job::Setting { key, value });
+    }
+
+    fn install(&mut self) {
+        if self.pending.is_some() {
+            return;
+        }
+        self.message = "Waiting for macOS…".into();
+        self.start(Job::Install);
+    }
+
+    /// The status line: a dot, what is going on, and whether Stop (true)
+    /// or Start (false) applies, if either.
+    fn status(&self) -> (Color32, String, Option<bool>) {
+        let grey = Color32::from_gray(141);
+        let account = matches!(&self.account, Ok(Some(_)));
+        match &self.state {
+            _ if !self.installed => (grey, "The sharing service is not installed".into(), None),
+            None => (grey, "The sharing service is not answering".into(), None),
+            Some(state) if !state.accepting => (grey, "Sharing is off".into(), Some(false)),
+            Some(state) if state.needs_setup || !account => (
+                AMBER,
+                "Set up an account to share this Mac".into(),
+                Some(true),
+            ),
+            Some(state) if state.user.is_none() => (
+                AMBER,
+                "Waiting for you to log in to the desktop".into(),
+                Some(true),
+            ),
+            Some(state) if state.host_running => {
+                let listen = state
+                    .settings
+                    .iter()
+                    .find(|s| s.key == "listen")
+                    .map(|s| s.value.clone())
+                    .unwrap_or_default();
+                let to = match reach(&listen).0 {
+                    Reach::ThisMac => "this Mac only",
+                    Reach::Network => "other computers",
+                    Reach::Other => "one address",
+                };
+                (GREEN, format!("Sharing is on · open to {to}"), Some(true))
+            }
+            Some(_) => (AMBER, "Sharing is starting".into(), Some(true)),
+        }
+    }
+}
+
+/// A button; red with "Click again to confirm" while it waits for that.
+fn action(ui: &mut Ui, host: &MacHost, id: &'static str, label: &str, primary: bool) -> bool {
+    let confirming = host.confirm.is_some_and(|(b, _)| b == id);
+    let button = if confirming {
+        Button::new(RichText::new("Click again to confirm").color(Color32::WHITE)).fill(DANGER)
+    } else if primary {
+        Button::new(RichText::new(label).color(Color32::WHITE)).fill(BLUE)
+    } else {
+        Button::new(label)
+    };
+    ui.add_enabled(
+        host.pending.is_none(),
+        button.min_size(vec2(0., 34.)).corner_radius(6),
+    )
+    .clicked()
+}
+
+fn fingerprint(ui: &mut Ui, host: &MacHost) {
+    caption(ui, "HOST FINGERPRINT");
+    ui.label(
+        RichText::new("Devices show it the first time they connect: check that it matches.")
+            .color(muted(ui)),
+    );
+    ui.add_space(4.);
+    mono(
+        ui,
+        host.fingerprint
+            .as_deref()
+            .unwrap_or("Created with the account."),
+    );
+}
+
+/// What a click in a section asks for.
+enum Click {
+    Account,
+    Service(bool),
+    Setting(String, Option<serde_json::Value>),
+    Install,
+    Section(MacSection),
+}
+
+impl Launcher {
+    /// Draw one This Mac section in `ui` (the settings content column).
+    pub(super) fn mac_section(&mut self, ui: &mut Ui, section: MacSection) {
+        let host = &mut self.mac;
+        host.poll();
+        let width = ui.available_width();
+        let mut click = None;
+        let (dot, label, toggle) = host.status();
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(10., 20.), Sense::hover());
+            ui.painter().circle_filled(r.center(), 4.5, dot);
+            ui.label(RichText::new(label).strong());
+            ui.with_layout(
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| match toggle {
+                    Some(true) if action(ui, host, "stop", "Stop", false) => {
+                        click = Some(Click::Service(false));
+                    }
+                    Some(false) if action(ui, host, "start", "Start", true) => {
+                        click = Some(Click::Service(true));
+                    }
+                    _ => {}
+                },
+            );
+        });
+        ui.add_space(10.);
+        ui.separator();
+        ui.add_space(12.);
+        let account = host.account.clone();
+        match section {
+            MacSection::Sharing => {
+                heading(
+                    ui,
+                    "Share this Mac",
+                    "Let your other devices connect to this Mac's screen.",
+                );
+                if !host.installed {
+                    ui.label(
+                        "Sharing needs Teleport's service, which runs in the background. \
+                         Installing it changes the system, so macOS asks for an administrator's password.",
+                    );
+                    ui.add_space(10.);
+                    if action(ui, host, "install", "Install sharing service", true) {
+                        click = Some(Click::Install);
+                    }
+                    ui.add_space(10.);
+                    ui.label(RichText::new("Or in Terminal:").color(muted(ui)));
+                    let program = crate::self_exe()
+                        .ok()
+                        .and_then(|p| std::fs::canonicalize(p).ok())
+                        .map_or_else(
+                            || "/Applications/Teleport.app/Contents/MacOS/teleport".to_owned(),
+                            |p| p.display().to_string(),
+                        );
+                    mono(ui, &format!("sudo '{program}' daemon install"));
+                } else {
+                    // 1. The account.
+                    caption(ui, "1  ACCOUNT");
+                    ui.label(match &account {
+                        Ok(Some(name)) => format!("✔  Devices sign in as {name}."),
+                        Ok(None) => {
+                            "Devices sign in with this Mac's Teleport account. It has none yet."
+                                .into()
+                        }
+                        Err(error) => format!("The account cannot be read: {error}"),
+                    });
+                    ui.add_space(6.);
+                    let (label, primary) = match &account {
+                        Ok(Some(_)) => ("Change account", false),
+                        _ => ("Create account", true),
+                    };
+                    if action(ui, host, "to-account", label, primary) {
+                        click = Some(Click::Section(MacSection::Account));
+                    }
+                    ui.add_space(16.);
+                    // 2. Who may connect.
+                    caption(ui, "2  WHO CAN CONNECT");
+                    let state = host.state.clone();
+                    match &state {
+                        None => {
+                            ui.label(
+                                RichText::new("Shown when the sharing service answers.")
+                                    .color(muted(ui)),
+                            );
+                        }
+                        Some(state) => {
+                            let listen = state
+                                .settings
+                                .iter()
+                                .find(|s| s.key == "listen")
+                                .map(|s| s.value.clone())
+                                .unwrap_or_default();
+                            let (now, port) = reach(&listen);
+                            let editable = state.local_overrides && host.pending.is_none();
+                            ui.add_enabled_ui(editable, |ui| {
+                                for (choice, title, detail) in [
+                                    (
+                                        Reach::ThisMac,
+                                        "Only this Mac",
+                                        format!("127.0.0.1:{port}. For trying it out."),
+                                    ),
+                                    (
+                                        Reach::Network,
+                                        "Other computers on my network",
+                                        format!("0.0.0.0:{port}. They still need the account to sign in."),
+                                    ),
+                                ] {
+                                    if ui.radio(now == choice, title).clicked()
+                                        && now != choice
+                                        && let Some(address) = listen_for(choice, port)
+                                    {
+                                        click = Some(Click::Setting(
+                                            "listen".into(),
+                                            Some(address.into()),
+                                        ));
+                                    }
+                                    ui.label(RichText::new(detail).size(13.).color(muted(ui)));
+                                    ui.add_space(4.);
+                                }
+                            });
+                            if now == Reach::Other {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Now: {} (set under Options).",
+                                        listen.as_str().unwrap_or_default()
+                                    ))
+                                    .color(muted(ui)),
+                                );
+                            }
+                            if !state.local_overrides {
+                                ui.label(
+                                    RichText::new(
+                                        "Managed by this Mac's system configuration; shown for reference.",
+                                    )
+                                    .color(muted(ui)),
+                                );
+                            }
+                            ui.add_space(16.);
+                            fingerprint(ui, host);
+                        }
+                    }
+                }
+            }
+            MacSection::Options => {
+                heading(
+                    ui,
+                    "Sharing options",
+                    "Changes ask for an administrator's password and restart sharing, which ends connected sessions.",
+                );
+                match host.state.clone() {
+                    None => {
+                        ui.label(
+                            RichText::new(if host.installed {
+                                "Shown when the sharing service answers."
+                            } else {
+                                "Install the sharing service first (under Sharing)."
+                            })
+                            .color(muted(ui)),
+                        );
+                    }
+                    Some(state) => {
+                        if !state.local_overrides {
+                            ui.label(
+                                RichText::new(
+                                    "Managed by this Mac's system configuration; shown for reference.",
+                                )
+                                .color(muted(ui)),
+                            );
+                            ui.add_space(8.);
+                        }
+                        let editable = state.local_overrides && host.pending.is_none();
+                        if let Some((key, value)) =
+                            settings_rows(ui, &state, &mut host.edits, editable, &mut host.message)
+                        {
+                            click = Some(Click::Setting(key, value));
+                        }
+                    }
+                }
+            }
+            MacSection::Account => {
+                heading(
+                    ui,
+                    "Teleport account",
+                    "One account for this Mac. Your devices sign in with it the first time they connect.",
+                );
+                ui.label(match &account {
+                    Ok(Some(name)) => format!("Current account: {name}"),
+                    Ok(None) => "No account yet.".into(),
+                    Err(error) => format!("The account cannot be read: {error}"),
+                });
+                ui.add_space(12.);
+                if !host.account_edited
+                    && host.values[0].is_empty()
+                    && let Ok(Some(name)) = &account
+                {
+                    host.values[0] = name.clone();
+                }
+                caption(ui, "USERNAME");
+                if input(
+                    ui,
+                    "mac-username",
+                    &mut host.values[0],
+                    "Letters, numbers, dots, dashes",
+                    false,
+                    width,
+                ) {
+                    host.account_edited = true;
+                }
+                ui.add_space(10.);
+                let half = (width - 12.) / 2.;
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        caption(ui, "PASSPHRASE");
+                        let _ = input(
+                            ui,
+                            "mac-password",
+                            &mut host.values[1],
+                            "12+ characters",
+                            true,
+                            half,
+                        );
+                    });
+                    ui.add_space(4.);
+                    ui.vertical(|ui| {
+                        caption(ui, "CONFIRM PASSPHRASE");
+                        let _ = input(
+                            ui,
+                            "mac-confirm",
+                            &mut host.values[2],
+                            "Repeat it",
+                            true,
+                            half,
+                        );
+                    });
+                });
+                ui.add_space(14.);
+                let save = if matches!(&account, Ok(Some(_))) {
+                    "Change account"
+                } else {
+                    "Create account"
+                };
+                if action(ui, host, "account", save, true) {
+                    click = Some(Click::Account);
+                }
+                ui.add_space(8.);
+                let note = if host.state.as_ref().is_some_and(|s| s.host_running) {
+                    "Changing it signs out devices that used the old one, and restarts sharing (macOS asks for an administrator's password)."
+                } else {
+                    "Not your Mac login: choose a separate passphrase. Changing it later signs out devices that used the old one."
+                };
+                ui.label(RichText::new(note).color(muted(ui)));
+                ui.add_space(18.);
+                fingerprint(ui, host);
+            }
+        }
+        match click {
+            Some(Click::Account) => host.save_account(),
+            Some(Click::Service(on)) => host.service(on),
+            Some(Click::Setting(key, value)) => host.setting(key, value),
+            Some(Click::Install) => host.install(),
+            Some(Click::Section(section)) => host.go_to = Some(section),
+            None => {}
+        }
+        if !host.message.is_empty() {
+            ui.add_space(14.);
+            ui.label(RichText::new(&host.message).color(muted(ui)));
+        }
+        if let Some(next) = host.go_to.take() {
+            host.clear_secrets();
+            self.settings_tab = tab_of(Section::Mac(next));
+        }
+    }
+}
+
+#[cfg(test)]
+impl MacHost {
+    /// A Mac with the service installed and sharing on, without an account,
+    /// and no background work.
+    pub(in crate::launcher) fn sample() -> Self {
+        let mut host = Self::new();
+        host.installed = true;
+        host.state = Some(State {
+            accepting: true,
+            user: Some("ej".into()),
+            host_running: false,
+            needs_setup: true,
+            local_overrides: true,
+            settings: serde_json::from_value(serde_json::json!([
+                {"key": "listen", "label": "Listen address", "kind": "address", "value": "127.0.0.1:4443", "changed": false},
+                {"key": "input", "label": "Allow keyboard and mouse control", "kind": "flag", "value": null, "changed": false},
+                {"key": "fps", "label": "Frames per second", "kind": "number", "value": 60, "changed": true},
+            ]))
+            .unwrap(),
+        });
+        host
+    }
+    pub(in crate::launcher) fn set_account(&mut self, name: Option<&str>) {
+        self.account = Ok(name.map(str::to_owned));
+        if let Some(state) = &mut self.state {
+            state.needs_setup = name.is_none();
+            state.host_running = name.is_some();
+        }
+    }
+    pub(in crate::launcher) fn message(&self) -> &str {
+        &self.message
+    }
+    pub(in crate::launcher) fn confirming(&self) -> bool {
+        self.confirm.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listen_addresses_say_who_can_connect() {
+        use serde_json::json;
+        assert_eq!(reach(&json!(null)), (Reach::ThisMac, 4443));
+        assert_eq!(reach(&json!("127.0.0.1:4443")), (Reach::ThisMac, 4443));
+        assert_eq!(reach(&json!("[::1]:5000")), (Reach::ThisMac, 5000));
+        assert_eq!(reach(&json!("0.0.0.0:4443")), (Reach::Network, 4443));
+        assert_eq!(reach(&json!("[::]:4443")), (Reach::Network, 4443));
+        assert_eq!(reach(&json!("192.168.1.5:4443")), (Reach::Other, 4443));
+        assert_eq!(
+            listen_for(Reach::Network, 5000).as_deref(),
+            Some("0.0.0.0:5000")
+        );
+        assert_eq!(
+            listen_for(Reach::ThisMac, 4443).as_deref(),
+            Some("127.0.0.1:4443")
+        );
+        assert_eq!(listen_for(Reach::Other, 4443), None);
+    }
+
+    #[test]
+    fn the_account_form_follows_the_set_password_rules() {
+        let form = |a: &str, b: &str, c: &str| [a.to_owned(), b.to_owned(), c.to_owned()];
+        let mut values = form("studio", "short", "short");
+        assert!(account_values(&mut values).is_err());
+        let mut values = form("bad name", "a strong passphrase", "a strong passphrase");
+        assert!(account_values(&mut values).is_err());
+        let mut values = form("studio", "a strong passphrase", "a different one!!");
+        assert!(account_values(&mut values).is_err());
+        // A mistake keeps what was typed, for correcting.
+        assert_eq!(values[1], "a strong passphrase");
+        let mut values = form("studio", "a strong passphrase", "a strong passphrase");
+        let (username, password) = account_values(&mut values).unwrap();
+        assert_eq!(username, "studio");
+        assert_eq!(password.as_str(), "a strong passphrase");
+        // Neither copy stays in the form.
+        assert!(values[1].is_empty() && values[2].is_empty());
+    }
+
+    #[test]
+    fn replacing_the_account_needs_a_second_click() {
+        let mut host = MacHost::sample();
+        host.set_account(Some("ej"));
+        host.values[0] = "ej".into();
+        host.values[1] = "a strong passphrase".into();
+        host.values[2] = "a strong passphrase".into();
+        host.save_account();
+        assert!(host.confirming());
+        assert!(host.message().contains("Click again"));
+        // Nothing taken yet.
+        assert_eq!(host.values[1], "a strong passphrase");
+        host.save_account();
+        assert!(!host.confirming());
+        assert!(host.values[1].is_empty() && host.values[2].is_empty());
+        assert_eq!(host.message(), "Saving…");
+        // A first account needs no confirmation; a mismatch says so.
+        let mut host = MacHost::sample();
+        host.values[0] = "ej".into();
+        host.values[1] = "a strong passphrase".into();
+        host.values[2] = "another passphrase".into();
+        host.save_account();
+        assert!(!host.confirming());
+        assert_eq!(host.message(), "The passphrases do not match.");
+        // Leaving the page forgets both.
+        host.clear_secrets();
+        assert!(host.values[1].is_empty() && host.values[2].is_empty());
+    }
+
+    #[test]
+    fn the_status_says_what_to_do_next() {
+        let mut host = MacHost::sample();
+        assert_eq!(
+            host.status().1,
+            "Set up an account to share this Mac",
+            "installed, no account"
+        );
+        assert!(host.reminder());
+        host.set_account(Some("ej"));
+        assert!(
+            host.status()
+                .1
+                .starts_with("Sharing is on · open to this Mac only")
+        );
+        assert!(!host.reminder());
+        host.state.as_mut().unwrap().accepting = false;
+        assert_eq!(
+            host.status(),
+            (
+                Color32::from_gray(141),
+                "Sharing is off".into(),
+                Some(false)
+            )
+        );
+        host.installed = false;
+        assert_eq!(host.status().2, None);
+        assert!(!host.reminder());
+        let mut host = MacHost::sample();
+        host.dismiss();
+        assert!(!host.reminder());
+    }
+}
