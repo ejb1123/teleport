@@ -287,8 +287,9 @@ fn managed_active_session_revokes_while_legacy_trust_survives() {
             !finish(&mut revoked).0.success(),
             "revoked credential reconnected"
         );
-        host_output.expect("rejected unauthorized client", |line| {
-            line.contains("rejected unauthorized client")
+        // The host's typed refusal (`refuse_request` in src/host.rs).
+        host_output.expect("the typed refusal", |line| {
+            line.contains("did not accept the sign-in")
         });
     }
     assert_connects(&address, &legacy);
