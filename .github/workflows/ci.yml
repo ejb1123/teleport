@@ -12,7 +12,9 @@ permissions:
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # A new push to a pull request stops the run it replaces. Runs on main
+  # finish: macos-intel-cache fills a cache that later runs and releases use.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   TELEPORT_TEST_SKIP_UNAVAILABLE: '1'
@@ -27,13 +29,46 @@ env:
 # TELEPORT_TEST_SKIP_UNAVAILABLE=1 (src/test_env.rs), or without
 # TELEPORT_TEST_HARDWARE=1 / TELEPORT_TEST_PORTAL=1.
 #
-# Linux runs as three parallel jobs: lints and unit tests, the integration
-# tests against the development build, and the Nix package with the same
-# tests against it. Each restores the Nix store cache (.github/actions/nix)
-# and one shared Cargo cache, which only the lint job (whose
-# `cargo test` builds every test target) saves.
+# The jobs run in parallel. Linux: lints and unit tests; the integration
+# tests against the development build; the binary's ignored tests in two
+# halves (`media::` and the rest); the Nix package and the same integration
+# tests against it; the package's tests inside the Nix sandbox. macOS: lints
+# and unit tests; the package and its sandbox tests. Each restores the Nix
+# store cache (.github/actions/nix) and, where it compiles, one shared Cargo
+# cache per OS that only the lint jobs (whose `cargo test` builds every test
+# target) save. `ci` sums the results up for branch protection.
 jobs:
+  # Pull requests that change only documentation skip the Rust and Nix jobs
+  # (nothing compiled reads docs/ or *.md).
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ steps.files.outputs.code }}
+    steps:
+      - id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          if [ -z "$PR" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename' > files
+          cat files
+          if grep -Ev '^docs/|\.md$' files | grep -q .; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+
   lint:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -50,6 +85,8 @@ jobs:
         run: nix develop --command bash -c 'cargo clippy --locked --all-targets -- -D warnings && cargo test --locked'
 
   integration:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -61,7 +98,35 @@ jobs:
           save-if: false
       - name: Real QUIC video, authentication, X11 input and native window tests
         run: nix develop --command cargo test --locked --test smoke --test multi_monitor --test ffmpeg_interop -- --ignored --nocapture
+      - name: Native toolbar and launcher interaction tests
+        run: nix develop --command cargo test --locked --test ui -- --ignored --nocapture
+      - name: Host settings, revocation and agent forwarding
+        run: nix develop --command cargo test --locked --test host_ui --test daemon --test access_smoke --test forwarding_smoke --test metrics -- --ignored --nocapture
+
+  # The binary's ignored tests, in two halves that together are all of
+  # them: test names containing `media::`, and every other one.
+  library:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {part: 'media', filter: 'media::'}
+          - {part: 'other', filter: '--skip media::'}
+    name: library (${{ matrix.part }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: ./.github/actions/nix
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: dev
+          save-if: false
       - name: Legacy GStreamer and direct FFmpeg library integration tests
+        env:
+          FILTER: ${{ matrix.filter }}
         run: |
           # The NV12 renderer test needs an X display and SDL's OpenGL
           # renderer. The runner has no GPU and no /run/opengl-driver, so give
@@ -77,16 +142,16 @@ jobs:
           trap 'kill "$xvfb"' EXIT
           read -r display < "$fifo"
           test -n "$display"
+          # FILTER is one or two words (a name filter, or --skip and one).
+          # shellcheck disable=SC2086
           nix develop --command env TELEPORT_VIDEO_BACKEND=gstreamer DISPLAY=":$display" \
             LD_LIBRARY_PATH="$mesa/lib" LIBGL_DRIVERS_PATH="$mesa/lib/dri" \
             __EGL_VENDOR_LIBRARY_FILENAMES="$mesa/share/glvnd/egl_vendor.d/50_mesa.json" \
-            cargo test --locked --bin teleport -- --ignored --nocapture
-      - name: Native toolbar and launcher interaction tests
-        run: nix develop --command cargo test --locked --test ui -- --ignored --nocapture
-      - name: Host settings, revocation and agent forwarding
-        run: nix develop --command cargo test --locked --test host_ui --test daemon --test access_smoke --test forwarding_smoke --test metrics -- --ignored --nocapture
+            cargo test --locked --bin teleport -- --ignored --nocapture $FILTER
 
   package:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     permissions:
@@ -101,10 +166,15 @@ jobs:
         with:
           shared-key: dev
           save-if: false
-      - name: PipeWire HDR negotiation regression
-        run: nix build .#checks.x86_64-linux.pipewire-hdr --no-link
-      - name: Build wrapped native package
-        run: nix build --print-build-logs
+      - name: Build wrapped native package (and, meanwhile, the test harness)
+        run: |
+          # The tests below run against ./result/bin/teleport; their harness
+          # is the development build, compiled while Nix builds the package.
+          nix develop --command cargo test --locked --no-run --test package_env --test smoke --test ui \
+            --test host_ui --test daemon --test access_smoke --test forwarding_smoke --test metrics &
+          harness=$!
+          nix build --print-build-logs
+          wait "$harness"
       - name: Check packaged media plugins
         run: ./result/bin/teleport doctor
       - name: Check Linux package with foreign SDL and font configuration
@@ -121,12 +191,43 @@ jobs:
       - name: Test packaged host settings and forwarding
         run: nix develop --command env TELEPORT_TEST_BINARY=./result/bin/teleport cargo test --locked --test host_ui --test daemon --test access_smoke --test forwarding_smoke --test metrics -- --ignored --nocapture
       # This job has built or fetched everything the other Linux jobs use.
-      - uses: ./.github/actions/nix-cache-save
+      # Saved after failed tests too: what was built is still valid.
+      - if: ${{ !cancelled() }}
+        uses: ./.github/actions/nix-cache-save
         with:
           key: ${{ steps.nix.outputs.key }}
           hit: ${{ steps.nix.outputs.hit }}
 
-  macos:
+  # `cargo test --release` and the PAM helper's test inside the Nix sandbox
+  # (checks.<system>.teleport-tests), and the PipeWire HDR check.
+  nix-tests:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: ./.github/actions/nix
+      - name: Package tests in the Nix sandbox and PipeWire HDR negotiation regression
+        run: nix build --print-build-logs --no-link .#checks.x86_64-linux.teleport-tests .#checks.x86_64-linux.pipewire-hdr
+
+  macos-lint:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: macos-15
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: ./.github/actions/nix
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: dev
+      - name: Lints and unit tests
+        run: nix develop --command bash -c 'cargo clippy --locked --all-targets -- -D warnings && cargo test --locked'
+
+  macos-package:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: macos-15
     timeout-minutes: 75
     permissions:
@@ -136,18 +237,14 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - id: nix
         uses: ./.github/actions/nix
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          shared-key: dev
-      - name: Lints and unit tests
-        run: nix develop --command bash -c 'cargo clippy --locked --all-targets -- -D warnings && cargo test --locked'
-      - name: Build wrapped native package
-        run: nix build --print-build-logs
+      - name: Build wrapped native package and its tests in the Nix sandbox
+        run: nix build --print-build-logs .#default .#checks.aarch64-darwin.teleport-tests
       - name: Check packaged media plugins
         run: ./result/bin/teleport doctor
       - name: Check Nix-dependent Mac application launcher
         run: test -x result/Applications/Teleport.app/Contents/MacOS/teleport
-      - uses: ./.github/actions/nix-cache-save
+      - if: ${{ !cancelled() }}
+        uses: ./.github/actions/nix-cache-save
         with:
           key: ${{ steps.nix.outputs.key }}
           hit: ${{ steps.nix.outputs.hit }}
@@ -156,7 +253,7 @@ jobs:
   # macos-15-intel job restores the Cargo dependencies and patched
   # GStreamer instead of building them (about 25 of its 39 minutes). Runs
   # on main and by hand, and builds only when no cache exists for the
-  # current Nix and Cargo files; `nix build` also runs the package's tests.
+  # current Nix and Cargo files.
   macos-intel-cache:
     if: github.event_name != 'pull_request'
     runs-on: macos-15-intel
@@ -178,3 +275,19 @@ jobs:
         with:
           key: ${{ steps.nix.outputs.key }}
           hit: ${{ steps.nix.outputs.hit }}
+
+  # One required check for branch protection: passes when every job above
+  # passed or was skipped (documentation-only pull requests).
+  ci:
+    if: always()
+    needs: [changes, lint, integration, library, package, nix-tests, macos-lint, macos-package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for result in $RESULTS; do
+            case "$result" in success | skipped) ;; *) exit 1 ;; esac
+          done

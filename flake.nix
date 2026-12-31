@@ -114,6 +114,7 @@
         in
         {
           applemedia-lowlatency = import ./nix/gst-applemedia-lowlatency-check.nix { inherit pkgs; };
+          teleport-tests = self.packages.${system}.default.tests.cargo;
         }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           pipewire-hdr = import ./nix/pipewire-hdr-check.nix { inherit pkgs; };
@@ -209,21 +210,34 @@
               cargoCheckCommand = "true";
             }
           );
-          teleport = craneLib.buildPackage (
+          # The tests (`cargo test --release` and the PAM helper's), apart
+          # from the package so the two build in parallel and the package is
+          # ready without waiting for them: `nix flake check`, CI and the
+          # release workflow build `checks.<system>.teleport-tests`.
+          teleportTests = craneLib.cargoTest (
             cargoArgs
             // {
               inherit cargoArtifacts;
-              postBuild = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
-                $CC -O2 -Wall -Wextra -Werror packaging/pam/teleport-pam.c -o teleport-pam -lpam
-              '';
+              doInstallCargoArtifacts = false;
               # The UI font the wrapper sets, for the unit tests that draw
               # text (the sandbox has no fonts of its own).
-              preCheck = ''
+              preBuild = ''
                 export TELEPORT_FONT=${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf
               ''
               + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
                 $CC -O2 -Wall -Wextra -Werror packaging/pam/test-teleport-pam.c -o test-teleport-pam
                 ./test-teleport-pam
+              '';
+            }
+          );
+          teleport = craneLib.buildPackage (
+            cargoArgs
+            // {
+              inherit cargoArtifacts;
+              doCheck = false;
+              passthru.tests.cargo = teleportTests;
+              postBuild = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+                $CC -O2 -Wall -Wextra -Werror packaging/pam/teleport-pam.c -o teleport-pam -lpam
               '';
               postInstall = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
                 install -Dm755 teleport-pam $out/libexec/teleport-pam
