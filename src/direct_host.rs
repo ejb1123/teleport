@@ -47,8 +47,10 @@ pub struct Options {
 /// The session's privacy mode (macOS): the helper blanking the displays.
 #[cfg(target_os = "macos")]
 type Blank = Option<crate::screen_blank::Blanker>;
+/// No privacy mode on other direct hosts: nothing to hold.
 #[cfg(not(target_os = "macos"))]
-type Blank = ();
+#[derive(Default)]
+struct Blank;
 
 /// One independently decodable group per IDR. No raw frames cross this boundary.
 pub struct Output {
