@@ -21,13 +21,23 @@
 //! - if the helper itself dies, the WindowServer restores the screens.
 //!
 //! While blanked, the helper re-blanks any online display whose gamma is not
-//! black: on display reconfiguration (a display plugged in, mode change,
-//! wake) at once, and otherwise on its next tick (Night Shift, other apps).
+//! black whenever something may have reset it, each an OS event on the
+//! helper's run loop: display reconfiguration (plugged in, mode change,
+//! display wake), system wake, screen lock and unlock, screensaver start and
+//! stop, and ColorSync display profile changes (Night Shift, True Tone,
+//! profile switches). Another app writing gamma tables raises no event at
+//! all; the host's heartbeat (below) is the only regular wake-up, and each
+//! one re-checks the displays too.
+//!
+//! Nothing in the helper waits on a fixed tick: it sleeps on its run loop
+//! until an event, a heartbeat, stdin closing or a signal wakes it. The one
+//! deadline is the heartbeat timeout, which exists because a hung host emits
+//! no event (exit closes the pipe; a hang closes nothing).
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::BTreeSet,
     io::{BufRead, Read, Write},
-    sync::atomic::{AtomicBool, AtomicI32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
     time::{Duration, Instant},
 };
 
@@ -44,10 +54,12 @@ pub enum PrivacyMode {
 }
 
 /// The helper restores the displays when heartbeats stop for this long.
+/// Time-based by necessity: the host's exit closes the helper's stdin (a
+/// signal), but a hung host (deadlocked runtime, stopped process) closes
+/// nothing and sends nothing; missing heartbeats are the only evidence.
 pub const GUARD_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often the host proves it is alive (see [`GUARD_TIMEOUT`]).
 const HEARTBEAT: Duration = Duration::from_secs(1);
-/// How often the helper checks heartbeats and re-blanks displays.
-const TICK: Duration = Duration::from_millis(250);
 
 /// What the host does when a session's client declares its features.
 #[derive(Debug, PartialEq, Eq)]
@@ -90,10 +102,11 @@ pub enum Signal {
     Closed,
     /// SIGTERM, SIGINT or SIGHUP.
     Stop,
-    /// A display was added, removed or reconfigured.
-    Reconfigured,
-    /// Time passed.
-    Tick,
+    /// Something may have reset a gamma table: display reconfiguration,
+    /// wake, lock/unlock, screensaver, ColorSync profile change.
+    Refresh,
+    /// The helper woke at [`Blanking::deadline`] (no heartbeat since).
+    Deadline,
 }
 
 /// The helper's state, driven by [`Signal`]s at given instants.
@@ -150,22 +163,29 @@ impl<D: Displays> Blanking<D> {
         let reason = match signal {
             Signal::Beat => {
                 self.last_beat = now;
+                // Other apps' gamma writes raise no event: catch them here.
+                self.apply();
                 return Ok(());
             }
             Signal::Closed => "host exited",
             Signal::Stop => "stopped",
-            Signal::Reconfigured | Signal::Tick
-                if now.saturating_duration_since(self.last_beat) >= self.timeout =>
-            {
+            Signal::Refresh | Signal::Deadline if now >= self.deadline() => {
                 "no heartbeat from the host"
             }
-            Signal::Reconfigured | Signal::Tick => {
+            Signal::Refresh => {
                 self.apply();
                 return Ok(());
             }
+            // Woken early (a heartbeat moved the deadline): nothing to do.
+            Signal::Deadline => return Ok(()),
         };
         self.restore();
         Err(reason)
+    }
+
+    /// When the host is given up as hung, unless a heartbeat comes first.
+    pub fn deadline(&self) -> Instant {
+        self.last_beat + self.timeout
     }
 
     pub fn restore(&mut self) {
@@ -222,7 +242,71 @@ mod core_graphics {
     unsafe extern "C" {
         pub static kCFRunLoopDefaultMode: *const c_void;
         pub fn CFRunLoopRunInMode(mode: *const c_void, seconds: f64, once: u8) -> i32;
+        pub fn CFRunLoopGetCurrent() -> *mut c_void;
+        pub fn CFRunLoopWakeUp(run_loop: *mut c_void);
+        pub fn CFRunLoopSourceCreate(
+            allocator: *const c_void,
+            order: isize,
+            context: *mut SourceContext,
+        ) -> *mut c_void;
+        pub fn CFRunLoopSourceSignal(source: *mut c_void);
+        pub fn CFRunLoopAddSource(run_loop: *mut c_void, source: *mut c_void, mode: *const c_void);
+        pub fn CFNotificationCenterGetDistributedCenter() -> *mut c_void;
+        pub fn CFNotificationCenterAddObserver(
+            center: *mut c_void,
+            observer: *const c_void,
+            callback: extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                *const c_void,
+                *const c_void,
+                *const c_void,
+            ),
+            name: *const c_void,
+            object: *const c_void,
+            behavior: isize,
+        );
+        pub fn CFStringCreateWithCString(
+            allocator: *const c_void,
+            text: *const std::ffi::c_char,
+            encoding: u32,
+        ) -> *const c_void;
     }
+
+    /// `CFRunLoopSourceContext` (version 0).
+    #[repr(C)]
+    pub struct SourceContext {
+        pub version: isize,
+        pub info: *mut c_void,
+        pub retain: Option<extern "C" fn(*const c_void) -> *const c_void>,
+        pub release: Option<extern "C" fn(*const c_void)>,
+        pub copy_description: Option<extern "C" fn(*const c_void) -> *const c_void>,
+        pub equal: Option<extern "C" fn(*const c_void, *const c_void) -> u8>,
+        pub hash: Option<extern "C" fn(*const c_void) -> usize>,
+        pub schedule: Option<extern "C" fn(*mut c_void, *mut c_void, *const c_void)>,
+        pub cancel: Option<extern "C" fn(*mut c_void, *mut c_void, *const c_void)>,
+        pub perform: Option<extern "C" fn(*mut c_void)>,
+    }
+
+    pub const RUN_FINISHED: i32 = 1;
+    pub const UTF8: u32 = 0x0800_0100;
+    pub const DELIVER_IMMEDIATELY: isize = 4;
+
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        pub fn IORegisterForSystemPower(
+            refcon: *mut c_void,
+            port: *mut *mut c_void,
+            callback: extern "C" fn(*mut c_void, u32, u32, *mut c_void),
+            notifier: *mut u32,
+        ) -> u32;
+        pub fn IONotificationPortGetRunLoopSource(port: *mut c_void) -> *mut c_void;
+        pub fn IOAllowPowerChange(root: u32, notification: isize) -> i32;
+    }
+
+    pub const CAN_SYSTEM_SLEEP: u32 = 0xe000_0270;
+    pub const SYSTEM_WILL_SLEEP: u32 = 0xe000_0280;
+    pub const SYSTEM_HAS_POWERED_ON: u32 = 0xe000_0300;
 }
 
 /// The Mac's displays, through their gamma tables.
@@ -281,18 +365,150 @@ impl Displays for CoreGraphics {
     }
 }
 
-static RECONFIGURED: AtomicBool = AtomicBool::new(false);
-static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
+/// Set by the run loop's event callbacks (on the helper's main thread).
+static REFRESH: AtomicBool = AtomicBool::new(false);
+/// `IORegisterForSystemPower`'s root port, to acknowledge sleep.
+static POWER_ROOT: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(target_os = "macos")]
 extern "C" fn reconfigured(_display: u32, flags: u32, _user: *mut std::ffi::c_void) {
     if flags & core_graphics::BEGIN_CONFIGURATION == 0 {
-        RECONFIGURED.store(true, Ordering::SeqCst);
+        REFRESH.store(true, Ordering::SeqCst);
     }
 }
 
-extern "C" fn stop_signal(signal: libc::c_int) {
-    STOP_SIGNAL.store(signal, Ordering::SeqCst);
+#[cfg(target_os = "macos")]
+extern "C" fn notified(
+    _center: *mut std::ffi::c_void,
+    _observer: *mut std::ffi::c_void,
+    _name: *const std::ffi::c_void,
+    _object: *const std::ffi::c_void,
+    _info: *const std::ffi::c_void,
+) {
+    REFRESH.store(true, Ordering::SeqCst);
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn power(
+    _refcon: *mut std::ffi::c_void,
+    _service: u32,
+    message: u32,
+    argument: *mut std::ffi::c_void,
+) {
+    use core_graphics::*;
+    match message {
+        // Never delay sleep: acknowledge at once.
+        CAN_SYSTEM_SLEEP | SYSTEM_WILL_SLEEP => {
+            // SAFETY: the root port from IORegisterForSystemPower and the
+            // message's own notification id.
+            unsafe { IOAllowPowerChange(POWER_ROOT.load(Ordering::SeqCst), argument as isize) };
+        }
+        SYSTEM_HAS_POWERED_ON => REFRESH.store(true, Ordering::SeqCst),
+        _ => {}
+    }
+}
+
+/// Distributed notifications after which a gamma table may be reset.
+#[cfg(target_os = "macos")]
+const NOTIFICATIONS: &[&std::ffi::CStr] = &[
+    c"com.apple.screenIsLocked",
+    c"com.apple.screenIsUnlocked",
+    c"com.apple.screensaver.didstart",
+    c"com.apple.screensaver.didstop",
+    // kColorSyncDisplayDeviceProfilesNotification: Night Shift, True Tone
+    // and profile changes reload the display's ColorSync tables.
+    c"com.apple.ColorSync.DisplayProfileNotification",
+    c"com.apple.ColorSync.DeviceProfilesNotification",
+];
+
+/// Register every gamma-resetting event source on this thread's run loop.
+#[cfg(target_os = "macos")]
+fn watch_events(run_loop: *mut std::ffi::c_void) {
+    use core_graphics::*;
+    // SAFETY: the callbacks only store to atomics (and acknowledge sleep);
+    // they run on this thread's run loop. Strings and ports live for the
+    // process (the helper exits when the session ends).
+    unsafe {
+        CGDisplayRegisterReconfigurationCallback(reconfigured, std::ptr::null_mut());
+        let center = CFNotificationCenterGetDistributedCenter();
+        for name in NOTIFICATIONS {
+            let name = CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), UTF8);
+            CFNotificationCenterAddObserver(
+                center,
+                // Any unique, non-null observer token.
+                &REFRESH as *const AtomicBool as *const _,
+                notified,
+                name,
+                std::ptr::null(),
+                DELIVER_IMMEDIATELY,
+            );
+        }
+        let mut port = std::ptr::null_mut();
+        let mut notifier = 0;
+        let root = IORegisterForSystemPower(std::ptr::null_mut(), &mut port, power, &mut notifier);
+        if root == 0 || port.is_null() {
+            tracing::warn!("cannot watch system wake; heartbeats still re-check the displays");
+        } else {
+            POWER_ROOT.store(root, Ordering::SeqCst);
+            CFRunLoopAddSource(
+                run_loop,
+                IONotificationPortGetRunLoopSource(port),
+                kCFRunLoopDefaultMode,
+            );
+        }
+    }
+}
+
+/// Wakes the helper's run loop from another thread: a version-0 source
+/// that is signalled, then the loop woken (the documented cross-thread
+/// pattern; a source signalled while the loop is busy stays signalled for
+/// its next run, so no wake-up is lost). The source also keeps the run loop
+/// from finishing for lack of sources.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+struct Waker {
+    run_loop: *mut std::ffi::c_void,
+    source: *mut std::ffi::c_void,
+}
+#[cfg(target_os = "macos")]
+// SAFETY: only used with CFRunLoopSourceSignal and CFRunLoopWakeUp, which
+// are thread-safe; both objects live as long as the process.
+unsafe impl Send for Waker {}
+#[cfg(target_os = "macos")]
+extern "C" fn woken(_info: *mut std::ffi::c_void) {}
+#[cfg(target_os = "macos")]
+impl Waker {
+    /// For this thread's run loop.
+    fn current() -> Self {
+        use core_graphics::*;
+        let mut context = SourceContext {
+            version: 0,
+            info: std::ptr::null_mut(),
+            retain: None,
+            release: None,
+            copy_description: None,
+            equal: None,
+            hash: None,
+            schedule: None,
+            cancel: None,
+            perform: Some(woken),
+        };
+        // SAFETY: CF copies the context; the source and run loop are never
+        // released (the helper exits with the session).
+        unsafe {
+            let run_loop = CFRunLoopGetCurrent();
+            let source = CFRunLoopSourceCreate(std::ptr::null(), 0, &mut context);
+            CFRunLoopAddSource(run_loop, source, kCFRunLoopDefaultMode);
+            Self { run_loop, source }
+        }
+    }
+    fn wake(self) {
+        // SAFETY: see the Send impl.
+        unsafe {
+            core_graphics::CFRunLoopSourceSignal(self.source);
+            core_graphics::CFRunLoopWakeUp(self.run_loop);
+        }
+    }
 }
 
 /// The first line the helper prints: `blanked <black> <refused>`.
@@ -320,34 +536,46 @@ fn parse_ready(line: &str) -> Result<(usize, usize)> {
 /// goes away, stops sending heartbeats, or a signal arrives.
 #[cfg(target_os = "macos")]
 pub fn helper(timeout: Duration) -> Result<()> {
-    // SAFETY: the handler only stores to an atomic.
-    unsafe {
+    // Termination signals are taken by a thread in sigwait (no handler that
+    // could not safely wake the run loop). Blocked before any thread starts,
+    // so every thread inherits the mask.
+    // SAFETY: plain signal-set calls on a local set.
+    let stops = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
         for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-            libc::signal(
-                signal,
-                stop_signal as extern "C" fn(libc::c_int) as libc::sighandler_t,
-            );
+            libc::sigaddset(&mut set, signal);
         }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-    }
-    let (sender, beats) = std::sync::mpsc::channel();
+        set
+    };
+    let waker = Waker::current();
+    let (sender, signals) = std::sync::mpsc::channel();
+    let beats = sender.clone();
     std::thread::spawn(move || {
         let mut input = std::io::stdin().lock();
         let mut buffer = [0u8; 64];
         loop {
             let alive = matches!(input.read(&mut buffer), Ok(count) if count > 0);
             let signal = if alive { Signal::Beat } else { Signal::Closed };
-            if sender.send(signal).is_err() || !alive {
+            let sent = beats.send(signal).is_ok();
+            waker.wake();
+            if !sent || !alive {
                 break;
             }
         }
     });
+    std::thread::spawn(move || {
+        let mut signal = 0;
+        // SAFETY: waits for one of the blocked signals.
+        if unsafe { libc::sigwait(&stops, &mut signal) } == 0 {
+            let _ = sender.send(Signal::Stop);
+            waker.wake();
+        }
+    });
     let mut blanking = Blanking::new(CoreGraphics, timeout, Instant::now());
-    // SAFETY: the callback only stores to an atomic; it runs on this
-    // thread's run loop, below.
-    unsafe {
-        core_graphics::CGDisplayRegisterReconfigurationCallback(reconfigured, std::ptr::null_mut());
-    }
+    watch_events(waker.run_loop);
     let (blanked, failed) = blanking.apply();
     let mut stdout = std::io::stdout();
     let _ = stdout.write_all(ready_line(blanked, failed).as_bytes());
@@ -358,23 +586,30 @@ pub fn helper(timeout: Duration) -> Result<()> {
     }
     tracing::info!(displays = blanked, refused = failed, "screens blanked");
     loop {
+        // Sleep until an event source fires, another thread stops the run
+        // loop (heartbeat, stdin closed, signal), or the heartbeat deadline.
+        let wait = blanking
+            .deadline()
+            .saturating_duration_since(Instant::now());
         // SAFETY: the default mode constant is a valid CFString.
-        unsafe {
+        let result = unsafe {
             core_graphics::CFRunLoopRunInMode(
                 core_graphics::kCFRunLoopDefaultMode,
-                TICK.as_secs_f64(),
-                0,
-            );
+                wait.as_secs_f64(),
+                1,
+            )
+        };
+        // Never spin: the waker's source keeps the loop from finishing.
+        ensure!(
+            result != core_graphics::RUN_FINISHED,
+            "the helper's run loop has no sources"
+        );
+        let mut pending: Vec<Signal> = signals.try_iter().collect();
+        if REFRESH.swap(false, Ordering::SeqCst) {
+            pending.push(Signal::Refresh);
         }
-        let mut signals: Vec<Signal> = beats.try_iter().collect();
-        if STOP_SIGNAL.load(Ordering::SeqCst) != 0 {
-            signals.push(Signal::Stop);
-        }
-        if RECONFIGURED.swap(false, Ordering::SeqCst) {
-            signals.push(Signal::Reconfigured);
-        }
-        signals.push(Signal::Tick);
-        for signal in signals {
+        pending.push(Signal::Deadline);
+        for signal in pending {
             if let Err(reason) = blanking.handle(signal, Instant::now()) {
                 tracing::info!(reason, "screens restored");
                 return Ok(());
@@ -404,7 +639,9 @@ impl Blanker {
         let mut child = command
             .arg("screen-blank")
             .arg("--timeout-secs")
-            // Manual tests shorten it to see a hung host restored.
+            // Manual tests shorten it to see a hung host restored while
+            // keeping any blanking of a real display under a few seconds
+            // (unit tests use an injected clock instead).
             .arg(
                 std::env::var("TELEPORT_SCREEN_BLANK_GUARD_SECS")
                     .ok()
@@ -422,30 +659,31 @@ impl Blanker {
             child: Some(child),
             heartbeat: None,
         };
-        // The helper answers right after its first pass over the displays;
-        // its log lines (also on stdout) pass through to the host's. On a
-        // timeout the reader is unblocked when `blanker` kills it.
-        let reply = tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio::task::spawn_blocking(move || {
-                let mut reader = std::io::BufReader::new(stdout);
-                let mut line = String::new();
-                while reader.read_line(&mut line)? > 0 && !line.starts_with("blanked ") {
-                    print!("{line}");
-                    line.clear();
-                }
-                std::thread::spawn(move || std::io::copy(&mut reader, &mut std::io::stdout()));
-                Ok::<_, std::io::Error>(line)
-            }),
-        )
+        // Wait for the helper's answer (after its first pass over the
+        // displays) or its exit, whichever comes first: an exit closes its
+        // stdout, which ends the read with no answer. Its log lines (also on
+        // stdout) pass through to the host's. A cancelled start (the viewer
+        // left) drops `blanker`, which kills the helper and so ends the read.
+        let reply = tokio::task::spawn_blocking(move || {
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut line = String::new();
+            while reader.read_line(&mut line)? > 0 && !line.starts_with("blanked ") {
+                print!("{line}");
+                line.clear();
+            }
+            std::thread::spawn(move || std::io::copy(&mut reader, &mut std::io::stdout()));
+            Ok::<_, std::io::Error>(line)
+        })
         .await
-        .context("the screen blanking helper did not answer")???;
+        .context("screen blanking helper reader")??;
         let (blanked, failed) = parse_ready(&reply)?;
         if failed > 0 {
             tracing::warn!(failed, "some displays cannot be blanked");
         }
         blanker.heartbeat = Some(tokio::spawn(async move {
             let mut stdin = stdin;
+            // Time-based by necessity (GUARD_TIMEOUT): a hung host must
+            // fall silent, so the host has to keep speaking while alive.
             let mut tick = tokio::time::interval(HEARTBEAT);
             loop {
                 tick.tick().await;
@@ -482,11 +720,13 @@ impl Drop for Blanker {
         if let Some(heartbeat) = self.heartbeat.take() {
             heartbeat.abort();
         }
-        // A cancelled session (shutdown): stop the helper and wait, so the
-        // displays are back before the host goes on.
+        // A cancelled session (shutdown, the viewer leaving during start):
+        // kill the helper and wait for its exit, so the displays are back
+        // before the host goes on. SIGKILL cannot be ignored or stuck behind
+        // a hung helper, and the WindowServer restores the gamma of a
+        // process as it exits.
         if let Some(mut child) = self.child.take() {
-            // SAFETY: the child has not been waited for, so its pid is ours.
-            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+            let _ = child.kill();
             let _ = child.wait();
         }
     }
@@ -578,14 +818,23 @@ mod tests {
         fake.plug(1);
         let start = Instant::now();
         let mut blanking = started(&fake, start);
-        // A display plugged in: blanked on the reconfiguration callback.
+        // A display plugged in: blanked on the reconfiguration event.
         fake.plug(2);
         assert_eq!(fake.levels(), [0, 1]);
-        blanking.handle(Signal::Reconfigured, start).unwrap();
+        blanking.handle(Signal::Refresh, start).unwrap();
         assert_eq!(fake.levels(), [0, 0]);
-        // Wake (or another app) reset a gamma table: blanked on the tick.
+        // Wake, unlock or a ColorSync change reset a table: the event
+        // re-blanks it.
         fake.0.borrow_mut().level.insert(1, 1);
-        blanking.handle(Signal::Tick, start).unwrap();
+        blanking.handle(Signal::Refresh, start).unwrap();
+        assert_eq!(fake.levels(), [0, 0]);
+        // Waking for the deadline never polls the displays.
+        fake.0.borrow_mut().level.insert(1, 1);
+        blanking.handle(Signal::Deadline, start).unwrap();
+        assert_eq!(fake.levels(), [1, 0], "only events re-blank");
+        // Another app's gamma write raises no event: the next heartbeat
+        // re-checks.
+        blanking.handle(Signal::Beat, start).unwrap();
         assert_eq!(fake.levels(), [0, 0]);
         // An unplugged display is forgotten.
         fake.0.borrow_mut().level.remove(&2);
@@ -615,14 +864,15 @@ mod tests {
         for _ in 0..5 {
             now += timeout / 2;
             blanking.handle(Signal::Beat, now).unwrap();
-            blanking.handle(Signal::Tick, now).unwrap();
+            assert_eq!(blanking.deadline(), now + timeout, "moved by the beat");
+            blanking.handle(Signal::Deadline, now).unwrap();
             assert_eq!(fake.levels(), [0], "kept black while the host lives");
         }
         blanking
-            .handle(Signal::Tick, now + timeout - Duration::from_millis(1))
+            .handle(Signal::Deadline, now + timeout - Duration::from_millis(1))
             .unwrap();
         assert_eq!(
-            blanking.handle(Signal::Reconfigured, now + timeout),
+            blanking.handle(Signal::Refresh, now + timeout),
             Err("no heartbeat from the host")
         );
         assert_eq!(fake.levels(), [1]);
@@ -658,6 +908,14 @@ mod tests {
         assert!(!log.exists());
         blanker.end().await.unwrap();
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "restored\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_helper_that_exits_without_answering_fails_the_start() {
+        // Its exit (stdout closing) is the failure signal: no timeout.
+        let mut command = std::process::Command::new("/bin/sh");
+        command.arg("-c").arg("echo 'some log line'; exit 1");
+        assert!(Blanker::start_with(command).await.is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]
