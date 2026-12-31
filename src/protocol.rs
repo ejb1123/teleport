@@ -952,7 +952,36 @@ pub enum Update {
     GuestRequestClosed {
         id: u64,
     },
+    /// The host ended this session on purpose and closes the connection
+    /// right after, so the client does not reconnect against its will.
+    /// `text` is the host's own explanation, shown as is. Only sent after
+    /// the client declared `ClientFeatures::session_end`.
+    SessionEnded {
+        reason: EndReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
 }
+
+/// Why a host ended a session ([`Update::SessionEnded`]).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EndReason {
+    /// Someone at the host disconnected it.
+    ByHost,
+    /// No input for the host's idle limit.
+    Idle,
+    /// The host's owner left and guests leave with them.
+    OwnerLeft,
+    /// This client cannot take part as it is (shared stream format, codec).
+    Unsupported,
+    /// A reason newer than this client.
+    #[serde(other)]
+    Other,
+}
+
+/// Longest [`Update::SessionEnded`] text.
+pub const MAX_END_TEXT: usize = 300;
 
 /// Bytes of one DualSense adaptive-trigger effect.
 pub const TRIGGER_EFFECT_LEN: usize = 11;
@@ -1009,6 +1038,12 @@ impl Update {
                 "invalid guest request"
             ),
             Self::Access { access } => ensure!(access.others < 1024, "invalid access update"),
+            Self::SessionEnded {
+                text: Some(text), ..
+            } => ensure!(
+                text.len() <= MAX_END_TEXT && !text.chars().any(char::is_control),
+                "invalid session end"
+            ),
             _ => (),
         }
         Ok(())
@@ -1278,6 +1313,10 @@ pub enum Event {
         /// clients from one (docs/guests.md). Older hosts ignore the field.
         #[serde(default)]
         video_formats: bool,
+        /// The client reads `Update::SessionEnded`. Older hosts ignore the
+        /// field; older clients never declare it.
+        #[serde(default)]
+        session_end: bool,
     },
     /// "Secure attention" (the client's Ctrl+Alt+End, Teleport's
     /// Ctrl+Alt+Del): lock the host session, or show the lock screen's
@@ -2239,6 +2278,7 @@ mod tests {
                 microphone: true,
                 guests: true,
                 video_formats: true,
+                session_end: true,
             },
         ] {
             assert!(!strict.is_lossy(), "{strict:?} must never be dropped");
@@ -2404,6 +2444,7 @@ mod tests {
                 microphone: false,
                 guests: false,
                 video_formats: false,
+                session_end: false,
             }
         ));
         let primary: Event = serde_json::from_str(r#"{"type":"request_keyframe"}"#).unwrap();
@@ -2839,6 +2880,49 @@ mod tests {
         ));
         assert!(features.validate().is_ok() && !features.is_lossy());
         assert_ne!(MICROPHONE_TRACK, POINTER_TRACK);
+    }
+
+    #[test]
+    fn session_end_is_typed_bounded_and_negotiated() {
+        let ended = Update::SessionEnded {
+            reason: EndReason::Idle,
+            text: Some("Disconnected after 30 minutes without input".into()),
+        };
+        let wire = serde_json::to_string(&ended).unwrap();
+        let back: Update = serde_json::from_str(&wire).unwrap();
+        assert!(back.validate().is_ok());
+        assert!(matches!(
+            back,
+            Update::SessionEnded {
+                reason: EndReason::Idle,
+                ..
+            }
+        ));
+        // A reason from a newer host still ends the session.
+        let newer: Update =
+            serde_json::from_str(r#"{"type":"session_ended","reason":"maintenance"}"#).unwrap();
+        assert!(matches!(
+            newer,
+            Update::SessionEnded {
+                reason: EndReason::Other,
+                text: None
+            }
+        ));
+        let long = Update::SessionEnded {
+            reason: EndReason::ByHost,
+            text: Some("x".repeat(MAX_END_TEXT + 1)),
+        };
+        assert!(long.validate().is_err());
+        // Older clients never declare it; older hosts ignore it.
+        let features: Event =
+            serde_json::from_str(r#"{"type":"client_features","keyframe_requests":true}"#).unwrap();
+        assert!(matches!(
+            features,
+            Event::ClientFeatures {
+                session_end: false,
+                ..
+            }
+        ));
     }
 
     #[test]

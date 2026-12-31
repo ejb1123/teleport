@@ -1501,6 +1501,16 @@ impl Shared {
     }
 }
 
+/// The typed reason a client gets for [`Members::detach`]'s `reason`.
+fn end_reason(reason: &str) -> protocol::EndReason {
+    match reason {
+        "disconnected by the host" => protocol::EndReason::ByHost,
+        "idle" => protocol::EndReason::Idle,
+        "the last owner left" => protocol::EndReason::OwnerLeft,
+        _ => protocol::EndReason::Unsupported,
+    }
+}
+
 /// What a session's client declared (`Event::ClientFeatures`).
 #[derive(Default, Clone, Copy)]
 struct Features {
@@ -1509,6 +1519,8 @@ struct Features {
     rumble: bool,
     lights: bool,
     frame_timing: bool,
+    /// Reads `Update::SessionEnded` (so it does not reconnect when removed).
+    session_end: bool,
 }
 
 /// One session inside the engine.
@@ -2038,8 +2050,18 @@ impl Members {
     ) -> Option<crate::access::SessionRole> {
         let mut session = self.sessions.remove(&id)?;
         self.order.retain(|other| *other != id);
+        // A removal with a notice is on purpose: clients that understand it
+        // are told why and do not reconnect against the host's will.
         if let Some(text) = notice {
-            let _ = publish_update(&mut session.updates, Update::Notice { text });
+            let update = if session.features.session_end {
+                Update::SessionEnded {
+                    reason: end_reason(reason),
+                    text: Some(text.chars().take(protocol::MAX_END_TEXT).collect()),
+                }
+            } else {
+                Update::Notice { text }
+            };
+            let _ = publish_update(&mut session.updates, update);
         }
         if self.arbiter.forget(id) {
             capture.release_keyboard_mouse().await;
@@ -3753,7 +3775,7 @@ async fn run_session(
                             tracing::warn!(%error, index, "auxiliary encoder could not adapt its bitrate");
                         }
                     }
-                    Event::ClientFeatures { keyframe_requests , pointer_datagrams, local_cursor, rumble: plays_rumble, cursor_positions: wants_positions, frame_timing, privacy: wants_privacy, virtual_monitor: wants_virtual, gamepad_lights, guests, microphone: wants_microphone, video_formats } => {
+                    Event::ClientFeatures { keyframe_requests , pointer_datagrams, local_cursor, rumble: plays_rumble, cursor_positions: wants_positions, frame_timing, privacy: wants_privacy, virtual_monitor: wants_virtual, gamepad_lights, guests, microphone: wants_microphone, video_formats, session_end } => {
                         let is_leader = members.is_leader(from);
                         let first_declaration = members.sessions.get(&from).is_some_and(|s| !s.features.declared);
                         if let Some(session) = members.sessions.get_mut(&from) {
@@ -3763,6 +3785,7 @@ async fn run_session(
                                 rumble: session.features.rumble || plays_rumble,
                                 lights: session.features.lights || gamepad_lights,
                                 frame_timing: session.features.frame_timing || frame_timing,
+                                session_end: session.features.session_end || session_end,
                             };
                         }
                         if guests && first_declaration {

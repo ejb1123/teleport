@@ -267,6 +267,7 @@ impl Client {
             microphone: false,
             guests: false,
             video_formats: false,
+            session_end: false,
         })
     }
 

@@ -10,6 +10,8 @@ mod client;
 mod clipboard;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod congestion;
+mod connection;
+mod connection_card;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod daemon;
 #[cfg(any(windows, target_os = "macos", all(test, target_os = "linux")))]
@@ -52,6 +54,7 @@ mod mac_scroll;
 mod media;
 mod metrics;
 mod natpmp;
+mod net_watch;
 mod overlay;
 mod p2p;
 mod pacing;
