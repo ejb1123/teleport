@@ -317,8 +317,27 @@ fn app_bundle_environment() {
             unsafe { std::env::set_var(name, value) };
         }
     };
-    // Only bundled plugins: Homebrew's or another GStreamer's would not load.
+    // Only bundled plugins: Homebrew's or another GStreamer's would not load,
+    // and one from /nix/store (a Nix shell's GST_PLUGIN_PATH) would load a
+    // second GLib next to the bundled one.
     set("GST_PLUGIN_SYSTEM_PATH_1_0", plugins.into(), true);
+    // GIO loads modules from a directory compiled into libgio, a /nix/store
+    // path, plus GIO_EXTRA_MODULES; modules linked against another GLib must
+    // not load into the bundle. None are bundled; point GIO at a directory
+    // in the bundle that does not exist instead.
+    set(
+        "GIO_MODULE_DIR",
+        contents.join("Frameworks/gio-modules").into(),
+        true,
+    );
+    for name in [
+        "GST_PLUGIN_PATH_1_0",
+        "GST_PLUGIN_PATH",
+        "GIO_EXTRA_MODULES",
+    ] {
+        // SAFETY: called first thing in main, before any other thread.
+        unsafe { std::env::remove_var(name) };
+    }
     set(
         "GST_PLUGIN_SCANNER_1_0",
         contents.join("MacOS/gst-plugin-scanner").into(),
