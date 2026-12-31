@@ -1,4 +1,4 @@
-# NixOS VM test of `services.teleport-desktop.mode = "system"`
+# NixOS VM test of the module's default, `services.teleport-desktop.mode = "system"`
 # (docs/design/system-daemon.md, phase 1): the daemon runs from boot, polkit
 # decides who may change what, and the session agent runs the host under it.
 #
@@ -13,7 +13,6 @@ pkgs.testers.runNixOSTest {
       services.teleport-desktop = {
         enable = true;
         inherit package;
-        mode = "system";
         users = [ "alice" ];
         sessions.max = 4;
         # A synthetic screen: no desktop in this VM.

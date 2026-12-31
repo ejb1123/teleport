@@ -1,12 +1,10 @@
 # The always-on host service (Linux)
 
 Status: phase 1 of [the system daemon design](design/system-daemon.md).
-Opt-in on NixOS. Covered by `tests/daemon.rs`, `nix/module-eval.nix` and
-the VM test `nix/daemon-test.nix`.
+The default on NixOS. Covered by `tests/daemon.rs`, `nix/module-eval.nix`
+and the VM test `nix/daemon-test.nix`.
 
-By default the host is a service of your desktop session: it starts when
-you log in, and its options are fixed in its service file. With the system
-service, a small daemon runs **from boot** and owns three things:
+A small daemon runs **from boot** and owns three things:
 
 - whether the host accepts connections (**Start** / **Stop** in Settings);
 - the host's settings, which a local administrator can change;
@@ -18,29 +16,38 @@ agent there. After a reboot the desktop is reachable once someone has
 logged in (keep [unattended start](wake-and-unattended.md) for that, for
 now). Connecting at the login screen is phase 2.
 
-## Turn it on (NixOS)
+Without it (`mode = "user"`, and the .deb, .rpm and Arch packages) the host
+is only a service of your desktop session: it starts when you log in, and
+its options are fixed in its service file.
+
+## On NixOS
+
+`services.teleport-desktop.mode` is `"system"` unless you set it:
 
 ```nix
 services.teleport-desktop = {
   enable = true;
   package = inputs.teleport.packages.${pkgs.stdenv.hostPlatform.system}.default;
   users = [ "ej" ];
-  mode = "system";
   listen = "0.0.0.0:4443";
   # Was `extraArgs = [ "--audio-source" "…" ]`:
   audioSource = "alsa_output.usb-Device-00.analog-stereo.monitor";
+  # mode = "user"; # the session-only host of 0.10 and earlier
 };
 ```
 
-After the switch, restart the session's service once
-(`systemctl --user restart teleport-desktop`) or log in again. Your host
+**Coming from 0.10 or earlier**, where the default was `"user"`: the next
+switch installs the daemon and the session's service becomes the agent.
+Restart that service once afterwards (`systemctl --user restart
+teleport-desktop`) or log in again. Your host
 identity, Teleport account and trusted devices stay where they are; clients
 keep connecting.
 
 `extraArgs` must not repeat an option that is now a setting (`--listen`,
 `--audio-source`, `--clipboard`, `--microphone`, `--max-sessions`,
 `--virtual-display`, `--privacy-mode`, `--guest-idle-minutes`,
-`--bandwidth-cap`, `--guest-approval-timeout`); the module refuses it.
+`--bandwidth-cap`, `--guest-approval-timeout`); the module refuses it and
+names the option to use instead.
 
 ## What asks for a password
 

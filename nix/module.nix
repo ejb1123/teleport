@@ -78,17 +78,17 @@ in
         "user"
         "system"
       ];
-      default = "user";
+      default = "system";
       description = ''
-        `user`: the host is a service of each allowed user's graphical
-        session, configured only here.
+        `system` (the default): an always-on system service (`teleportd`)
+        owns the host's configuration and admin access. The allowed user's
+        session runs an agent that starts the host as the service directs.
+        Settings → This computer can then start and stop the host and
+        change its settings after asking for an administrator's password
+        (polkit). See docs/system-service.md.
 
-        `system`: an always-on system service (`teleportd`) owns the host's
-        configuration and admin access. The allowed user's session runs an
-        agent that starts the host as the service directs. Settings →
-        This computer can then start and stop the host and change its
-        settings after asking for an administrator's password (polkit).
-        See docs/design/system-daemon.md.
+        `user`: the host is a service of each allowed user's graphical
+        session, configured only here, with no system service.
       '';
     };
     localOverrides = lib.mkOption {
@@ -336,7 +336,7 @@ in
               "--guest-approval-timeout"
             ]
           ) cfg.extraArgs;
-        message = ''services.teleport-desktop.extraArgs must not repeat an option that mode = "system" manages as a setting (use audioSource, listen, sessions.*, virtualDisplay, privacyMode, microphone).'';
+        message = ''services.teleport-desktop.extraArgs must not repeat an option that mode = "system" manages as a setting (use audioSource, listen, sessions.*, virtualDisplay, privacyMode, microphone, or set mode = "user").'';
       }
       {
         assertion = cfg.users != [ ];

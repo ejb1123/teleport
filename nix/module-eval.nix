@@ -39,7 +39,9 @@ let
       ];
     }).config;
   failed = config: map (a: a.message) (lib.filter (a: !a.assertion) config.assertions);
-  unattended = evaluate {
+  # The unattended options; the checks of the host's command line read it
+  # from the session unit, which carries it in mode = "user".
+  unattendedSettings = {
     preauthorizeRemoteDesktop = true;
     systemLogin = true;
     wakeOnLan.interface = "enp5s0";
@@ -57,10 +59,17 @@ let
       unlockOnSystemLogin = true;
     };
   };
-  plain = evaluate { };
-  # mode = "system": the daemon, its configuration file and the agent.
+  unattended = evaluate (unattendedSettings // { mode = "user"; });
+  # The same options under the default mode: they reach the daemon.
+  unattendedSystem = evaluate unattendedSettings;
+  unattendedConfig = builtins.fromJSON (
+    builtins.unsafeDiscardStringContext unattendedSystem.environment.etc."teleport/host.json".text
+  );
+  plain = evaluate { mode = "user"; };
+  # Nothing set: mode = "system".
+  defaults = evaluate { };
+  # The default mode: the daemon, its configuration file and the agent.
   daemon = evaluate {
-    mode = "system";
     listen = "0.0.0.0:4443";
     audioSource = "out.monitor";
     systemLogin = true;
@@ -190,7 +199,6 @@ let
     (expect "system mode refuses a managed option in extraArgs" (
       lib.any (has "must not repeat an option") (
         failed (evaluate {
-          mode = "system";
           extraArgs = [
             "--audio-source"
             "x"
@@ -198,7 +206,24 @@ let
         })
       )
     ))
-    (expect "user mode has no daemon" (!(plain.systemd.services ? teleportd)))
+    (expect "the daemon is the default" (
+      defaults.systemd.services ? teleportd
+      && has "teleport agent" (hostCommand defaults)
+      && failed defaults == [ ]
+    ))
+    (expect "the default mode takes the unattended options" (
+      failed unattendedSystem == [ ]
+      && unattendedConfig.settings.max_sessions == 4
+      && unattendedConfig.settings.guest_approval_timeout == 60
+      && lib.all (flag: lib.elem flag unattendedConfig.extra_args) [
+        "--wake-relay"
+        "--allow-suspend"
+        "--unlock-on-system-login"
+        "--keep-guests-without-owner"
+        "--lock-on-last-disconnect"
+      ]
+    ))
+    (expect "mode = \"user\" has no daemon" (!(plain.systemd.services ? teleportd)))
   ];
   passed = lib.all (check: check) checks;
 in

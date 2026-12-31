@@ -243,8 +243,8 @@ matching config keys, so the PreSonus monitor source on EJ-DESKTOP becomes
   `host.migrated`.
 - `teleport host` (the user-run host) keeps working for development, tests
   and non-systemd setups. The NixOS module switches to `teleportd` when
-  `services.teleport-desktop.mode = "system"` (default `"user"` for one
-  release, then `"system"`).
+  `services.teleport-desktop.mode = "system"` (default `"user"` in 0.10,
+  `"system"` after it).
 - `unattended.enable` (auto-login and lock) becomes unnecessary in system
   mode, and the module warns if both are set.
 
@@ -288,7 +288,8 @@ Phase 1 was kept smaller than the list above. Where it differs:
 - **Reading state never asks polkit.** Only changes are authorized.
 - **No "Make changes" lock state in Settings.** Each change asks when it is
   made; polkit remembers the answer for a few minutes.
-- **NixOS only.** The .deb, .rpm and Arch packages do not set the daemon up.
+- **NixOS only**, and the module's default since the release after 0.10. The
+  .deb, .rpm and Arch packages do not set the daemon up.
 
 Each phase is one or more PRs, with the existing Xvfb, namespace and
 `host_ui` tests extended. Phase 2 needs a VM test with SDDM, because KMS
