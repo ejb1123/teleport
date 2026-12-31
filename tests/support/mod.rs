@@ -180,3 +180,42 @@ pub fn relay_ready(child: &mut Child) -> Relay {
         output,
     }
 }
+
+/// The next event from the X server, waiting for it to arrive (the
+/// connection's socket becoming readable is the signal). Fails the test
+/// once one wait has taken [`WATCHDOG`]: a failure bound, as for process
+/// output, so an event that never comes fails with `what` instead of
+/// hanging until the CI job's timeout.
+pub fn next_x_event(
+    connection: &x11rb::rust_connection::RustConnection,
+    what: &str,
+) -> x11rb::protocol::Event {
+    use std::os::fd::AsRawFd;
+    use x11rb::connection::Connection;
+    let deadline = std::time::Instant::now() + WATCHDOG;
+    loop {
+        // Events already read from the socket come first.
+        if let Some(event) = connection.poll_for_event().unwrap() {
+            return event;
+        }
+        connection.flush().unwrap();
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !left.is_zero(),
+            "no X event for {what} within {WATCHDOG:?} (watchdog)"
+        );
+        let mut socket = libc::pollfd {
+            fd: connection.stream().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let millis = left.as_millis().min(i32::MAX as u128) as i32;
+        // SAFETY: one valid pollfd for the duration of the call.
+        let ready = unsafe { libc::poll(&mut socket, 1, millis) };
+        assert!(
+            ready >= 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted,
+            "poll on the X connection failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}

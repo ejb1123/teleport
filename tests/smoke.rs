@@ -772,9 +772,13 @@ fn persistent_identity_and_monitor_switch() {
 
 /// Wait for the X server to report `keycode` pressed (or released) on the
 /// focused test window (it selects key events).
-fn wait_for_key(connection: &impl x11rb::connection::Connection, keycode: u8, pressed: bool) {
+fn wait_for_key(connection: &x11rb::rust_connection::RustConnection, keycode: u8, pressed: bool) {
+    let what = format!(
+        "key {keycode} {}",
+        if pressed { "press" } else { "release" }
+    );
     loop {
-        match connection.wait_for_event().unwrap() {
+        match support::next_x_event(connection, &what) {
             x11rb::protocol::Event::KeyPress(e) if pressed && e.detail == keycode => return,
             x11rb::protocol::Event::KeyRelease(e) if !pressed && e.detail == keycode => return,
             _ => (),
@@ -1099,7 +1103,7 @@ fn x11_capture_input_and_native_window() {
     let mut transitions = Vec::new();
     let mut buttons = Vec::new();
     while !transitions.contains(&(37, false)) {
-        match connection.wait_for_event().unwrap() {
+        match support::next_x_event(&connection, "Ctrl's release after the client left") {
             x11rb::protocol::Event::KeyPress(e) => transitions.push((e.detail, true)),
             x11rb::protocol::Event::KeyRelease(e) => transitions.push((e.detail, false)),
             x11rb::protocol::Event::ButtonPress(e) => buttons.push((e.detail, true)),
@@ -1199,6 +1203,14 @@ fn x11_capture_input_and_native_window() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    // The native window took the keyboard focus, and it went elsewhere when
+    // the window closed: focus the test window again, so the key events
+    // below are reported to it.
+    connection
+        .set_input_focus(InputFocus::PARENT, window, 0u32)
+        .unwrap()
+        .check()
+        .unwrap();
 
     // A systemd service stop sends SIGTERM, not Ctrl+C. Terminate only our own
     // host while its client holds Ctrl and verify graceful input cleanup.

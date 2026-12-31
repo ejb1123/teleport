@@ -1143,12 +1143,9 @@ impl Member {
     }
 
     /// Disconnect (denied, kicked, revoked, refused).
-    fn close(self) {
-        if let Transport::Direct {
-            session: Some(session),
-            ..
-        } = &self.transport
-        {
+    fn close(mut self) {
+        // Taken out, so `Drop` does not close it a second time.
+        if let Some(session) = self.take_session() {
             session.abort(moq_net::Error::Unauthorized);
         }
         // A relayed session ends when its bridges drop, here.
@@ -1156,13 +1153,18 @@ impl Member {
 
     /// End the session and tell the client why (the engine stopped or
     /// failed). A session already closed keeps its first reason.
-    fn end(self, reason: &str) {
-        if let Transport::Direct {
-            session: Some(session),
-            ..
-        } = &self.transport
-        {
-            crate::session_close::close(session, reason);
+    fn end(mut self, reason: &str) {
+        if let Some(session) = self.take_session() {
+            crate::session_close::close(&session, reason);
+        }
+    }
+
+    /// The direct session, taken out of the member: whoever takes it closes
+    /// it, and `Drop` then has nothing left to close.
+    fn take_session(&mut self) -> Option<moq_net::Session> {
+        match &mut self.transport {
+            Transport::Direct { session, .. } => session.take(),
+            Transport::Relayed { .. } => None,
         }
     }
 }

@@ -133,7 +133,7 @@ fn desktop_window(
             std::thread::sleep(Duration::from_millis(50));
         } else {
             // Until a window is created or a title changes.
-            connection.wait_for_event().unwrap();
+            support::next_x_event(connection, &format!("a window titled {title_fragment:?}"));
         }
     }
 }
@@ -158,7 +158,7 @@ fn watch_root(connection: &RustConnection, root: u32) {
 /// it is checked first, then again after each event.
 fn wait_x(connection: &RustConnection, mut done: impl FnMut() -> bool) {
     while !done() {
-        connection.wait_for_event().unwrap();
+        support::next_x_event(connection, "a window change");
     }
 }
 
@@ -1202,7 +1202,8 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
     // SDL may reuse the same X resource ID after rebuilding its video context.
     // Observe actual destruction, then wait for a newly connected desktop title.
     loop {
-        if let x11rb::protocol::Event::DestroyNotify(event) = connection.wait_for_event().unwrap()
+        if let x11rb::protocol::Event::DestroyNotify(event) =
+            support::next_x_event(&connection, "the first desktop window's destruction")
             && event.window == first
         {
             break;
