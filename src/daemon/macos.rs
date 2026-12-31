@@ -483,6 +483,15 @@ fn install(user: Option<String>, dry_run: bool) -> Result<()> {
     let executable = executable
         .to_str()
         .context("the program's path is not UTF-8")?;
+    // The daemon runs as its own account and macOS keeps other accounts and
+    // system services out of home folders: a copy there cannot work.
+    if executable.starts_with("/Users/") {
+        let message = format!(
+            "{executable} is inside a home folder, where the service cannot run it. Install Teleport.app in /Applications and run its teleport (Homebrew: teleport-desktop)."
+        );
+        ensure!(dry_run, "{message}");
+        println!("# WARNING: {message}");
+    }
 
     if !succeeds("dseditgroup", &["-o", "read", GROUP]) {
         steps.run(

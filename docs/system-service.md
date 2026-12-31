@@ -157,7 +157,7 @@ upgrade does not enable it again.
 
 ## On macOS
 
-Status: new and untested on a Mac (see the end of this section). The Mac
+Status: new; tested without installing (see the end of this section). The Mac
 host is still the preview host: the main screen, H.264, one guest at a
 time, signed in with this Mac's Teleport account.
 
@@ -204,11 +204,15 @@ What is different from Linux:
 - The Mac host has no admin socket: guests, trusted devices and the
   account are not managed through the daemon. The account is set with
   `--set-password`, as before.
-- Tested so far: the shared daemon and agent code, on Linux only. **Not yet
-  built or run on a Mac:** the macOS code has only been written and
-  reviewed; CI's macOS job is its first build. The installer and the
-  administrator dialog have never run. Try
+- Tested on a Mac (macOS 26, Apple silicon), without installing: the
+  daemon and agent in private mode start the Mac host with the daemon's
+  settings, apply changes, stop and start it; the installer's `--dry-run`
+  prints the expected steps. **Never run:** the installer itself, the
+  launchd jobs, and the administrator dialog. Try
   `sudo teleport daemon install --dry-run` first.
+- macOS keeps system services out of `~/Documents`, `~/Downloads` and
+  `~/Desktop`: run `teleport` from /Applications (or Homebrew), not from a
+  copy in those folders, or changes are refused without a dialog.
 
 ## Elsewhere (tarball, AppImage)
 
