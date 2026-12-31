@@ -300,6 +300,8 @@ impl App for Desktop {
             app.status = err.to_string();
         }
         app.draw(ui);
+        // Before connecting: the selected desktop's own settings.
+        app.sync_stream_settings();
         if let Err(err) = app.submit() {
             app.status = err.to_string();
         }
@@ -355,7 +357,8 @@ impl Launcher {
                 WIDTH,
                 HEADER + FOOT + ROW * self.profiles.len().clamp(2, 7) as f32,
             ],
-            Page::Add => [WIDTH, 350.],
+            Page::Add | Page::Edit => [WIDTH, 350.],
+            Page::Delete => [WIDTH, 300.],
             Page::Auth => [WIDTH, 432.],
             Page::Relay => [WIDTH, 516.],
             Page::Settings => SETTINGS_SIZE,
@@ -635,6 +638,13 @@ impl Launcher {
                                             ui.close();
                                         }
                                     }
+                                    ui.separator();
+                                    for label in ["Edit", "Delete"] {
+                                        if ui.button(label).clicked() {
+                                            command = Some(label);
+                                            ui.close();
+                                        }
+                                    }
                                     if let Some(info) = &profile.wake {
                                         ui.separator();
                                         ui.set_max_width(245.);
@@ -659,6 +669,18 @@ impl Launcher {
                                 Some("Relay settings") => {
                                     self.status.clear();
                                     self.open_relay();
+                                }
+                                Some("Edit") => {
+                                    let profile = &self.profiles[index];
+                                    self.name = profile.name.clone();
+                                    self.address = profile.address.clone();
+                                    self.status.clear();
+                                    self.page = Page::Edit;
+                                    self.focus = true;
+                                }
+                                Some("Delete") => {
+                                    self.status.clear();
+                                    self.page = Page::Delete;
                                 }
                                 _ => {}
                             }
@@ -798,6 +820,8 @@ impl Launcher {
             Page::Add => "Add desktop",
             Page::Auth => "Sign in",
             Page::Relay => "Relay settings",
+            Page::Edit => "Edit desktop",
+            Page::Delete => "Delete desktop",
             _ => return,
         };
         let ink = ui.visuals().text_color();
@@ -817,7 +841,7 @@ impl Launcher {
             ui.disable();
         }
         let (submit, top, tip) = match self.page {
-            Page::Add => {
+            Page::Add | Page::Edit => {
                 field(
                     ui,
                     y + 104.,
@@ -836,7 +860,45 @@ impl Launcher {
                     false,
                     false,
                 );
-                ("Save desktop", 242., "Sign in when you connect.")
+                if self.page == Page::Edit {
+                    (
+                        "Save changes",
+                        242.,
+                        "A new address keeps this desktop’s approved identity: a different computer there is refused.",
+                    )
+                } else {
+                    ("Save desktop", 242., "Sign in when you connect.")
+                }
+            }
+            Page::Delete => {
+                let label = self.selected.as_ref().map_or_else(String::new, |selected| {
+                    self.profiles
+                        .iter()
+                        .find(|p| p.address == selected.address)
+                        .unwrap_or(selected)
+                        .label()
+                        .to_owned()
+                });
+                ui.place(
+                    rect(24., y + 84., w - 48., 30.),
+                    egui::Label::new(RichText::new(format!("Delete “{label}”?")).size(18.))
+                        .truncate(),
+                );
+                ui.place(
+                    rect(24., y + 122., w - 48., 60.),
+                    egui::Label::new(
+                        RichText::new(
+                            "Its address, saved sign-in, relay settings and stream settings are removed from this computer.",
+                        )
+                        .size(15.),
+                    )
+                    .wrap(),
+                );
+                (
+                    "Delete desktop",
+                    196.,
+                    "The host keeps this device in its trusted devices until you remove it there.",
+                )
             }
             Page::Relay => {
                 use crate::relay::Route;
@@ -1029,7 +1091,9 @@ impl Launcher {
             self.cancel();
             return;
         }
-        if !busy && (submit_clicked || ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+        // Deleting takes a click, never just Enter.
+        let enter = self.page != Page::Delete && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if !busy && (submit_clicked || enter) {
             match self.page {
                 Page::Add => match crate::profiles::save_desktop(
                     self.name.trim(),
@@ -1053,6 +1117,8 @@ impl Launcher {
                     self.auth_requested = true;
                 }
                 Page::Relay => self.save_relay(),
+                Page::Edit => self.edit_selected(),
+                Page::Delete => self.delete_selected(),
                 _ => {}
             }
         }
@@ -1065,6 +1131,57 @@ impl Launcher {
             rect(24., y + top + 48., w - 48., 54.),
             egui::Label::new(RichText::new(msg).color(muted(ui)).size(14.)).wrap(),
         );
+    }
+
+    /// Save the Edit form to the selected desktop.
+    fn edit_selected(&mut self) {
+        let Some(address) = self.selected.as_ref().map(|p| p.address.clone()) else {
+            return;
+        };
+        let (name, new_address) = (self.name.trim(), self.address.trim());
+        let result = match &self.settings_sync.directory {
+            Some(directory) => crate::profiles::edit_desktop_in(
+                &address,
+                name,
+                new_address,
+                &mut self.profiles,
+                directory,
+            ),
+            None => crate::profiles::edit_desktop(&address, name, new_address, &mut self.profiles),
+        };
+        match result {
+            Ok(profile) => {
+                // Consent and a session-only sign-in were for the old address.
+                self.agent_consent.clear();
+                self.ephemeral = None;
+                self.agent_consent.select(&profile.address);
+                self.selected = Some(profile);
+                self.cancel();
+            }
+            Err(e) => self.status = format!("Could not save changes: {e}"),
+        }
+    }
+    /// Forget the selected desktop (after the Delete page's confirmation).
+    fn delete_selected(&mut self) {
+        let Some(address) = self.selected.as_ref().map(|p| p.address.clone()) else {
+            return;
+        };
+        let result = match &self.settings_sync.directory {
+            Some(directory) => {
+                crate::profiles::delete_desktop_in(&address, &mut self.profiles, directory)
+            }
+            None => crate::profiles::delete_desktop(&address, &mut self.profiles),
+        };
+        match result {
+            Ok(()) => {
+                self.agent_consent.clear();
+                self.ephemeral = None;
+                self.selected = self.profiles.last().cloned();
+                self.cancel();
+                self.status = format!("Deleted {address}.");
+            }
+            Err(e) => self.status = format!("Could not delete desktop: {e}"),
+        }
     }
 
     /// The Settings window: header, sidebar, and the chosen section.
@@ -1182,9 +1299,34 @@ impl Launcher {
         let (title, rows) = SETTINGS_TABS[tab];
         ui.label(RichText::new(title).size(17.).strong());
         ui.add_space(2.);
-        ui.label(
-            RichText::new("Used for your next connection from this computer.").color(muted(ui)),
-        );
+        let desktop = self.selected.as_ref().and_then(|selected| {
+            self.profiles
+                .iter()
+                .find(|p| p.address == selected.address)
+                .map(|p| p.label().to_owned())
+        });
+        let own = self.own_stream_settings().is_some();
+        let mut reset = false;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(match &desktop {
+                    Some(label) if own => {
+                        format!("Saved for {label}. Used for its next connection.")
+                    }
+                    Some(label) => {
+                        format!("{label} uses the defaults. A change is saved for this desktop.")
+                    }
+                    None => "Defaults for desktops without their own settings.".into(),
+                })
+                .color(muted(ui)),
+            );
+            if own && ui.small_button("Use defaults").clicked() {
+                reset = true;
+            }
+        });
+        if reset {
+            self.reset_stream_settings();
+        }
         ui.add_space(10.);
         let ink = ui.visuals().text_color();
         let rule = ui.visuals().widgets.noninteractive.bg_stroke;
@@ -1342,6 +1484,7 @@ mod tests {
                     fingerprint: None,
                     relay: None,
                     wake: None,
+                    stream: None,
                 })
                 .collect(),
         )
@@ -1612,5 +1755,63 @@ mod tests {
         // Display: VSync is the fifth row.
         click(&ctx, &mut app, 837., 384.);
         assert!(app.stream.vsync);
+    }
+
+    #[test]
+    fn row_menu_edits_and_deletes_after_confirmation() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut profiles = Vec::new();
+        for (name, address) in [("Studio PC", "studio:4443"), ("Workstation", "work:4443")] {
+            crate::profiles::save_desktop_in(name, address, &mut profiles, dir.path())?;
+        }
+        let ctx = egui::Context::default();
+        configure(&ctx, false);
+        let mut app = Launcher::new(profiles);
+        app.settings_sync.directory = Some(dir.path().to_owned());
+        // ••• → Edit on the first row fills the form with that desktop.
+        click(&ctx, &mut app, 600., 97.);
+        click(&ctx, &mut app, 510., 214.);
+        assert!(app.page == Page::Edit);
+        assert_eq!(app.name, "Studio PC");
+        assert_eq!(app.address, "studio:4443");
+        app.name = "Studio".into();
+        app.address = "studio.lan:4443".into();
+        click(&ctx, &mut app, 200., 262.);
+        assert!(app.page == Page::Home, "{}", app.status);
+        let saved = crate::profiles::load_in(dir.path())?;
+        assert_eq!(saved[0].label(), "Studio");
+        assert_eq!(saved[0].address, "studio.lan:4443");
+        assert_eq!(app.selected.as_ref().unwrap().address, "studio.lan:4443");
+        // ••• → Delete asks first; Enter does not delete.
+        click(&ctx, &mut app, 600., 97.);
+        click(&ctx, &mut app, 510., 254.);
+        assert!(app.page == Page::Delete);
+        frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert!(app.page == Page::Delete);
+        assert_eq!(crate::profiles::load_in(dir.path())?.len(), 2);
+        click(&ctx, &mut app, 200., 216.);
+        assert!(app.page == Page::Home, "{}", app.status);
+        let saved = crate::profiles::load_in(dir.path())?;
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].label(), "Workstation");
+        assert_eq!(app.selected.as_ref().unwrap().address, "work:4443");
+        // Cancel keeps the desktop.
+        click(&ctx, &mut app, 600., 97.);
+        click(&ctx, &mut app, 510., 254.);
+        assert!(app.page == Page::Delete);
+        click(&ctx, &mut app, 560., 216.);
+        assert!(app.page == Page::Home);
+        assert_eq!(crate::profiles::load_in(dir.path())?.len(), 1);
+        Ok(())
     }
 }

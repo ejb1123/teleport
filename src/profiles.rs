@@ -24,6 +24,102 @@ pub struct Profile {
     /// authenticated session (`Desktop::wake`, G23).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake: Option<crate::wake::WakeInfo>,
+    /// This desktop's own connection settings from the launcher's Stream
+    /// settings panel. Absent (never written) until they are first changed
+    /// for this desktop; until then it uses the launcher's defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<StreamSettings>,
+}
+
+/// A saved desktop's connection settings, as stable keys (the client's own
+/// argument values where there is one, e.g. `"width": "1920"`). Every field is
+/// optional: a missing or unknown value falls back to the launcher's
+/// default, so settings saved by another release always load.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vsync: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chroma_444: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ten_bit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder_preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_display: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub software_decoder: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smooth_pacing: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_mouse: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_direction: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_speed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gamepad_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_ctrl_cmd: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_local: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub microphone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mute: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_warnings: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_metrics: Option<bool>,
+}
+
+impl StreamSettings {
+    /// Bounded, printable values only: profiles.json is read on every start.
+    pub fn validate(&self) -> Result<()> {
+        for value in [
+            &self.width,
+            &self.fps,
+            &self.bitrate,
+            &self.codec,
+            &self.chroma_444,
+            &self.ten_bit,
+            &self.encoder_preset,
+            &self.host_display,
+            &self.relative_mouse,
+            &self.scroll_direction,
+            &self.scroll_device,
+            &self.scroll_speed,
+            &self.gamepad_type,
+            &self.keep_local,
+            &self.microphone,
+            &self.audio,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            ensure!(
+                value.len() <= 64 && !value.chars().any(char::is_control),
+                "invalid stream setting"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// How a saved desktop is reached through a relay. Saved by the launcher's
@@ -235,7 +331,7 @@ pub fn saved_profile<'a>(profiles: &'a [Profile], address: &str) -> Result<&'a P
     Ok(profile)
 }
 
-fn load_in(directory: &Path) -> Result<Vec<Profile>> {
+pub(crate) fn load_in(directory: &Path) -> Result<Vec<Profile>> {
     let path = directory.join("profiles.json");
     if fs::symlink_metadata(&path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     {
@@ -317,17 +413,14 @@ pub fn save_desktop(name: &str, address: &str, profiles: &mut Vec<Profile>) -> R
     save_desktop_in(name, address, profiles, &directory()?)
 }
 
-fn save_desktop_in(
+pub(crate) fn save_desktop_in(
     name: &str,
     address: &str,
     profiles: &mut Vec<Profile>,
     directory: &Path,
 ) -> Result<Profile> {
     validate_address(address)?;
-    ensure!(
-        !name.trim().is_empty() && name.len() <= 120 && !name.chars().any(char::is_control),
-        "enter a desktop name (up to 120 characters)"
-    );
+    validate_name(name)?;
     let _lock = lock_and_reload(directory, profiles)?;
     ensure!(
         !profiles.iter().any(|profile| profile.address == address),
@@ -340,6 +433,7 @@ fn save_desktop_in(
         fingerprint: None,
         relay: None,
         wake: None,
+        stream: None,
     };
     let mut updated = profiles.clone();
     updated.push(profile.clone());
@@ -432,6 +526,8 @@ fn save_pairing_in(
         relay: previous.and_then(|profile| profile.relay.clone()),
         // The pin is unchanged (checked above), so the host is the same.
         wake: previous.and_then(|profile| profile.wake.clone()),
+        // Connection settings belong to the desktop, not to the sign-in.
+        stream: previous.and_then(|profile| profile.stream.clone()),
     };
     // Keep the previous trusted credential until the updated index has been saved.
     let mut updated = profiles.clone();
@@ -591,6 +687,164 @@ fn set_wake_in(
     )?;
     *profiles = updated;
     Ok(true)
+}
+
+fn validate_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.trim().is_empty() && name.len() <= 120 && !name.chars().any(char::is_control),
+        "enter a desktop name (up to 120 characters)"
+    );
+    Ok(())
+}
+
+/// Rename a saved desktop and/or change its address.
+///
+/// Host trust is kept: the pin (and the sign-in) are the host's identity,
+/// not its address, and every connection checks that identity. A different
+/// computer answering at the new address is refused as a changed identity,
+/// never trusted. Moving the pin would be no safer, and clearing it would turn
+/// the next connection into a first-contact approval for whatever answers.
+pub fn edit_desktop(
+    address: &str,
+    name: &str,
+    new_address: &str,
+    profiles: &mut Vec<Profile>,
+) -> Result<Profile> {
+    edit_desktop_in(address, name, new_address, profiles, &directory()?)
+}
+
+pub(crate) fn edit_desktop_in(
+    address: &str,
+    name: &str,
+    new_address: &str,
+    profiles: &mut Vec<Profile>,
+    directory: &Path,
+) -> Result<Profile> {
+    validate_address(new_address)?;
+    validate_name(name)?;
+    let _lock = lock_and_reload(directory, profiles)?;
+    ensure!(
+        new_address == address
+            || !profiles
+                .iter()
+                .any(|profile| profile.address == new_address),
+        "this desktop address is already saved"
+    );
+    let mut updated = profiles.clone();
+    let profile = updated
+        .iter_mut()
+        .find(|profile| profile.address == address)
+        .context("this desktop is no longer saved")?;
+    profile.name = name.trim().into();
+    profile.address = new_address.into();
+    let result = profile.clone();
+    private_write(
+        &directory.join("profiles.json"),
+        &serde_json::to_vec_pretty(&updated)?,
+    )?;
+    *profiles = updated;
+    Ok(result)
+}
+
+/// A file this module created for one desktop (`device-*.json` sign-ins,
+/// `relay-key-*` keys) directly in `directory`. Imported or legacy files
+/// elsewhere are the user's own and are never deleted.
+fn owned_file(path: &Path, directory: &Path, prefix: &str) -> bool {
+    path.parent() == Some(directory)
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(prefix))
+}
+
+/// Forget a saved desktop: its entry, and the sign-in and relay key files
+/// that were created for it and that no other saved desktop refers to.
+/// The host still lists this computer's device access until it is removed
+/// there.
+pub fn delete_desktop(address: &str, profiles: &mut Vec<Profile>) -> Result<()> {
+    delete_desktop_in(address, profiles, &directory()?)
+}
+
+pub(crate) fn delete_desktop_in(
+    address: &str,
+    profiles: &mut Vec<Profile>,
+    directory: &Path,
+) -> Result<()> {
+    let _lock = lock_and_reload(directory, profiles)?;
+    let mut updated = profiles.clone();
+    let index = updated
+        .iter()
+        .position(|profile| profile.address == address)
+        .context("this desktop is no longer saved")?;
+    let removed = updated.remove(index);
+    // Save the index first: a failure leaves every file in place.
+    private_write(
+        &directory.join("profiles.json"),
+        &serde_json::to_vec_pretty(&updated)?,
+    )?;
+    let referenced = |path: &PathBuf| {
+        updated.iter().any(|profile| {
+            profile.pairing_file.as_ref() == Some(path)
+                || profile
+                    .relay
+                    .as_ref()
+                    .and_then(|relay| relay.key_file.as_ref())
+                    == Some(path)
+        })
+    };
+    for (path, prefix) in [
+        (removed.pairing_file.as_ref(), "device-"),
+        (
+            removed
+                .relay
+                .as_ref()
+                .and_then(|relay| relay.key_file.as_ref()),
+            "relay-key-",
+        ),
+    ] {
+        if let Some(path) = path
+            && owned_file(path, directory, prefix)
+            && !referenced(path)
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+    *profiles = updated;
+    Ok(())
+}
+
+/// Save (or with `None`, forget) a desktop's own connection settings.
+pub fn set_stream_settings(
+    address: &str,
+    settings: Option<StreamSettings>,
+    profiles: &mut Vec<Profile>,
+) -> Result<Profile> {
+    set_stream_settings_in(address, settings, profiles, &directory()?)
+}
+
+pub(crate) fn set_stream_settings_in(
+    address: &str,
+    settings: Option<StreamSettings>,
+    profiles: &mut Vec<Profile>,
+    directory: &Path,
+) -> Result<Profile> {
+    if let Some(settings) = &settings {
+        settings.validate()?;
+    }
+    let _lock = lock_and_reload(directory, profiles)?;
+    let mut updated = profiles.clone();
+    let profile = updated
+        .iter_mut()
+        .find(|profile| profile.address == address)
+        .context("this desktop is no longer saved")?;
+    profile.stream = settings;
+    let result = profile.clone();
+    private_write(
+        &directory.join("profiles.json"),
+        &serde_json::to_vec_pretty(&updated)?,
+    )?;
+    *profiles = updated;
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -1152,5 +1406,247 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    fn pairing(fingerprint: &str) -> crate::protocol::Pairing {
+        crate::protocol::Pairing {
+            token: "aa".repeat(32),
+            fingerprint: fingerprint.to_owned(),
+            device_key: None,
+        }
+    }
+
+    #[test]
+    fn deleting_a_desktop_removes_only_its_own_files() -> anyhow::Result<()> {
+        use super::{RelayKey, RelayUpdate};
+        let dir = tempfile::tempdir()?;
+        let mut profiles = Vec::new();
+        super::save_desktop_in("Home", "home:4443", &mut profiles, dir.path())?;
+        super::save_desktop_in("Work", "work:4443", &mut profiles, dir.path())?;
+        let home = super::save_pairing_in(
+            "home:4443",
+            &pairing(&"ab".repeat(32)),
+            &mut profiles,
+            dir.path(),
+        )?;
+        let work = super::save_pairing_in(
+            "work:4443",
+            &pairing(&"cd".repeat(32)),
+            &mut profiles,
+            dir.path(),
+        )?;
+        let relay = |key: &str| RelayUpdate {
+            url: "moqt://relay.example:4444".into(),
+            fingerprint: None,
+            key: RelayKey::Set(key.to_owned().into()),
+            route: crate::relay::Route::Auto,
+        };
+        let home = super::set_relay_in("home:4443", Some(relay("one")), &mut profiles, dir.path())?
+            .relay
+            .and_then(|relay| relay.key_file)
+            .zip(home.pairing_file)
+            .unwrap();
+        let work_key =
+            super::set_relay_in("work:4443", Some(relay("two")), &mut profiles, dir.path())?
+                .relay
+                .and_then(|relay| relay.key_file)
+                .unwrap();
+        let work_pairing = work.pairing_file.unwrap();
+
+        super::delete_desktop_in("home:4443", &mut profiles, dir.path())?;
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(super::load_in(dir.path())?.len(), 1);
+        assert!(!home.0.exists() && !home.1.exists(), "home's files remain");
+        assert!(work_key.exists() && work_pairing.exists());
+        assert_eq!(profiles[0].trusted_fingerprint()?, Some("cd".repeat(32)));
+        assert!(super::delete_desktop_in("home:4443", &mut profiles, dir.path()).is_err());
+
+        // A legacy or imported sign-in, and one another desktop still uses,
+        // are never deleted.
+        let legacy = dir.path().join("legacy.json");
+        super::private_write(&legacy, &serde_json::to_vec(&pairing(&"ef".repeat(32)))?)?;
+        super::private_write(
+            &dir.path().join("profiles.json"),
+            &serde_json::to_vec(&serde_json::json!([
+                { "address": "old:4443", "pairing_file": legacy },
+                { "address": "a:4443", "pairing_file": work_pairing },
+                { "address": "b:4443", "pairing_file": work_pairing },
+            ]))?,
+        )?;
+        super::delete_desktop_in("old:4443", &mut profiles, dir.path())?;
+        super::delete_desktop_in("a:4443", &mut profiles, dir.path())?;
+        assert!(legacy.exists() && work_pairing.exists());
+        super::delete_desktop_in("b:4443", &mut profiles, dir.path())?;
+        assert!(!work_pairing.exists());
+        assert!(profiles.is_empty() && super::load_in(dir.path())?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn editing_a_desktop_keeps_its_identity_and_settings() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut profiles = Vec::new();
+        super::save_desktop_in("Home", "home:4443", &mut profiles, dir.path())?;
+        super::save_desktop_in("Work", "work:4443", &mut profiles, dir.path())?;
+        let pin = "ab".repeat(32);
+        let saved = super::save_pairing_in("home:4443", &pairing(&pin), &mut profiles, dir.path())?;
+        let settings = super::StreamSettings {
+            fps: Some("120".into()),
+            ..Default::default()
+        };
+        super::set_stream_settings_in(
+            "home:4443",
+            Some(settings.clone()),
+            &mut profiles,
+            dir.path(),
+        )?;
+        let edited = super::edit_desktop_in(
+            "home:4443",
+            " Studio ",
+            "studio.lan:4443",
+            &mut profiles,
+            dir.path(),
+        )?;
+        assert_eq!(edited.label(), "Studio");
+        assert_eq!(edited.address, "studio.lan:4443");
+        // The sign-in and pin still name the same host: a different computer
+        // at the new address fails the identity check instead of being trusted.
+        assert_eq!(edited.pairing_file, saved.pairing_file);
+        assert_eq!(edited.trusted_fingerprint()?.as_deref(), Some(pin.as_str()));
+        assert!(
+            super::approve_fingerprint_in(
+                "studio.lan:4443",
+                &"cd".repeat(32),
+                &mut profiles,
+                dir.path()
+            )
+            .is_err()
+        );
+        assert_eq!(edited.stream.as_ref(), Some(&settings));
+        let loaded = super::load_in(dir.path())?;
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(
+            super::saved_profile(&loaded, "studio.lan:4443")?.label(),
+            "Studio"
+        );
+        assert_eq!(super::saved_profile(&loaded, "work:4443")?.label(), "Work");
+        assert!(super::saved_profile(&loaded, "home:4443").is_err());
+        // Rename only.
+        super::edit_desktop_in(
+            "work:4443",
+            "Office",
+            "work:4443",
+            &mut profiles,
+            dir.path(),
+        )?;
+        assert_eq!(
+            super::saved_profile(&profiles, "work:4443")?.label(),
+            "Office"
+        );
+        // Refused: another desktop's address, bad input, a missing desktop.
+        let before = std::fs::read(dir.path().join("profiles.json"))?;
+        for (address, name, new_address) in [
+            ("work:4443", "Office", "studio.lan:4443"),
+            ("work:4443", "", "work:4443"),
+            ("work:4443", "Office", "https://work"),
+            ("work:4443", "Office", "work"),
+            ("gone:4443", "Gone", "gone:4444"),
+        ] {
+            assert!(
+                super::edit_desktop_in(address, name, new_address, &mut profiles, dir.path())
+                    .is_err(),
+                "{address} -> {name} {new_address}"
+            );
+        }
+        assert_eq!(std::fs::read(dir.path().join("profiles.json"))?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn stream_settings_round_trip_per_desktop() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut profiles = Vec::new();
+        super::save_desktop_in("Home", "home:4443", &mut profiles, dir.path())?;
+        super::save_desktop_in("Work", "work:4443", &mut profiles, dir.path())?;
+        let settings = super::StreamSettings {
+            width: Some("1920".into()),
+            fps: Some("120".into()),
+            vsync: Some(true),
+            codec: Some("av1".into()),
+            microphone: Some("echo-cancel".into()),
+            ..Default::default()
+        };
+        super::set_stream_settings_in(
+            "home:4443",
+            Some(settings.clone()),
+            &mut profiles,
+            dir.path(),
+        )?;
+        let loaded = super::load_in(dir.path())?;
+        assert_eq!(loaded[0].stream.as_ref(), Some(&settings));
+        assert!(loaded[1].stream.is_none());
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("profiles.json"))?)?;
+        assert_eq!(json[0]["stream"]["fps"], "120");
+        assert!(json[0]["stream"].get("bitrate").is_none());
+        assert!(json[1].get("stream").is_none());
+        // Signing in again keeps them.
+        super::save_pairing_in(
+            "home:4443",
+            &pairing(&"ab".repeat(32)),
+            &mut profiles,
+            dir.path(),
+        )?;
+        let home = super::saved_profile(&profiles, "home:4443")?;
+        assert_eq!(home.stream.as_ref(), Some(&settings));
+        // Bad values are refused; None forgets them.
+        let bad = super::StreamSettings {
+            codec: Some("x".repeat(65)),
+            ..Default::default()
+        };
+        assert!(
+            super::set_stream_settings_in("home:4443", Some(bad), &mut profiles, dir.path())
+                .is_err()
+        );
+        super::set_stream_settings_in("home:4443", None, &mut profiles, dir.path())?;
+        assert!(
+            super::load_in(dir.path())?
+                .iter()
+                .all(|p| p.stream.is_none())
+        );
+        assert!(
+            super::set_stream_settings_in("gone:4443", None, &mut profiles, dir.path()).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn profiles_without_stream_settings_still_load() -> anyhow::Result<()> {
+        // profiles.json as 0.11.0 wrote it.
+        let dir = tempfile::tempdir()?;
+        super::private_write(
+            &dir.path().join("profiles.json"),
+            br#"[
+  {
+    "name": "Old",
+    "address": "old:4443",
+    "pairing_file": null,
+    "fingerprint": null
+  }
+]"#,
+        )?;
+        let mut profiles = super::load_in(dir.path())?;
+        assert!(profiles[0].stream.is_none());
+        // Unknown or partial settings (another release) load too.
+        let partial: super::Profile = serde_json::from_value(serde_json::json!({
+            "address": "new:4443",
+            "stream": { "fps": "60", "future_setting": 3 }
+        }))?;
+        assert_eq!(partial.stream.unwrap().fps.as_deref(), Some("60"));
+        // Writing another change leaves the old desktop without the field.
+        super::save_desktop_in("New", "new:4443", &mut profiles, dir.path())?;
+        let json = std::fs::read_to_string(dir.path().join("profiles.json"))?;
+        assert!(!json.contains("stream"));
+        Ok(())
     }
 }
