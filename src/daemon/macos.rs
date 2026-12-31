@@ -9,6 +9,7 @@ use std::{
     ffi::{CString, OsString, c_char, c_void},
     path::{Path, PathBuf},
     process::Command,
+    time::{Duration, Instant},
 };
 
 const BASE: &str = "/Library/Application Support/Teleport";
@@ -347,6 +348,31 @@ impl Steps {
             .output()
             .is_ok_and(|output| output.status.success())
     }
+    /// Load `plist` as `label` in `domain` (`system` or `gui/UID`), replacing
+    /// a loaded copy. `launchctl bootout` returns before launchd has let the
+    /// old job go, and a `bootstrap` in that window fails ("5: Input/output
+    /// error"): installing a second time left the daemon unloaded. So wait
+    /// for the old job to go, and try the bootstrap again for a few seconds.
+    fn load(&self, domain: &str, label: &str, plist: &str) -> Result<()> {
+        let target = format!("{domain}/{label}");
+        self.attempt("launchctl", &["bootout", &target]);
+        let bootstrap = ["bootstrap", domain, plist];
+        if self.dry_run {
+            return self.run("launchctl", &bootstrap);
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while succeeds("launchctl", &["print", &target]) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        loop {
+            match self.run("launchctl", &bootstrap) {
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                result => return result,
+            }
+        }
+    }
     fn write(&self, path: &str, content: &str) -> Result<()> {
         if self.dry_run {
             println!("write {path}:\n{content}");
@@ -543,13 +569,10 @@ fn install(user: Option<String>, dry_run: bool) -> Result<()> {
     steps.write(DAEMON_PLIST, &daemon_plist(executable))?;
     steps.write(AGENT_PLIST, &agent_plist(executable))?;
     let session = format!("gui/{uid}");
-    steps.attempt("launchctl", &["bootout", &format!("system/{DAEMON_LABEL}")]);
-    steps.run("launchctl", &["bootstrap", "system", DAEMON_PLIST])?;
-    steps.attempt(
-        "launchctl",
-        &["bootout", &format!("{session}/{AGENT_LABEL}")],
-    );
-    let agent = steps.attempt("launchctl", &["bootstrap", &session, AGENT_PLIST]);
+    steps.load("system", DAEMON_LABEL, DAEMON_PLIST)?;
+    // Without a desktop session (not logged in) the agent starts at login.
+    let agent = (dry_run || succeeds("launchctl", &["print", &session]))
+        && steps.load(&session, AGENT_LABEL, AGENT_PLIST).is_ok();
     if dry_run {
         return Ok(());
     }

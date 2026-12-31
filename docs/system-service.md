@@ -195,7 +195,9 @@ config [KEY [VALUE|--reset]]` work as on Linux. The settings are `listen`,
 own administrator dialog (password or Touch ID); over SSH there is nobody
 to ask, so use `sudo`. Logs: `/Library/Logs/Teleport/daemon.log` and
 `~/Library/Logs/Teleport/agent.log`. `sudo teleport daemon uninstall`
-removes the two jobs and keeps the settings.
+removes the two jobs and keeps the settings. Running `sudo teleport daemon
+install` again replaces both jobs: after moving the app, or to repair the
+service.
 
 What is different from Linux:
 
