@@ -499,7 +499,8 @@ pub struct Desktop {
     #[serde(default)]
     pub privacy_mode: bool,
     /// Privacy mode is on: the host's physical monitors are off and the
-    /// session streams a virtual output.
+    /// session streams a virtual output (Linux), or its displays are black
+    /// and the session streams them as usual (macOS).
     #[serde(default)]
     pub privacy_active: bool,
     /// Host shares the desktop between several sessions (docs/guests.md):
@@ -1247,9 +1248,10 @@ pub enum Event {
         /// `Desktop::frame_timing`; older hosts ignore the field.
         #[serde(default)]
         frame_timing: bool,
-        /// Turn the host's physical monitors off while this session lasts
-        /// (privacy mode). Only sent when `Desktop::privacy_mode`; older hosts
-        /// ignore the field.
+        /// Turn the host's physical monitors off (black on macOS) while this
+        /// session lasts (privacy mode). Only sent when `Desktop::privacy_mode`;
+        /// older hosts ignore the field. macOS hosts take this message only
+        /// for privacy mode (they advertise no `keyframe_requests`).
         #[serde(default)]
         privacy: bool,
         /// Add a virtual monitor sized to this client's display, streamed as

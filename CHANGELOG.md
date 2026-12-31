@@ -1,5 +1,9 @@
 # Teleport release notes
 
+## Unreleased
+
+- **macOS hosts: privacy mode (black screen while connected).** With `teleport host --privacy-mode request` (or the host service's **Privacy mode** setting, `teleport host-admin config privacy_mode request`), a viewer connecting with **Host screen: private** (`--privacy`) turns the Mac's displays black for the session while the stream keeps showing the desktop; `always` does it for every session. The displays come back when the session ends, and also when the host is stopped, crashes or hangs: a helper process holds the blanking and macOS undoes it when that helper exits. Clients now say in the session when a host does not allow privacy mode, instead of only logging it. See docs/virtual-display.md, "macOS".
+
 ## 0.12.0
 
 - **Stream settings while connected.** The session toolbar's new sliders button, or **Ctrl+Alt+O** (Control+Option+O on macOS), opens a panel with every stream setting. Audio, mouse, scrolling, keys, pacing and overlays change at once; size, frame rate, bitrate, encoder preset and host display go to the host, and the panel shows whether it applied them; codec, 4:4:4, 10-bit, HDR, decoder, vsync, audio quality and the microphone apply with a quick reconnect. See docs/keyboard-capture.md, "Stream settings panel".

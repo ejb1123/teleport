@@ -176,8 +176,8 @@ pub struct Options {
     /// Permit explicit text clipboard transfers using the toolbar.
     #[arg(long)]
     pub clipboard: bool,
-    /// Ask the host to turn its monitors off while connected (privacy mode;
-    /// hosts started with `--privacy-mode request`).
+    /// Ask the host to turn its monitors off (black on macOS hosts) while
+    /// connected (privacy mode; hosts started with `--privacy-mode request`).
     #[arg(long)]
     pub privacy: bool,
     /// Ask the host for an extra virtual monitor sized to this display; it
@@ -1956,11 +1956,13 @@ fn run_session(
     // (it may never come if the host cannot watch its cursor); readiness
     // still waits for the requested monitor and video configuration.
     let local_cursor = desktop.local_cursor && !options.embedded_cursor;
-    if desktop.keyframe_requests {
+    // macOS hosts take keyframe requests from no one, but privacy mode
+    // from the features message.
+    if sends_features(&desktop, options.privacy) {
         send(
             &events,
             Event::ClientFeatures {
-                keyframe_requests: true,
+                keyframe_requests: desktop.keyframe_requests,
                 pointer_datagrams,
                 local_cursor,
                 // Played on the local controller (headless runs log it).
@@ -1979,8 +1981,11 @@ fn run_session(
             },
         )?;
     }
-    if options.privacy && !desktop.privacy_mode {
-        tracing::warn!("this host does not offer privacy mode; its monitors stay on");
+    if options.privacy
+        && let Some(text) = privacy_refusal(&desktop)
+    {
+        tracing::warn!("{text}");
+        let _ = local_notices.try_send(Update::Notice { text: text.into() });
     }
     if options.virtual_monitor && !desktop.virtual_monitor {
         tracing::warn!("this host cannot add a virtual monitor");
@@ -6677,6 +6682,33 @@ fn button(button: MouseButton, extra_buttons: bool) -> Option<u8> {
     }
 }
 
+/// Whether to send `Event::ClientFeatures`: hosts taking keyframe requests
+/// (every Linux host) read it, and macOS hosts read privacy mode from it.
+fn sends_features(desktop: &Desktop, privacy: bool) -> bool {
+    desktop.keyframe_requests || (privacy && desktop.privacy_mode)
+}
+
+/// Why a session that asked for privacy mode (`--privacy`, launcher "Host
+/// screen: private") does not get it; `None` if the host offers it.
+fn privacy_refusal(desktop: &Desktop) -> Option<&'static str> {
+    if desktop.privacy_mode {
+        return None;
+    }
+    Some(
+        if desktop.guests
+            && desktop
+                .access
+                .is_some_and(|access| access.role == protocol::Role::Guest)
+        {
+            "Host screen stays visible: only the desktop's owner can make it private"
+        } else if desktop.guests {
+            "Host screen stays visible: privacy mode is for the session leading the stream, or this host does not allow it (--privacy-mode request)"
+        } else {
+            "Host screen stays visible: this host does not allow privacy mode (an administrator can turn it on: Privacy mode setting, or --privacy-mode request)"
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7116,5 +7148,36 @@ mod tests {
                 .downcast_ref::<DirectUnreachable>()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn privacy_reaches_macos_hosts_and_refusals_say_why() {
+        // A macOS direct host: no keyframe requests, privacy offered.
+        let mac = Desktop {
+            privacy_mode: true,
+            ..Default::default()
+        };
+        assert!(sends_features(&mac, true));
+        assert!(!sends_features(&mac, false), "nothing to say");
+        assert_eq!(privacy_refusal(&mac), None);
+        let linux = Desktop {
+            keyframe_requests: true,
+            ..Default::default()
+        };
+        assert!(sends_features(&linux, false));
+        // Not offered: one viewer (direct host) or a shared desktop's guest.
+        let off = privacy_refusal(&Desktop::default()).unwrap();
+        assert!(off.contains("--privacy-mode request"), "{off}");
+        let guest = Desktop {
+            guests: true,
+            access: Some(protocol::SessionAccess {
+                role: protocol::Role::Guest,
+                permissions: Default::default(),
+                control: protocol::ControlHolder::Host,
+                others: 0,
+            }),
+            ..Default::default()
+        };
+        assert!(privacy_refusal(&guest).unwrap().contains("owner"));
     }
 }

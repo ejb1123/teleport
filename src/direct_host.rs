@@ -36,7 +36,19 @@ pub struct Options {
     /// H.264 bitrate in kbit/s.
     #[arg(long, default_value_t=30000, value_parser=clap::value_parser!(u32).range(1000..=100000))]
     bitrate: u32,
+    /// Privacy mode: black out this Mac's displays while a session lasts
+    /// (the stream still shows the desktop). `request` for sessions whose
+    /// client asks (`teleport client --privacy`), `always` for every session.
+    #[cfg(target_os = "macos")]
+    #[arg(long, value_enum, default_value_t)]
+    privacy_mode: crate::screen_blank::PrivacyMode,
 }
+
+/// The session's privacy mode (macOS): the helper blanking the displays.
+#[cfg(target_os = "macos")]
+type Blank = Option<crate::screen_blank::Blanker>;
+#[cfg(not(target_os = "macos"))]
+type Blank = ();
 
 /// One independently decodable group per IDR. No raw frames cross this boundary.
 pub struct Output {
@@ -123,6 +135,8 @@ async fn launch(options: Options, display: impl FnOnce(SocketAddr, &str)) -> Res
         input=options.input, clipboard=options.clipboard, audio=options.audio,
         "direct host ready"
     );
+    #[cfg(target_os = "macos")]
+    tracing::info!(privacy_mode = ?options.privacy_mode, "privacy mode");
     while let Some(request) = server.accept().await {
         if !access.authorized(request.path()) {
             let _ = request.close(403).await;
@@ -136,6 +150,20 @@ async fn launch(options: Options, display: impl FnOnce(SocketAddr, &str)) -> Res
 }
 
 async fn serve(request: moq_native::Request, options: &Options) -> Result<()> {
+    let mut blank: Blank = Default::default();
+    let result = stream(request, options, &mut blank).await;
+    // Awaited, so the displays are back before the next session starts.
+    #[cfg(target_os = "macos")]
+    if let Some(blanker) = blank.take() {
+        match blanker.end().await {
+            Ok(()) => tracing::info!("privacy mode off: displays restored"),
+            Err(error) => tracing::warn!(error = format!("{error:#}"), "screen blanking helper"),
+        }
+    }
+    result
+}
+
+async fn stream(request: moq_native::Request, options: &Options, blank: &mut Blank) -> Result<()> {
     let outgoing = moq_net::Origin::random().produce();
     let incoming = moq_net::Origin::random().produce();
     let session = tokio::time::timeout(
@@ -210,6 +238,22 @@ async fn serve(request: moq_native::Request, options: &Options) -> Result<()> {
         },
         ..Default::default()
     };
+    #[cfg(target_os = "macos")]
+    {
+        use crate::screen_blank::PrivacyMode;
+        info.privacy_mode = options.privacy_mode != PrivacyMode::Off;
+        if options.privacy_mode == PrivacyMode::Always {
+            match crate::screen_blank::Blanker::start().await {
+                Ok((blanker, displays)) => {
+                    tracing::info!(displays, "privacy mode on: displays black");
+                    *blank = Some(blanker);
+                }
+                // The stream would show what the Mac's displays show.
+                Err(error) => return Err(error.context("privacy mode (always) failed")),
+            }
+        }
+        info.privacy_active = blank.is_some();
+    }
     advertise_access(&mut info, controls.is_some(), options.clipboard);
     let mut group = metadata.append_group()?;
     group.write_frame(moq_net::Timestamp::now(), serde_json::to_vec(&info)?)?;
@@ -221,7 +265,11 @@ async fn serve(request: moq_native::Request, options: &Options) -> Result<()> {
         hardware = capture.hardware(),
         "sharing main display with one viewer"
     );
-    let input = receive_input(incoming, updates, controls, &info);
+    #[cfg(target_os = "macos")]
+    let privacy = options.privacy_mode;
+    #[cfg(not(target_os = "macos"))]
+    let privacy = ();
+    let input = receive_input(incoming, updates, controls, &info, privacy, blank);
     tokio::pin!(input);
     let mut check = tokio::time::interval(Duration::from_millis(200));
     loop {
@@ -339,6 +387,32 @@ async fn dispatch(
     Ok(Some(reply))
 }
 
+/// A client asked for privacy mode (`ClientFeatures::privacy`): blank the
+/// displays if the host allows it. The reply tells the viewer what happened.
+#[cfg(target_os = "macos")]
+async fn privacy_request(
+    mode: crate::screen_blank::PrivacyMode,
+    asks: bool,
+    blank: &mut Blank,
+) -> Option<Update> {
+    use crate::screen_blank::{Blanker, Decision, decide};
+    match decide(mode, asks, blank.is_some()) {
+        Decision::Nothing => None,
+        Decision::Refuse(text) => Some(notice(text)),
+        Decision::Start => Some(match Blanker::start().await {
+            Ok((blanker, displays)) => {
+                tracing::info!(displays, "privacy mode on: displays black");
+                *blank = Some(blanker);
+                notice("Privacy mode on: the host's screen is black while you are connected")
+            }
+            Err(error) => {
+                tracing::warn!(error = format!("{error:#}"), "privacy mode failed");
+                notice("Privacy mode failed: the host's screen stays visible")
+            }
+        }),
+    }
+}
+
 // The adapter owns pressed keys and buttons. Its Drop releases them on
 // session closure, cancellation, a sequence gap or a heartbeat timeout.
 async fn receive_input(
@@ -346,7 +420,12 @@ async fn receive_input(
     mut updates: moq_net::track::Producer,
     mut controls: Option<capture::Controls>,
     info: &Desktop,
+    #[cfg(target_os = "macos")] privacy: crate::screen_blank::PrivacyMode,
+    #[cfg(not(target_os = "macos"))] _privacy: (),
+    blank: &mut Blank,
 ) -> Result<()> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = blank;
     let mut input = tokio::time::timeout(Duration::from_secs(10), async {
         let remote = incoming
             .consume()
@@ -392,6 +471,14 @@ async fn receive_input(
                 "motion ID on non-motion event"
             );
             deadline = tokio::time::Instant::now() + protocol::INPUT_TIMEOUT;
+            #[cfg(target_os = "macos")]
+            if let Event::ClientFeatures { privacy: asks, .. } = &message.event
+                && let Some(update) = privacy_request(privacy, *asks, blank).await
+            {
+                let mut reply = updates.append_group()?;
+                reply.write_frame(moq_net::Timestamp::now(), serde_json::to_vec(&update)?)?;
+                reply.finish()?;
+            }
             if let Some(update) = dispatch(controls.as_mut(), info, message.event).await? {
                 let mut reply = updates.append_group()?;
                 reply.write_frame(moq_net::Timestamp::now(), serde_json::to_vec(&update)?)?;

@@ -28,7 +28,8 @@ for hosts you can't reach directly.
   trackpad scrolling with macOS momentum, keyboard capture, kept-local
   hotkeys, gamepads with rumble, and DualShock 4 / DualSense emulation
   (touchpad, motion, lightbar).
-- **Desktop:** multiple monitors, virtual displays and privacy mode (KDE),
+- **Desktop:** multiple monitors, virtual displays and privacy mode (KDE;
+  on macOS hosts a black screen while connected),
   clipboard, desktop audio (Opus or PCM), microphone passthrough,
   Wake-on-LAN and opt-in unattended start.
 - **Access** includes a local Teleport account per host, optional remembered
@@ -514,6 +515,12 @@ teleport host --listen 192.168.1.10:4443 --identity-dir "$HOST_DIR" --password-l
 - `--audio` shares system playback in stereo, including notifications.
   Microphone audio is excluded. On macOS this requires macOS 13 or later
   and Screen & System Audio Recording permission.
+- `--privacy-mode request` (macOS) blacks out the Mac's displays while a
+  viewer that asks (`teleport client --privacy`, launcher **Host screen:
+  private**) is connected; `always` does it for every session. The stream
+  still shows the desktop, and the displays come back when the session
+  ends or the host stops, crashes or hangs. See
+  [privacy mode on macOS](docs/virtual-display.md#macos-privacy-mode-as-a-black-screen).
 
 These hosts use direct H.264 SDR. Set `--fps` (1–60) and `--bitrate`
 (1000–100000 kbit/s) on the host. Defaults are 60 fps and 30000 kbit/s.

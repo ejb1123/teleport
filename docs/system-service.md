@@ -192,7 +192,9 @@ signature makes macOS ask again.
 
 `teleport host-admin service start|stop|status` and `teleport host-admin
 config [KEY [VALUE|--reset]]` work as on Linux. The settings are `listen`,
-`input`, `clipboard`, `audio`, `fps` and `bitrate`. A change shows macOS's
+`input`, `clipboard`, `audio`, `fps`, `bitrate` and `privacy_mode`
+(`off`, `request` or `always`: a black screen on the Mac while connected,
+docs/virtual-display.md). A change shows macOS's
 own administrator dialog (password or Touch ID); over SSH there is nobody
 to ask, so use `sudo`. Logs: `/Library/Logs/Teleport/daemon.log` and
 `~/Library/Logs/Teleport/agent.log`. `sudo teleport daemon uninstall`

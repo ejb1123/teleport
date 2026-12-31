@@ -70,6 +70,12 @@ pub const KEYS: &[Key] = &[
             max: 100_000,
         },
     },
+    Key {
+        name: "privacy_mode",
+        flag: "--privacy-mode",
+        label: "Privacy mode (black screen while connected)",
+        kind: Kind::Choice(&["off", "request", "always"]),
+    },
 ];
 
 /// The direct host takes no requests while it runs: nothing to pass on.

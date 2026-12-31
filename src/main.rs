@@ -70,6 +70,8 @@ mod pw_cursor;
 mod redeem;
 mod relay;
 mod relay_enroll;
+#[cfg(target_os = "macos")]
+mod screen_blank;
 mod scroll;
 mod security_key;
 #[cfg(target_os = "linux")]
@@ -260,6 +262,14 @@ enum Command {
         #[arg(long, default_value_t = 45)]
         timeout_secs: u64,
     },
+    /// Internal: blanks the Mac's displays for a privacy-mode session until
+    /// the host closes stdin or stops sending heartbeats.
+    #[cfg(target_os = "macos")]
+    #[command(hide = true)]
+    ScreenBlank {
+        #[arg(long, default_value_t = 10)]
+        timeout_secs: u64,
+    },
     /// Wake a sleeping desktop with Wake-on-LAN: a magic packet on this
     /// network, and through a saved wake relay on the desktop's network.
     Wake(wake::Options),
@@ -395,6 +405,11 @@ fn main() -> Result<()> {
     {
         // Safety: before starting any workers or initializing GStreamer.
         unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+    }
+    // The screen blanking helper needs only CoreGraphics.
+    #[cfg(target_os = "macos")]
+    if let Some(Command::ScreenBlank { timeout_secs }) = &cli.command {
+        return screen_blank::helper(std::time::Duration::from_secs(*timeout_secs));
     }
     // The privacy-mode restore paths must work with nothing but the
     // compositor; they never touch media.
@@ -597,6 +612,9 @@ fn run(command: Option<Command>) -> Result<()> {
             | Command::PrivacyGuard { .. }
             | Command::LockSession { .. },
         ) => Ok(()),
+        // Handled before media initialisation.
+        #[cfg(target_os = "macos")]
+        Some(Command::ScreenBlank { .. }) => Ok(()),
         // Handled before media initialisation.
         Some(Command::Wake(_) | Command::WakeListen(_) | Command::Suspend(_)) => Ok(()),
         #[cfg(target_os = "linux")]
