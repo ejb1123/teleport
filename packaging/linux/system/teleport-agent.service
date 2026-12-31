@@ -1,0 +1,31 @@
+# The session side of Teleport's always-on host service (teleportd.service,
+# docs/system-service.md): it connects to the daemon and runs the streaming
+# host in this graphical session as the daemon directs. Enabled for every
+# user by installing the package; it starts only for members of the
+# `teleport` group, the users the daemon lets run this computer's host:
+#
+#   sudo usermod -aG teleport "$USER"     # then log in again
+#
+# The host's settings are the daemon's: Settings → This computer →
+# Configuration, or `teleport host-admin config`. teleport-desktop.service,
+# the session-only host of 0.10 and earlier, is the alternative; the two do
+# not run together.
+[Unit]
+Description=Teleport host agent (graphical session)
+Documentation=file:///usr/share/doc/teleport/system-service.md
+After=graphical-session.target
+PartOf=graphical-session.target
+ConditionGroup=teleport
+Conflicts=teleport-desktop.service
+
+[Service]
+ExecStart=/usr/bin/teleport agent
+# However the host stopped, turn monitors left off by privacy mode back on.
+# "-": nothing to restore is not a failure.
+ExecStopPost=-/usr/bin/teleport privacy-restore --state %h/.local/state/teleport/host/privacy-restore.json
+Restart=always
+RestartSec=10
+UMask=0077
+
+[Install]
+WantedBy=graphical-session.target

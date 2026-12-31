@@ -1,7 +1,8 @@
 # The always-on host service (Linux)
 
 Status: phase 1 of [the system daemon design](design/system-daemon.md).
-The default on NixOS. Covered by `tests/daemon.rs`, `nix/module-eval.nix`
+The default on NixOS and in the .deb, .rpm and Arch packages. Covered by
+`tests/daemon.rs`, `nix/module-eval.nix`, `tools/package-smoke.sh`
 and the VM test `nix/daemon-test.nix`.
 
 A small daemon runs **from boot** and owns three things:
@@ -16,7 +17,7 @@ agent there. After a reboot the desktop is reachable once someone has
 logged in (keep [unattended start](wake-and-unattended.md) for that, for
 now). Connecting at the login screen is phase 2.
 
-Without it (`mode = "user"`, and the .deb, .rpm and Arch packages) the host
+Without it (NixOS `mode = "user"`; `teleport-desktop.service` in the packages) the host
 is only a service of your desktop session: it starts when you log in, and
 its options are fixed in its service file.
 
@@ -104,12 +105,62 @@ the administrator's password. The password protects the host from **other**
 local users and from changes made by accident. Phase 3 of the design moves
 the identity and the network connection into the daemon, which closes this.
 
-## Without NixOS
+## With the .deb, .rpm and Arch packages
+
+Installing the package enables the daemon (`teleportd.service`) and, for
+every user, the session agent (`teleport-agent.service`). The agent starts
+only for members of the `teleport` group, the users whose desktop session
+may run this computer's host. Nobody is in that group until an
+administrator says so:
+
+```sh
+sudo usermod -aG teleport "$USER"     # then log out and in
+teleport host-admin service status   # "user": you, "host_running": true
+```
+
+The host listens on `127.0.0.1:4443` until you change the listen address:
+**Settings → This computer → Configuration**, or
+
+```sh
+sudo teleport host-admin config listen 0.0.0.0:4443
+```
+
+`/etc/teleport/host.json` holds the system's values and is kept on upgrade:
+
+```json
+{
+  "groups": ["teleport"],
+  "settings": { "listen": "127.0.0.1:4443" },
+  "extra_args": ["--system-auth-helper", "/usr/lib/teleport/teleport-pam"]
+}
+```
+
+`groups` and `users` name who may run the host; `settings` takes the keys
+`teleport host-admin config` lists; `extra_args` are host options without a
+setting (here [system login](system-login.md); `teleport host --help`).
+Restart the daemon after editing it (`sudo systemctl restart teleportd`).
+`"local_overrides": false` makes the file the only source.
+
+**Coming from 0.10 or earlier:** a host you enabled with `systemctl --user
+enable teleport-desktop` (settings in `~/.config/teleport/host.env`) keeps
+running as before, and Settings keeps managing it. The daemon is enabled
+beside it and stays idle. To move to it, copy your `host.env` values into
+`/etc/teleport/host.json` (`TELEPORT_LISTEN` is `listen`), then:
+
+```sh
+sudo usermod -aG teleport "$USER"
+systemctl --user disable --now teleport-desktop     # then log out and in
+```
+
+To do without the daemon: `sudo systemctl disable --now teleportd`; an
+upgrade does not enable it again.
+
+## Elsewhere (tarball, AppImage)
 
 Run `teleport daemon` as a system service under a dedicated user with a
 runtime directory `/run/teleport` and a state directory
 `/var/lib/teleport`, install `dev.teleport.policy` into
-`/usr/share/polkit-1/actions`, list the allowed desktop users in
-`/etc/teleport/host.json` (`{"users": ["you"], "settings": {…}}`), and start
-`teleport agent` in the desktop session in place of `teleport host`. The
-.deb, .rpm and Arch packages do not set this up yet.
+`/usr/share/polkit-1/actions`, write `/etc/teleport/host.json` as above, and
+start `teleport agent` in the desktop session in place of `teleport host`.
+The tarball carries the units and the policy in
+`usr/share/teleport/system/`.

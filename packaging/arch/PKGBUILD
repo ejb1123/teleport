@@ -17,8 +17,8 @@ pkgdesc='Native Linux remote desktop over Media over QUIC (host and client)'
 arch=('x86_64')
 url='https://github.com/ejb1123/teleport'
 license=('LicenseRef-unknown')
-depends=('sh' 'coreutils' 'hicolor-icon-theme' 'pam')
-backup=('etc/pam.d/teleport')
+depends=('sh' 'coreutils' 'hicolor-icon-theme' 'pam' 'polkit')
+backup=('etc/pam.d/teleport' 'etc/teleport/host.json')
 optdepends=(
   'libglvnd: OpenGL/EGL dispatch for the system GPU driver (a fallback is bundled)'
   'mesa: OpenGL and VA-API drivers for AMD and Intel GPUs'
@@ -59,10 +59,18 @@ package() {
   install -Dm644 "$system/70-teleport.rules" "$pkgdir/usr/lib/udev/rules.d/70-teleport.rules"
   install -Dm644 "$system/teleport-modules.conf" "$pkgdir/usr/lib/modules-load.d/teleport.conf"
   install -Dm644 "$system/90-teleport.conf" "$pkgdir/usr/lib/sysctl.d/90-teleport.conf"
-  # The `uinput` group the udev rules grant /dev/uinput and /dev/uhid to;
-  # pacman's systemd-sysusers hook creates it.
-  install -d "$pkgdir/usr/lib/sysusers.d"
-  printf 'g uinput - -\n' >"$pkgdir/usr/lib/sysusers.d/teleport.conf"
+  # The `uinput` group the udev rules grant /dev/uinput and /dev/uhid to,
+  # and the always-on host service's account and `teleport` group; pacman's
+  # systemd-sysusers hook creates them.
+  install -Dm644 "$system/teleport-sysusers.conf" "$pkgdir/usr/lib/sysusers.d/teleport.conf"
+  # The always-on host service (system-service.md): the daemon, the session
+  # agent, the polkit actions, and the system's host settings (in backup=).
+  install -Dm644 "$system/teleportd.service" "$pkgdir/usr/lib/systemd/system/teleportd.service"
+  install -Dm644 "$system/teleport-agent.service" \
+    "$pkgdir/usr/lib/systemd/user/teleport-agent.service"
+  install -Dm644 "$system/dev.teleport.policy" \
+    "$pkgdir/usr/share/polkit-1/actions/dev.teleport.policy"
+  install -Dm644 "$system/host.json" "$pkgdir/etc/teleport/host.json"
 
   # Unattended start (wake-and-unattended.md): the lock after an automatic
   # login, enabled per user, and opt-in examples for SDDM and KDE.

@@ -177,6 +177,49 @@ deb | rpm | arch)
     [ -z "$(pam_check Wrong-pass-1 014 || true)" ] ||
         { echo "teleport-pam accepted a wrong password" >&2; exit 1; }
     echo "== teleport-pam: right password accepted, wrong one refused ($(sed -n 's/^auth[[:space:]]*include[[:space:]]*//p' /etc/pam.d/teleport))"
+    # The always-on host service (docs/system-service.md): its files, its
+    # account and group, and the daemon itself, run here as systemd would
+    # (no systemd in this container): it answers anyone's status request and
+    # lets only a member of the `teleport` group run the host.
+    for file in /usr/lib/systemd/system/teleportd.service \
+        /usr/lib/systemd/user/teleport-agent.service /usr/lib/sysusers.d/teleport.conf \
+        /usr/share/polkit-1/actions/dev.teleport.policy /etc/teleport/host.json; do
+        [ -e "$file" ] || { echo "missing $file" >&2; exit 1; }
+    done
+    getent passwd teleport >/dev/null || { echo "no teleport user" >&2; exit 1; }
+    getent group teleport >/dev/null || { echo "no teleport group" >&2; exit 1; }
+    echo "== host service files, user and group installed"
+    mkdir -p /run/teleport /var/lib/teleport
+    chown teleport:teleport /run/teleport /var/lib/teleport
+    su -s /bin/sh -c 'exec teleport daemon' teleport >/tmp/teleportd.log 2>&1 &
+    daemon=$!
+    i=0
+    while [ ! -S /run/teleport/admin.sock ] && [ $i -lt 150 ]; do
+        sleep 0.2
+        i=$((i + 1))
+    done
+    [ -S /run/teleport/admin.sock ] || { cat /tmp/teleportd.log >&2; exit 1; }
+    state() { su -s /bin/sh -c 'teleport host-admin service status' tpsmoke; }
+    state | grep -q '"accepting": true' || { state >&2; cat /tmp/teleportd.log >&2; exit 1; }
+    state | grep -q '"user": null' || { state >&2; exit 1; }
+    su -s /bin/sh -c 'timeout 4 teleport agent' tpsmoke >/dev/null 2>&1 || true
+    grep -q 'user tpsmoke may not run' /tmp/teleportd.log ||
+        { echo "the daemon let a user outside the teleport group run the host" >&2; cat /tmp/teleportd.log >&2; exit 1; }
+    usermod -aG teleport tpsmoke
+    su -s /bin/sh -c 'exec teleport agent' tpsmoke >/tmp/teleport-agent.log 2>&1 &
+    agent=$!
+    i=0
+    while ! state | grep -q '"user": "tpsmoke"' && [ $i -lt 100 ]; do
+        sleep 0.2
+        i=$((i + 1))
+    done
+    state | grep -q '"user": "tpsmoke"' ||
+        { state >&2; cat /tmp/teleportd.log /tmp/teleport-agent.log >&2; exit 1; }
+    kill "$agent" "$daemon" 2>/dev/null || true
+    wait "$agent" "$daemon" 2>/dev/null || true
+    pkill -u tpsmoke -f 'teleport' 2>/dev/null || true
+    rm -rf /run/teleport
+    echo "== host daemon: answers status, admits only the teleport group"
     ;;
 esac
 

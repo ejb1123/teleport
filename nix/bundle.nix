@@ -235,6 +235,8 @@ pkgs.runCommand "teleport-bundle-${teleport.version}"
     # AppImage or the Arch package (docs/distribution.md).
     mkdir -p $root/usr/share/teleport/system $root/usr/share/teleport/examples
     cp ${../packaging/linux/system}/* $root/usr/share/teleport/system/
+    # The polkit actions of the always-on host service (teleportd.service).
+    cp ${../packaging/polkit/dev.teleport.policy} $root/usr/share/teleport/system/dev.teleport.policy
     # Opt-in examples for unattended start (SDDM automatic login, KDE lock on
     # start; docs/wake-and-unattended.md).
     cp ${../packaging/linux/examples}/* $root/usr/share/teleport/examples/

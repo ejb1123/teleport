@@ -1,27 +1,72 @@
-# pacman's hooks reload udev rules, create the uinput group (sysusers.d) and
-# refresh the desktop and icon caches; this loads the modules and applies the
-# UDP buffer sysctl now rather than at the next boot. Nothing is enabled.
-post_install() {
+# pacman's hooks reload udev rules and refresh the desktop and icon caches;
+# this loads the modules, applies the UDP buffer sysctl now rather than at
+# the next boot, and sets up the always-on host service (system-service.md):
+# its account and `teleport` group, the daemon and the session agent.
+_modules() {
   modprobe uinput 2>/dev/null || true
   modprobe uhid 2>/dev/null || true
   sysctl -q -p /usr/lib/sysctl.d/90-teleport.conf 2>/dev/null || true
+}
+
+# Enabled once, by the first version that ships it, so that an administrator
+# who disables it afterwards is not overruled by an upgrade. pacman's
+# sysusers hook runs after this script, hence the call here.
+_service() {
+  systemd-sysusers /usr/lib/sysusers.d/teleport.conf 2>/dev/null || true
+  local stamp=/var/lib/teleport/.service-enabled
+  if [ ! -e "$stamp" ]; then
+    systemctl enable teleportd.service >/dev/null 2>&1 || true
+    systemctl --global enable teleport-agent.service >/dev/null 2>&1 || true
+    mkdir -p /var/lib/teleport
+    : >"$stamp"
+    chown -R teleport:teleport /var/lib/teleport 2>/dev/null || true
+    chmod 700 /var/lib/teleport
+  fi
+  if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload 2>/dev/null || true
+    if systemctl is-enabled --quiet teleportd.service 2>/dev/null; then
+      systemctl restart teleportd.service 2>/dev/null || true
+    fi
+  fi
+}
+
+post_install() {
+  _modules
+  _service
   cat <<'EOF'
 ==> Teleport: `teleport` opens the launcher (also in the menu).
-==> To run the host in your graphical session
-    (/usr/share/doc/teleport/distribution.md):
-      mkdir -p ~/.config/teleport
-      echo 'TELEPORT_LISTEN=192.168.1.10:4443' >~/.config/teleport/host.env
-      systemctl --user enable --now teleport-desktop
+==> To share this computer's desktop
+    (/usr/share/doc/teleport/system-service.md):
+      sudo usermod -aG teleport "$USER"     # then log in again
+    The host then starts with your graphical session. Its settings are in
+    the launcher: Settings → This computer → Configuration (it listens on
+    127.0.0.1:4443 until you change the listen address there), or
+      sudo teleport host-admin config listen 0.0.0.0:4443
 ==> Virtual gamepads need: sudo usermod -aG uinput "$USER" (then log in again)
-==> Linux-password login: add to host.env
-      TELEPORT_HOST_ARGS=--system-auth-helper /usr/lib/teleport/teleport-pam
-    (/usr/share/doc/teleport/system-login.md). Unattended start after a
-    reboot: /usr/share/doc/teleport/wake-and-unattended.md
+==> Linux-password login: /usr/share/doc/teleport/system-login.md.
+    Unattended start after a reboot:
+    /usr/share/doc/teleport/wake-and-unattended.md
 EOF
 }
 
 post_upgrade() {
-  modprobe uinput 2>/dev/null || true
-  modprobe uhid 2>/dev/null || true
-  sysctl -q -p /usr/lib/sysctl.d/90-teleport.conf 2>/dev/null || true
+  _modules
+  _service
+  if [ "$(vercmp "$2" 0.11.0)" -lt 0 ]; then
+    cat <<'EOF'
+==> Teleport now has an always-on host service (teleportd), enabled by this
+    upgrade. A host you run with `systemctl --user enable teleport-desktop`
+    keeps working as before. To move to the service
+    (/usr/share/doc/teleport/system-service.md):
+      sudo usermod -aG teleport "$USER"
+      systemctl --user disable --now teleport-desktop     # then log in again
+EOF
+  fi
+}
+
+pre_remove() {
+  if [ -d /run/systemd/system ]; then
+    systemctl disable --now teleportd.service 2>/dev/null || true
+  fi
+  systemctl --global disable teleport-agent.service 2>/dev/null || true
 }

@@ -1,9 +1,42 @@
 #!/bin/sh
-# .deb/.rpm post-install: the group, device and PAM setup nix/module.nix does.
-# Nobody is added to the group and no service is enabled.
+# .deb/.rpm post-install: the group, device and PAM setup nix/module.nix does,
+# and the always-on host service. Nobody is added to a group.
 set -e
 if ! getent group uinput >/dev/null 2>&1; then
     groupadd --system uinput 2>/dev/null || addgroup --system uinput 2>/dev/null || true
+fi
+# The always-on host service (docs/system-service.md): its account and the
+# `teleport` group, whose members' desktop sessions may run the host.
+if command -v systemd-sysusers >/dev/null 2>&1; then
+    systemd-sysusers /usr/lib/sysusers.d/teleport.conf 2>/dev/null || true
+fi
+if ! getent group teleport >/dev/null 2>&1; then
+    groupadd --system teleport 2>/dev/null || addgroup --system teleport 2>/dev/null || true
+fi
+if ! getent passwd teleport >/dev/null 2>&1; then
+    useradd --system --gid teleport --home-dir /var/lib/teleport --no-create-home \
+        --shell /usr/sbin/nologin --comment "Teleport host daemon" teleport 2>/dev/null || true
+fi
+# Enabled once, by the first version that ships it, so that an administrator
+# who disables it afterwards is not overruled by an upgrade. The daemon
+# listens on local sockets only; the host itself starts in the desktop
+# session of a member of the `teleport` group (teleport-agent.service).
+if command -v systemctl >/dev/null 2>&1; then
+    stamp=/var/lib/teleport/.service-enabled
+    if [ ! -e "$stamp" ]; then
+        systemctl enable teleportd.service >/dev/null 2>&1 || true
+        systemctl --global enable teleport-agent.service >/dev/null 2>&1 || true
+        mkdir -p /var/lib/teleport
+        : >"$stamp"
+        chown -R teleport:teleport /var/lib/teleport 2>/dev/null || true
+        chmod 700 /var/lib/teleport
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload 2>/dev/null || true
+        if systemctl is-enabled --quiet teleportd.service 2>/dev/null; then
+            systemctl restart teleportd.service 2>/dev/null || true
+        fi
+    fi
 fi
 modprobe uinput 2>/dev/null || true
 modprobe uhid 2>/dev/null || true

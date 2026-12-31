@@ -110,7 +110,11 @@ configures on NixOS:
 
 | File | Purpose |
 |---|---|
-| `/usr/lib/systemd/user/teleport-desktop.service` | host in the graphical session (`services.teleport-desktop`) |
+| `/usr/lib/systemd/system/teleportd.service`, `/usr/lib/systemd/user/teleport-agent.service` | the always-on host service and its session agent (`services.teleport-desktop`) |
+| `/etc/teleport/host.json` | the system's host settings and who may run the host; kept on upgrade |
+| `/usr/share/polkit-1/actions/dev.teleport.policy` | what the daemon asks an administrator's password for |
+| `/usr/lib/sysusers.d/teleport.conf` | the `uinput` and `teleport` groups, the `teleport` service account |
+| `/usr/lib/systemd/user/teleport-desktop.service` | the session-only host of 0.10 and earlier (`mode = "user"`) |
 | `/usr/lib/udev/rules.d/70-teleport.rules` | `/dev/uinput` and `/dev/uhid` for group `uinput` (`gamepads`, `playstationGamepads`) |
 | `/usr/lib/modules-load.d/teleport.conf` | loads `uinput` and `uhid` at boot |
 | `/usr/lib/sysctl.d/90-teleport.conf` | 8 MiB UDP buffers (`udpBuffers`) |
@@ -121,30 +125,35 @@ configures on NixOS:
 | `/etc/pam.d/teleport` | its PAM policy (`common-auth` or `system-auth`); kept on upgrade |
 | `/usr/share/doc/teleport/` | `README.md` and `docs/*.md`, which `--help`, messages and the units cite |
 
-Installing creates the `uinput` system group, reloads udev and the sysctl, and
-enables nothing. Per host user:
+Installing creates the `uinput` and `teleport` system groups and the
+`teleport` service account, reloads udev and the sysctl, and enables
+[the always-on host service](system-service.md): the daemon
+(`teleportd.service`) and, for members of the `teleport` group, the session
+agent that runs the host. Per host user:
 
 ```sh
-sudo usermod -aG uinput "$USER"     # only for virtual gamepads; log out and in
-mkdir -p ~/.config/teleport
-cat >~/.config/teleport/host.env <<'EOF'
-TELEPORT_LISTEN=192.168.1.10:4443
-# TELEPORT_VIRTUAL_DISPLAY=fallback   # never | fallback | always
-# TELEPORT_PRIVACY_MODE=off           # off | request | always
-# TELEPORT_HOST_ARGS=--clipboard      # further host arguments
-EOF
-systemctl --user enable --now teleport-desktop
-journalctl --user -u teleport-desktop -f
+sudo usermod -aG teleport "$USER"   # may run this computer's host; log out and in
+sudo usermod -aG uinput "$USER"     # only for virtual gamepads
+sudo teleport host-admin config listen 192.168.1.10:4443   # default: 127.0.0.1:4443
+teleport host-admin service status
+journalctl --user -u teleport-agent -f
 ```
+
+The host's settings are in the launcher (**Settings → This computer →
+Configuration**, after an administrator's password) and in
+`/etc/teleport/host.json`; see [the host service](system-service.md), "With
+the .deb, .rpm and Arch packages". The session-only host of 0.10 and
+earlier, `systemctl --user enable --now teleport-desktop` with
+`~/.config/teleport/host.env`, still works and is left alone by an upgrade.
 
 Follow [Native launcher](#native-launcher) to set up the host account and connect. KDE pre-authorisation, which the NixOS
 module's `preauthorizeRemoteDesktop` does at every start:
 `flatpak permission-set kde-authorized remote-desktop dev.teleport.Host yes`
-(see "NixOS host service" for what it allows). Uninstalling
-leaves the group and per-user state in `~/.local/state/teleport`.
+(see "NixOS host service" for what it allows). Uninstalling stops the daemon and
+leaves the groups, `/var/lib/teleport` and per-user state in `~/.local/state/teleport`.
 
-For optional **Advanced → System login**, add `--system-auth-helper /usr/lib/teleport/teleport-pam`
-to `TELEPORT_HOST_ARGS` ([system login](system-login.md)). Unattended start
+For optional **Advanced → System login**, add `"--system-auth-helper", "/usr/lib/teleport/teleport-pam"`
+to `extra_args` in `/etc/teleport/host.json` ([system login](system-login.md)). Unattended start
 after a reboot (automatic login, then an immediate lock; what the NixOS
 module's `unattended` does): [wake and unattended
 start](wake-and-unattended.md), "Unattended start without NixOS". Ubuntu's
@@ -190,10 +199,11 @@ everything it starts (see "GPU drivers in the relocatable bundle").
 The AUR package is `teleport-desktop-bin` (`packaging/arch/PKGBUILD`):
 `teleport` and `teleport-bin` in the AUR are Gravitational's. It installs the
 release tarball's bundle in `/opt/teleport` and the same system files as the
-.deb/.rpm (table above), plus `/usr/lib/sysusers.d/teleport.conf` for the
-`uinput` group; pacman's own hooks then create the group, reload udev and
+.deb/.rpm (table above); pacman's own hooks then create the groups and the
+service account, reload udev and
 refresh the desktop and icon caches, and its install script loads `uinput`
-and `uhid` and applies the sysctl. It conflicts with Gravitational's
+and `uhid`, applies the sysctl and enables the host service as the .deb/.rpm
+do. It conflicts with Gravitational's
 packages, which also install `/usr/bin/teleport`.
 
 ```sh
