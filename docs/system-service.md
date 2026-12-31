@@ -161,8 +161,9 @@ Status: new; tested without installing (see the end of this section). The Mac
 host is still the preview host: the main screen, H.264, one guest at a
 time, signed in with this Mac's Teleport account.
 
-Install the service once, from the app's command-line program (Homebrew
-links it as `teleport-desktop`; otherwise
+The Homebrew cask installs the service itself, and reloads it on every
+upgrade. Otherwise, install it once from the app's command-line program
+(Homebrew links it as `teleport-desktop`; otherwise
 `/Applications/Teleport.app/Contents/MacOS/teleport`):
 
 ```sh
@@ -195,7 +196,9 @@ config [KEY [VALUE|--reset]]` work as on Linux. The settings are `listen`,
 own administrator dialog (password or Touch ID); over SSH there is nobody
 to ask, so use `sudo`. Logs: `/Library/Logs/Teleport/daemon.log` and
 `~/Library/Logs/Teleport/agent.log`. `sudo teleport daemon uninstall`
-removes the two jobs and keeps the settings.
+removes the two jobs and keeps the settings. Running `sudo teleport daemon
+install` again replaces both jobs: after moving the app, or to repair the
+service.
 
 What is different from Linux:
 
