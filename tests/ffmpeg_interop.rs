@@ -1,8 +1,8 @@
 #![cfg(target_os = "linux")]
-use std::{
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant},
-};
+
+mod support;
+
+use std::process::{Child, Command, Stdio};
 
 struct Process(Child);
 impl Drop for Process {
@@ -19,9 +19,6 @@ fn direct_and_legacy_codecs_interoperate_in_both_directions() {
         for (host_backend, client_backend) in [("ffmpeg", "gstreamer"), ("gstreamer", "ffmpeg")] {
             let temporary = tempfile::tempdir().unwrap();
             let pairing = temporary.path().join("pairing.json");
-            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-            let address = socket.local_addr().unwrap().to_string();
-            drop(socket);
             let mut host = Process(
                 Command::new(env!("CARGO_BIN_EXE_teleport"))
                     .env("TELEPORT_VIDEO_BACKEND", host_backend)
@@ -36,25 +33,16 @@ fn direct_and_legacy_codecs_interoperate_in_both_directions() {
                         "--fps",
                         "30",
                         "--listen",
-                        &address,
+                        support::ANY_PORT,
                         "--pairing-file",
                     ])
                     .arg(&pairing)
-                    .stdout(Stdio::null())
+                    .stdout(Stdio::piped())
                     .spawn()
                     .unwrap(),
             );
-            let deadline = Instant::now() + Duration::from_secs(15);
-            while std::fs::read(&pairing)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                .is_none()
-            {
-                assert!(host.0.try_wait().unwrap().is_none());
-                assert!(Instant::now() < deadline, "host not ready");
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            let mut client = Command::new(env!("CARGO_BIN_EXE_teleport"))
+            let (address, _host_output) = support::host_ready(&mut host.0);
+            let client = Command::new(env!("CARGO_BIN_EXE_teleport"))
                 .env("TELEPORT_VIDEO_BACKEND", client_backend)
                 .args([
                     "client",
@@ -73,15 +61,7 @@ fn direct_and_legacy_codecs_interoperate_in_both_directions() {
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while client.try_wait().unwrap().is_none() {
-                if Instant::now() > deadline {
-                    let _ = client.kill();
-                    let _ = client.wait();
-                    panic!("interop client timed out");
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
+            // The client exits after its frames (or on failure).
             let result = client.wait_with_output().unwrap();
             let log = String::from_utf8_lossy(&result.stdout);
             assert!(

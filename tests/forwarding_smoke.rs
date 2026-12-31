@@ -1,10 +1,11 @@
 #![cfg(target_os = "linux")]
 
+mod support;
+
 use std::{
-    io::{BufRead, Read, Write},
+    io::{Read, Write},
     os::unix::net::{UnixListener, UnixStream},
     process::{Child, Command, Stdio},
-    time::{Duration, Instant},
 };
 
 struct Process(Child);
@@ -56,34 +57,16 @@ fn agent_forwarding_uses_authenticated_desktop_and_cleans_up() {
     let pairing = temp.path().join("pairing.json");
     let local_agent = temp.path().join("local-agent.sock");
     let fake = UnixListener::bind(&local_agent).unwrap();
-    fake.set_nonblocking(true).unwrap();
     let (observed, requests) = std::sync::mpsc::channel();
+    // The local agent the client calls: one request, then it goes away.
     let fake_worker = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            match fake.accept() {
-                Ok((mut stream, _)) => {
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(5)))
-                        .unwrap();
-                    let mut packet = [0; 5];
-                    stream.read_exact(&mut packet).unwrap();
-                    assert_eq!(packet, [0, 0, 0, 1, 11]);
-                    stream.write_all(&[0, 0, 0, 5, 12, 0, 0, 0, 0]).unwrap();
-                    observed.send(()).unwrap();
-                    break;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(Instant::now() < deadline, "client never called local agent");
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Err(error) => panic!("fake agent failed: {error}"),
-            }
-        }
+        let (mut stream, _) = fake.accept().expect("fake agent failed");
+        let mut packet = [0; 5];
+        stream.read_exact(&mut packet).unwrap();
+        assert_eq!(packet, [0, 0, 0, 1, 11]);
+        stream.write_all(&[0, 0, 0, 5, 12, 0, 0, 0, 0]).unwrap();
+        observed.send(()).unwrap();
     });
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let address = socket.local_addr().unwrap().to_string();
-    drop(socket);
     let mut host = Process(
         teleport()
             .args([
@@ -97,8 +80,9 @@ fn agent_forwarding_uses_authenticated_desktop_and_cleans_up() {
                 "--fps",
                 "30",
                 "--allow-ssh-agent",
+                "--exit-after-session",
                 "--listen",
-                &address,
+                support::ANY_PORT,
                 "--pairing-file",
             ])
             .arg(&pairing)
@@ -106,28 +90,7 @@ fn agent_forwarding_uses_authenticated_desktop_and_cleans_up() {
             .spawn()
             .unwrap(),
     );
-    let (path_sender, paths) = std::sync::mpsc::channel();
-    let output = host.0.stdout.take().unwrap();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(output)
-            .lines()
-            .map_while(Result::ok)
-        {
-            if line.contains("SSH agent forwarding enabled")
-                && let Some((_, rest)) = line.split_once("socket=")
-            {
-                let _ = path_sender.send(std::path::PathBuf::from(
-                    rest.split_whitespace().next().unwrap(),
-                ));
-            }
-        }
-    });
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !pairing.exists() {
-        assert!(host.0.try_wait().unwrap().is_none());
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let (address, mut host_output) = support::host_ready(&mut host.0);
     let mut client = Process(
         teleport()
             .args([
@@ -145,31 +108,26 @@ fn agent_forwarding_uses_authenticated_desktop_and_cleans_up() {
             .spawn()
             .unwrap(),
     );
-    let forwarded = paths
-        .recv_timeout(Duration::from_secs(20))
-        .expect("no host agent socket");
+    let line = host_output.expect("the host agent socket", |line| {
+        line.contains("SSH agent forwarding enabled") && line.contains("socket=")
+    });
+    let (_, rest) = line.split_once("socket=").unwrap();
+    let forwarded = std::path::PathBuf::from(rest.split_whitespace().next().unwrap());
     let mut stream = UnixStream::connect(&forwarded).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    stream
-        .set_write_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
     assert_eq!(exchange(&mut stream, &[11]), [12, 0, 0, 0, 0]);
-    requests.recv_timeout(Duration::from_secs(5)).unwrap();
+    requests.recv().unwrap();
     fake_worker.join().unwrap();
     // Denied locally on the host, even after the local fake agent has gone away.
     assert_eq!(exchange(&mut stream, &[17]), [5]);
     assert_eq!(exchange(&mut stream, &[27]), [5]);
     client.0.kill().unwrap();
     client.0.wait().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while forwarded.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "forwarded socket survived disconnect"
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    // The host ends the session once it notices the client gone and, with
+    // --exit-after-session, says so after the session's state (the
+    // forwarded socket with it) is dropped and before it exits.
+    host_output.expect("the end of the session", |line| {
+        line.contains("the session ended; exiting")
+    });
+    assert!(!forwarded.exists(), "forwarded socket survived disconnect");
     assert!(!forwarded.parent().unwrap().exists());
 }

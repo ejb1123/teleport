@@ -7,6 +7,8 @@
 //! Plasma 6) and skip without them.
 #![cfg(target_os = "linux")]
 
+mod support;
+
 #[allow(dead_code)]
 #[path = "../src/protocol.rs"]
 mod protocol;
@@ -117,22 +119,55 @@ async fn eventually(what: &str, mut check: impl FnMut(&[Output]) -> bool) -> Res
     }
 }
 
-fn free_port() -> Result<String> {
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
-    Ok(socket.local_addr()?.to_string())
+/// A host on a port of its own choosing. Its output is printed when it is
+/// dropped: the host's side of a failure is only there.
+struct Host {
+    process: Process,
+    address: String,
+    output: support::Output,
 }
 
-fn start_host(directory: &Path, address: &str, args: &[&str]) -> Result<Process> {
-    Ok(Process(
-        Command::new(env!("CARGO_BIN_EXE_teleport"))
-            .args(["host", "--source", "portal", "--encoder", "software"])
-            .args(["--listen", address, "--pairing-file"])
-            .arg(directory.join("pairing.json"))
-            .args(args)
-            .env("TELEPORT_PRIVACY_GUARD_SECS", "3")
-            .stdout(Stdio::inherit())
-            .spawn()?,
-    ))
+impl Host {
+    fn start(directory: &Path, args: &[&str]) -> Result<Self> {
+        let mut process = Process(
+            Command::new(env!("CARGO_BIN_EXE_teleport"))
+                .args(["host", "--source", "portal", "--encoder", "software"])
+                .args(["--listen", support::ANY_PORT, "--pairing-file"])
+                .arg(directory.join("pairing.json"))
+                .args(args)
+                .env("TELEPORT_PRIVACY_GUARD_SECS", "3")
+                .stdout(Stdio::piped())
+                .spawn()?,
+        );
+        // Its pairing file is written by then.
+        let (address, output) = support::host_ready(&mut process.0);
+        Ok(Self {
+            process,
+            address,
+            output,
+        })
+    }
+
+    /// Its privacy-mode restore state: without an identity directory, and
+    /// with a port of its own choosing, the file is its process's own
+    /// (`src/privacy.rs`, `state_path`).
+    fn privacy_state(&self) -> Result<PathBuf> {
+        Ok(PathBuf::from(std::env::var("XDG_RUNTIME_DIR")?)
+            .join(format!("teleport-privacy-0-{}.json", self.process.0.id())))
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.process.0.kill();
+        let _ = self.process.0.wait();
+        // A panic prints it already (support::Output).
+        if !std::thread::panicking() {
+            let address = &self.address;
+            let text = self.output.text();
+            eprintln!("--- host {address} output ---\n{text}--- end of host output ---");
+        }
+    }
 }
 
 type Input = std::sync::Arc<std::sync::Mutex<(moq_net::track::Producer, u64)>>;
@@ -176,18 +211,9 @@ struct Client {
 }
 
 impl Client {
-    async fn connect(directory: &Path, host: &mut Process, address: &str) -> Result<Self> {
-        let pairing_path = directory.join("pairing.json");
-        let pairing = tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                if let Ok(pairing) = protocol::Pairing::read(&pairing_path) {
-                    return Ok::<_, anyhow::Error>(pairing);
-                }
-                ensure!(host.0.try_wait()?.is_none(), "host exited");
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await??;
+    async fn connect(directory: &Path, host: &Host) -> Result<Self> {
+        let address = &host.address;
+        let pairing = protocol::Pairing::read(&directory.join("pairing.json"))?;
         let mut config = moq_native::ClientConfig::default();
         config.version = vec![protocol::WIRE_VERSION.parse().map_err(anyhow::Error::msg)?];
         config.tls.fingerprint = vec![pairing.fingerprint];
@@ -207,12 +233,11 @@ impl Client {
         let session = client
             .connect(format!("moqt://{address}/teleport/{}?codec=h264", pairing.token).parse()?)
             .await?;
-        let remote = tokio::time::timeout(
-            Duration::from_secs(20),
-            incoming.consume().announced_broadcast("desktop"),
-        )
-        .await?
-        .context("no desktop")?;
+        let remote = incoming
+            .consume()
+            .announced_broadcast("desktop")
+            .await
+            .context("no desktop")?;
         let mut metadata = remote.track("desktop")?.subscribe(None).await?;
         let mut group = metadata.recv_group().await?.context("no metadata")?;
         let desktop: protocol::Desktop = serde_json::from_slice(
@@ -287,48 +312,36 @@ impl Client {
         what: &str,
         mut wanted: impl FnMut(&protocol::Update) -> Option<T>,
     ) -> Result<T> {
-        let deadline = Instant::now() + Duration::from_secs(40);
         loop {
-            ensure!(Instant::now() < deadline, "timed out waiting for {what}");
-            let next = tokio::time::timeout(Duration::from_secs(1), async {
-                loop {
-                    let mut group = self.updates.recv_group().await?.context("updates ended")?;
-                    if let Some(frame) =
-                        protocol::read_frame(&mut group, protocol::MAX_CONTROL).await?
-                    {
-                        return Ok::<_, anyhow::Error>(serde_json::from_slice::<protocol::Update>(
-                            &frame,
-                        )?);
-                    }
-                }
-            })
-            .await;
-            if let Ok(update) = next {
-                let update = update?;
-                if let protocol::Update::Notice { text } = &update {
-                    eprintln!("host notice: {text}");
-                }
-                if let Some(found) = wanted(&update) {
-                    return Ok(found);
-                }
+            let mut group = self
+                .updates
+                .recv_group()
+                .await?
+                .with_context(|| format!("updates ended waiting for {what}"))?;
+            let Some(frame) = protocol::read_frame(&mut group, protocol::MAX_CONTROL).await? else {
+                continue;
+            };
+            let update = serde_json::from_slice::<protocol::Update>(&frame)?;
+            if let protocol::Update::Notice { text } = &update {
+                eprintln!("host notice: {text}");
+            }
+            if let Some(found) = wanted(&update) {
+                return Ok(found);
             }
         }
     }
 
     async fn frame(&mut self, floor: u64) -> Result<()> {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                let mut group = self.primary.recv_group().await?.context("video ended")?;
-                if group.sequence >= floor
-                    && protocol::read_frame(&mut group, 16 * 1024 * 1024)
-                        .await?
-                        .is_some()
-                {
-                    return Ok(());
-                }
+        loop {
+            let mut group = self.primary.recv_group().await?.context("video ended")?;
+            if group.sequence >= floor
+                && protocol::read_frame(&mut group, 16 * 1024 * 1024)
+                    .await?
+                    .is_some()
+            {
+                return Ok(());
             }
-        })
-        .await?
+        }
     }
 }
 
@@ -354,9 +367,8 @@ async fn scaled_portal_preserves_native_video_pixels() -> Result<()> {
             .success()
     );
     let directory = tempfile::tempdir()?;
-    let address = free_port()?;
-    let mut host = start_host(directory.path(), &address, &["--width", "0"])?;
-    let mut client = Client::connect(directory.path(), &mut host, &address).await?;
+    let host = Host::start(directory.path(), &["--width", "0"])?;
+    let mut client = Client::connect(directory.path(), &host).await?;
     eprintln!(
         "Scaled portal initially reported {}x{}, expected video {width}x{height}",
         client.desktop.native_width, client.desktop.native_height
@@ -386,14 +398,13 @@ async fn virtual_displays_follow_the_client_take_input_and_go_away() -> Result<(
         return result;
     }
     let directory = tempfile::tempdir()?;
-    let address = free_port()?;
 
     // 1. `--virtual-display always`: the stream is a virtual output that
     // takes the client's size and refresh rate, and input lands on it.
     let first = directory.path().join("first");
     std::fs::create_dir(&first)?;
-    let mut host = start_host(&first, &address, &["--virtual-display", "always"])?;
-    let mut client = Client::connect(&first, &mut host, &address).await?;
+    let mut host = Host::start(&first, &["--virtual-display", "always"])?;
+    let mut client = Client::connect(&first, &host).await?;
     let desktop = client.desktop.clone();
     assert!(desktop.source.contains("virtual"), "{}", desktop.source);
     assert_eq!(desktop.monitors.len(), 1);
@@ -439,8 +450,8 @@ async fn virtual_displays_follow_the_client_take_input_and_go_away() -> Result<(
         )
         .await?;
     // Killed, the host's portal session and its output go too.
-    host.0.kill()?;
-    host.0.wait()?;
+    host.process.0.kill()?;
+    host.process.0.wait()?;
     drop(client);
     eventually("no virtual output after the host", |outputs| {
         ours(outputs).is_empty()
@@ -451,8 +462,8 @@ async fn virtual_displays_follow_the_client_take_input_and_go_away() -> Result<(
     // streamed, and a client can add a virtual monitor at its size.
     let second = directory.path().join("second");
     std::fs::create_dir(&second)?;
-    let mut host = start_host(&second, &address, &[])?;
-    let mut client = Client::connect(&second, &mut host, &address).await?;
+    let mut host = Host::start(&second, &[])?;
+    let mut client = Client::connect(&second, &host).await?;
     assert!(!client.desktop.monitors[0].virtual_display);
     assert!(client.desktop.virtual_monitor);
     assert!(
@@ -497,8 +508,9 @@ async fn virtual_displays_follow_the_client_take_input_and_go_away() -> Result<(
         .track("monitor-1-h264")?
         .subscribe(None)
         .await?;
-    tokio::time::timeout(Duration::from_secs(20), auxiliary.recv_group())
-        .await??
+    auxiliary
+        .recv_group()
+        .await?
         .context("no virtual monitor video")?;
     client.send(protocol::Event::MonitorMotion {
         index: 1,
@@ -524,7 +536,7 @@ async fn virtual_displays_follow_the_client_take_input_and_go_away() -> Result<(
         ours(outputs).is_empty()
     })
     .await?;
-    assert!(host.0.try_wait()?.is_none(), "host still serving");
+    assert!(host.process.0.try_wait()?.is_none(), "host still serving");
     Ok(())
 }
 
@@ -538,22 +550,18 @@ async fn privacy_mode_turns_monitors_off_and_always_restores_them() -> Result<()
         return result;
     }
     let directory = tempfile::tempdir()?;
-    let address = free_port()?;
-    let state = PathBuf::from(std::env::var("XDG_RUNTIME_DIR")?).join(format!(
-        "teleport-privacy-{}.json",
-        address.rsplit(':').next().unwrap()
-    ));
     let all_on = |outputs: &[Output]| {
         physical(outputs).len() == 2 && physical(outputs).iter().all(|o| o.enabled)
     };
     let private = |outputs: &[Output]| {
         physical(outputs).iter().all(|o| !o.enabled) && ours(outputs).len() == 1
     };
-    let mut host = start_host(directory.path(), &address, &["--privacy-mode", "request"])?;
+    let host = Host::start(directory.path(), &["--privacy-mode", "request"])?;
+    let state = host.privacy_state()?;
 
     // 1. A session asks for privacy: monitors off, video from a virtual
     // output; disconnecting turns them back on and removes it.
-    let mut client = Client::connect(directory.path(), &mut host, &address).await?;
+    let mut client = Client::connect(directory.path(), &host).await?;
     assert!(client.desktop.privacy_mode);
     assert!(!client.desktop.privacy_active);
     assert!(!client.desktop.monitors[0].virtual_display);
@@ -584,8 +592,8 @@ async fn privacy_mode_turns_monitors_off_and_always_restores_them() -> Result<()
     drop(host);
     let second = directory.path().join("second");
     std::fs::create_dir(&second)?;
-    let mut host = start_host(&second, &address, &["--privacy-mode", "request"])?;
-    let mut client = Client::connect(&second, &mut host, &address).await?;
+    let host = Host::start(&second, &["--privacy-mode", "request"])?;
+    let mut client = Client::connect(&second, &host).await?;
     client.features(true, false)?;
     client
         .until("privacy mode again", |update| match update {
@@ -594,7 +602,7 @@ async fn privacy_mode_turns_monitors_off_and_always_restores_them() -> Result<()
         })
         .await?;
     eventually("physical monitors off again", private).await?;
-    unsafe { libc::kill(host.0.id() as libc::pid_t, libc::SIGSTOP) };
+    unsafe { libc::kill(host.process.0.id() as libc::pid_t, libc::SIGSTOP) };
     eventually("the guard restores a hung host's monitors", |outputs| {
         all_on(outputs) && ours(outputs).len() == 1
     })
@@ -610,8 +618,9 @@ async fn privacy_mode_turns_monitors_off_and_always_restores_them() -> Result<()
     // layout once the virtual output goes) ...
     let third = directory.path().join("third");
     std::fs::create_dir(&third)?;
-    let mut host = start_host(&third, &address, &["--privacy-mode", "request"])?;
-    let mut client = Client::connect(&third, &mut host, &address).await?;
+    let mut host = Host::start(&third, &["--privacy-mode", "request"])?;
+    let state = host.privacy_state()?;
+    let mut client = Client::connect(&third, &host).await?;
     client.features(true, false)?;
     client
         .until("privacy mode a third time", |update| match update {
@@ -620,8 +629,8 @@ async fn privacy_mode_turns_monitors_off_and_always_restores_them() -> Result<()
         })
         .await?;
     eventually("physical monitors off a third time", private).await?;
-    host.0.kill()?;
-    host.0.wait()?;
+    host.process.0.kill()?;
+    host.process.0.wait()?;
     drop(client);
     eventually("monitors back on after a killed host", |outputs| {
         all_on(outputs) && ours(outputs).is_empty()
@@ -632,7 +641,7 @@ async fn privacy_mode_turns_monitors_off_and_always_restores_them() -> Result<()
     // the layout KWin stored with them off.
     let fourth = directory.path().join("fourth");
     std::fs::create_dir(&fourth)?;
-    let _host = start_host(&fourth, &address, &["--virtual-display", "always"])?;
+    let _host = Host::start(&fourth, &["--virtual-display", "always"])?;
     eventually("a later virtual display with the monitors on", |outputs| {
         ours(outputs).len() == 1 && all_on(outputs)
     })

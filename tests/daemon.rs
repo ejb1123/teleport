@@ -1,6 +1,9 @@
 #![cfg(target_os = "linux")]
 //! The system service end to end (docs/design/system-daemon.md, phase 1):
 //! a private daemon, the session agent, and a synthetic host under them.
+
+mod support;
+
 use std::{
     path::Path,
     process::{Child, Command, Stdio},
@@ -10,20 +13,44 @@ use std::{
 struct Process(Child);
 impl Drop for Process {
     fn drop(&mut self) {
-        // SIGTERM first: the agent stops its host on the way out.
+        // SIGTERM: the agent stops its host on the way out (the daemon and
+        // the agent both exit on it).
         unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < deadline {
-            if self.0.try_wait().ok().flatten().is_some() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let _ = self.0.kill();
         let _ = self.0.wait();
     }
 }
 
+/// Start the daemon and wait until it serves its sockets (it says so once
+/// both are bound).
+fn daemon(binary: &Path, home: &Path, run: &Path) -> (Process, support::Output) {
+    let mut daemon = Process(
+        Command::new(binary)
+            .args(["daemon", "--private", "--runtime-dir"])
+            .arg(run)
+            .arg("--state-dir")
+            .arg(home.join("state"))
+            .arg("--config")
+            .arg(home.join("host.json"))
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut output = support::Output::follow(&mut daemon.0, "daemon");
+    output.expect("teleport daemon ready", |line| {
+        line.contains("teleport daemon ready")
+    });
+    (daemon, output)
+}
+
+/// The address in a host's next `HOST ADDRESS` line. The host prints it
+/// once its admin socket is open: requests through the daemon reach it.
+fn host_address(output: &mut support::Output) -> String {
+    let line = output.expect("HOST ADDRESS", |line| line.starts_with("HOST ADDRESS "));
+    line["HOST ADDRESS ".len()..].to_owned()
+}
+
+/// Poll `predicate`: only for state no process announces (the agent logs
+/// nothing when it has stopped its host).
 #[track_caller]
 fn until(what: &str, mut predicate: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(40);
@@ -42,30 +69,16 @@ fn daemon_directs_the_session_host_and_layers_its_settings() {
     let home = tempfile::tempdir_in("/tmp").unwrap();
     let run = home.path().join("run");
     let identity = home.path().join("identity");
-    let reservation = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let address = reservation.local_addr().unwrap().to_string();
-    drop(reservation);
     std::fs::write(
         home.path().join("host.json"),
         serde_json::to_vec(&serde_json::json!({
-            "settings": { "listen": address, "max_sessions": 4 },
+            "settings": { "listen": support::ANY_PORT, "max_sessions": 4 },
             "extra_args": ["--source", "test", "--encoder", "software", "--width", "320", "--fps", "30"],
         }))
         .unwrap(),
     )
     .unwrap();
-    let _daemon = Process(
-        Command::new(&binary)
-            .args(["daemon", "--private", "--runtime-dir"])
-            .arg(&run)
-            .arg("--state-dir")
-            .arg(home.path().join("state"))
-            .arg("--config")
-            .arg(home.path().join("host.json"))
-            .spawn()
-            .unwrap(),
-    );
-    until("the daemon's socket", || run.join("admin.sock").exists());
+    let (_daemon, _daemon_output) = daemon(&binary, home.path(), &run);
     let admin = |arguments: &[&str]| {
         let output = Command::new(&binary)
             .arg("host-admin")
@@ -91,18 +104,20 @@ fn daemon_directs_the_session_host_and_layers_its_settings() {
             .contains("nobody is logged in")
     );
 
-    let _agent = Process(
+    let mut agent = Process(
         Command::new(&binary)
             .args(["agent", "--runtime-dir"])
             .arg(&run)
             .arg("--identity-dir")
             .arg(&identity)
             .env("HOME", home.path())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    until("the host through the daemon", || admin(&["status"]).is_ok());
+    // The agent's hosts write to its stdout.
+    let mut agent_output = support::Output::follow(&mut agent.0, "agent");
+    let address = host_address(&mut agent_output);
     let status = admin(&["status"]).unwrap();
     assert_eq!(status["listen"], address);
     let host_arguments = || {
@@ -129,6 +144,10 @@ fn daemon_directs_the_session_host_and_layers_its_settings() {
             .map(|i| arguments[i + 1].clone())
     };
     assert_eq!(after("--max-sessions", &arguments).as_deref(), Some("4"));
+    assert_eq!(
+        after("--listen", &arguments).as_deref(),
+        Some(support::ANY_PORT)
+    );
 
     // A host request passes through to the host.
     let support = admin(&["open-support", "--view-only"]).unwrap();
@@ -150,17 +169,18 @@ fn daemon_directs_the_session_host_and_layers_its_settings() {
     };
     assert_eq!(setting(&state, "max_sessions")["value"], 2);
     assert_eq!(setting(&state, "max_sessions")["changed"], true);
-    until("the host restarted with the change", || {
-        host_arguments().is_some_and(|a| after("--max-sessions", &a).as_deref() == Some("2"))
-            && admin(&["status"]).is_ok()
-    });
+    // The agent stops the old host before it starts the new one.
+    host_address(&mut agent_output);
+    let arguments = host_arguments().expect("restarted host process");
+    assert_eq!(after("--max-sessions", &arguments).as_deref(), Some("2"));
+    admin(&["status"]).unwrap();
     let state = admin(&["config", "max_sessions", "--reset"]).unwrap();
     assert_eq!(setting(&state, "max_sessions")["value"], 4);
     assert_eq!(setting(&state, "max_sessions")["changed"], false);
-    until("the host restarted with the system's value", || {
-        host_arguments().is_some_and(|a| after("--max-sessions", &a).as_deref() == Some("4"))
-            && admin(&["status"]).is_ok()
-    });
+    let address = host_address(&mut agent_output);
+    let arguments = host_arguments().expect("restarted host process");
+    assert_eq!(after("--max-sessions", &arguments).as_deref(), Some("4"));
+    admin(&["status"]).unwrap();
 
     // Stop means "do not accept connections": the daemon stays, and can
     // start the host again.
@@ -173,7 +193,7 @@ fn daemon_directs_the_session_host_and_layers_its_settings() {
     assert!(admin(&["status"]).unwrap_err().contains("stopped"));
     assert!(std::net::UdpSocket::bind(&address).is_ok(), "port released");
     admin(&["service", "start"]).unwrap();
-    until("the host started again", || admin(&["status"]).is_ok());
+    let address = host_address(&mut agent_output);
     assert_eq!(admin(&["status"]).unwrap()["listen"], address);
 }
 
@@ -189,21 +209,7 @@ fn own_session_host_stays_manageable_beside_an_idle_daemon() {
     let home = tempfile::tempdir_in("/tmp").unwrap();
     let run = home.path().join("run");
     let identity = home.path().join(".local/state/teleport/host");
-    let reservation = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let address = reservation.local_addr().unwrap().to_string();
-    drop(reservation);
-    let _daemon = Process(
-        Command::new(&binary)
-            .args(["daemon", "--private", "--runtime-dir"])
-            .arg(&run)
-            .arg("--state-dir")
-            .arg(home.path().join("state"))
-            .arg("--config")
-            .arg(home.path().join("host.json"))
-            .spawn()
-            .unwrap(),
-    );
-    until("the daemon's socket", || run.join("admin.sock").exists());
+    let (_daemon, _daemon_output) = daemon(&binary, home.path(), &run);
     let admin = |arguments: &[&str]| {
         let output = Command::new(&binary)
             .arg("host-admin")
@@ -224,18 +230,18 @@ fn own_session_host_stays_manageable_beside_an_idle_daemon() {
             .unwrap_err()
             .contains("nobody is logged in")
     );
-    let _host = Process(
+    let mut host = Process(
         Command::new(&binary)
-            .args(["host", "--listen", &address])
+            .args(["host", "--listen", support::ANY_PORT])
             .args(["--source", "test", "--encoder", "software"])
             .args(["--width", "320", "--fps", "30", "--identity-dir"])
             .arg(&identity)
             .env("HOME", home.path())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    until("the user's own host", || admin(&["status"]).is_ok());
+    let (address, _host_output) = support::host_ready(&mut host.0);
     assert_eq!(admin(&["status"]).unwrap()["listen"], address);
     // The daemon's own requests still reach the daemon.
     let state = admin(&["service", "status"]).unwrap();
