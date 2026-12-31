@@ -886,6 +886,7 @@ mod tests {
             fingerprint: None,
             relay: None,
             wake,
+            stream: None,
         };
         let lan = |ip: &str, relay| WakeInfo {
             ipv4: Some(ip.into()),

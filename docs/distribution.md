@@ -406,9 +406,11 @@ For temporary guest help, use [Quick Support](access.md#quick-support).
 On a PAM-enabled Linux host, **Advanced → System login** grants one owner
 session. Use **••• → Sign in again** to change methods for a saved desktop.
 
-Closing the launcher leaves a remembered desktop session running. Keep the
-launcher open for a one-session sign-in. Choose **Disconnect** to end the
-current session. See [host access](access.md) for revocation.
+The launcher runs one session per saved desktop, several at once: connect
+another desktop while the first stays open. Each row shows **Connecting** or
+**In use**, and its **Disconnect** ends that desktop's session only. Closing
+the launcher leaves remembered desktop sessions running and ends one-session
+sign-ins, so keep the launcher open for those. See [host access](access.md) for revocation.
 
 ## Linux desktop installation with Nix
 
