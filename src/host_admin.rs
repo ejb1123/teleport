@@ -1503,6 +1503,7 @@ mod tests {
             key: Some("relay key".into()),
             stun_listen: Some("off".into()),
             no_namespace_discovery: false,
+            prometheus: Default::default(),
         }));
         let endpoint = crate::relay::Endpoint {
             url: format!("moqt://{relay_address}").parse()?,

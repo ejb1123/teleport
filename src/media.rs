@@ -165,6 +165,13 @@ impl Pipeline {
                 let elapsed = buffer_running_time(pad, info)
                     .and_then(|pts| output.pending.lock().unwrap().remove(&pts))
                     .map(|at| at.elapsed());
+                if let Some(gst::PadProbeData::Buffer(buffer)) = &info.data {
+                    crate::prometheus::host::frame_encoded(
+                        buffer.size(),
+                        !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT),
+                        elapsed.map(|elapsed| elapsed.as_micros() as u64),
+                    );
+                }
                 output.encode_us.store(
                     elapsed.map_or(0, |d| d.as_micros().max(1).min(u64::MAX as u128) as u64),
                     Ordering::Relaxed,

@@ -108,7 +108,7 @@ Detailed walkthroughs follow below.
 | Running a host from a supervisor | [supervision](docs/supervision.md) |
 | Relay, peer-to-peer, Cloudflare | [relay](docs/relay.md) |
 | Codecs, zero-copy, AV1/4:4:4/10-bit | [ffmpeg](docs/ffmpeg.md), [hdr](docs/hdr.md) |
-| Performance, latency and recording metrics | [performance](docs/performance.md) |
+| Performance, latency and recording metrics | [performance](docs/performance.md), [Prometheus metrics](docs/metrics.md) |
 | Input: cursor, scrolling, keyboard, gamepads | [cursor](docs/cursor.md), [scrolling](docs/scrolling.md), [keyboard capture](docs/keyboard-capture.md), [gamepad](docs/gamepad.md) |
 | Audio and microphone | [audio](docs/audio.md) |
 | Displays: multi-monitor, virtual, privacy | [multi-monitor](docs/multi-monitor.md), [virtual display](docs/virtual-display.md) |

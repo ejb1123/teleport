@@ -134,6 +134,9 @@ pub(in crate::launcher) struct HostSettings {
     daemon: Option<crate::daemon::State>,
     /// Setting values being typed, by key.
     edits: std::collections::BTreeMap<String, String>,
+    /// How the host's Prometheus page last started (read when the host
+    /// comes or goes).
+    metrics: Option<crate::prometheus::Status>,
 }
 
 impl HostSettings {
@@ -165,6 +168,7 @@ impl HostSettings {
             check_service: true,
             daemon: None,
             edits: Default::default(),
+            metrics: None,
         }
     }
 
@@ -223,6 +227,11 @@ impl HostSettings {
     /// next refresh answers.
     fn report(&mut self, follow: Follow) {
         self.seen += 1;
+        if self.probe
+            && let Ok(directory) = &self.directory
+        {
+            self.metrics = crate::prometheus::read_status(directory);
+        }
         if let Follow::Host { live } = follow
             && live != self.live
         {
@@ -1167,8 +1176,14 @@ impl Launcher {
                             ui.add_space(8.);
                         }
                         let editable = state.local_overrides && host.pending.is_none();
-                        setting =
-                            settings_rows(ui, state, &mut host.edits, editable, &mut host.message);
+                        setting = settings_rows(
+                            ui,
+                            state,
+                            &mut host.edits,
+                            editable,
+                            &mut host.message,
+                            host.metrics.as_ref(),
+                        );
                     }
                 }
             }

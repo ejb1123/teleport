@@ -123,6 +123,8 @@ pub struct Options {
     /// Private host identity directory. Defaults to ~/.local/state/teleport/host for normal startup.
     #[arg(long, conflicts_with = "pairing_file")]
     pub identity_dir: Option<PathBuf>,
+    #[command(flatten)]
+    pub prometheus: crate::prometheus::HostOption,
     /// Enable System login with an installed, host-native PAM
     /// helper: /usr/lib/teleport/teleport-pam from the .deb, .rpm and Arch
     /// packages (system-login.md).
@@ -421,6 +423,12 @@ pub async fn run(mut options: Options) -> Result<()> {
     if let Some(directory) = &options.identity_dir {
         crate::identity::open(directory)?;
     }
+    crate::prometheus::start_logged(
+        crate::prometheus::Role::Host,
+        options.prometheus.prometheus.as_deref(),
+        0,
+        options.identity_dir.as_deref(),
+    );
     // A host that died in privacy mode may have left the monitors off (its
     // guard normally turns them back on).
     options.privacy_state =
@@ -658,6 +666,7 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
     });
     // Sessions, approvals and policy, shared with the admin socket.
     let hub = crate::guests::Hub::new(options.policy());
+    crate::prometheus::host::watch_hub(&hub);
     let admin = if let (Some(directory), Some(access)) =
         (options.identity_dir.as_deref(), access.as_ref())
     {
@@ -1339,6 +1348,7 @@ async fn restore_capture(capture: &mut Capture) {
 /// `restore_capture` retries before the next client. A fallback virtual
 /// display is given up until the next client.
 async fn leave_privacy(capture: &mut Capture) {
+    crate::prometheus::host::privacy(false);
     if capture.privacy()
         && let Err(error) = capture.set_privacy(false, None).await
     {
@@ -1397,6 +1407,7 @@ async fn enter_privacy(
     match result {
         Ok(count) => {
             tracing::info!(monitors = count, "privacy mode on: physical monitors off");
+            crate::prometheus::host::privacy(true);
             Ok(privacy)
         }
         Err(error) => {
@@ -2068,6 +2079,7 @@ impl Members {
         }
         capture.destroy_pads(session.pad_block);
         tracing::info!(session = id, name = %session.role.name, role = session.role.role.label(), transport = session.member.kind, reason, "session left");
+        crate::prometheus::host::session_ended(reason);
         crate::events::emit(
             "session_left",
             serde_json::json!({"session": id, "name": session.role.name, "reason": reason}),
@@ -2458,6 +2470,7 @@ impl Members {
             }
         }
         tracing::info!(session = id, name = %role.name, role = role.role.label(), permissions = %role.permissions.label(), transport = self.sessions[&id].member.kind, "session joined the shared desktop");
+        crate::prometheus::host::session_started(self.sessions[&id].member.kind);
         crate::events::emit(
             "session_joined",
             serde_json::json!({
@@ -2850,6 +2863,7 @@ async fn run_session(
         // session (displays hotplugging as they wake): PipeWire then has no
         // such node and the capture never starts. Recreate it once.
         Err(error) if capture.is_portal() => {
+            crate::prometheus::host::capture_error();
             tracing::warn!(
                 error = format!("{error:#}"),
                 "capture would not start; recreating the desktop portal session"
@@ -4110,6 +4124,7 @@ async fn run_session(
                         members.desktop(&info)?;
                     }
                     Event::Feedback { queue_ms, dropped_groups } => {
+                        crate::prometheus::host::groups_dropped(dropped_groups);
                         let changed = if members.is_leader(from) {
                             adaptive && last_feedback.elapsed() >= Duration::from_millis(900) && {
                                 last_feedback = Instant::now();

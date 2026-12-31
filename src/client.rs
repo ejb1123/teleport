@@ -296,6 +296,8 @@ pub struct Options {
     /// --record-metrics).
     #[arg(long, value_name = "DIR")]
     pub metrics_dir: Option<PathBuf>,
+    #[command(flatten)]
+    pub prometheus: crate::prometheus::ClientOption,
     /// Which pad the host emulates for each local controller: `auto` (a
     /// DualShock 4 or DualSense for PlayStation controllers, otherwise an
     /// Xbox 360 pad), `xbox`, `ds4`, `dualsense`, or `off`. Hosts without
@@ -1118,6 +1120,15 @@ fn client_decoders(options: &Options) -> stream_settings::ClientDecoders {
 }
 
 pub fn run(mut options: Options, runtime: &Runtime) -> Result<()> {
+    {
+        let _runtime = runtime.enter();
+        crate::prometheus::start_logged(
+            crate::prometheus::Role::Client,
+            options.prometheus.prometheus.as_deref(),
+            crate::prometheus::CLIENT_SPARE,
+            None,
+        );
+    }
     if options.pairing_file.is_none() && options.ticket_file.is_none() {
         let saved =
             crate::host_command::Target::by_address(&options.address, options.relay.is_some())?;
@@ -1192,6 +1203,7 @@ pub fn run(mut options: Options, runtime: &Runtime) -> Result<()> {
             }
         };
         machine.connected();
+        crate::prometheus::client::connected();
         // The new session presents on its own layer.
         backdrop = Backdrop::None;
         let mut session_options = options.clone();
@@ -1211,6 +1223,16 @@ pub fn run(mut options: Options, runtime: &Runtime) -> Result<()> {
         let previous = std::mem::replace(&mut options, session_options);
         options.monitor = previous.monitor;
         use crate::connection::Ended;
+        crate::prometheus::client::ended(match &end {
+            Ok(SessionEnd::Closed) => "closed",
+            Ok(SessionEnd::Reconnect) => "requested",
+            Ok(SessionEnd::Restart(_)) => "settings",
+            Ok(SessionEnd::Stopped(stopped)) => {
+                crate::prometheus::client::end_label(&stopped.ended)
+            }
+            Err(error) if error.downcast_ref::<crate::connection::Lost>().is_some() => "dropped",
+            Err(_) => "failed",
+        });
         command = match end {
             Ok(SessionEnd::Closed) => return Ok(()),
             Ok(SessionEnd::Reconnect) => machine.ended(Ended::Requested, None),
@@ -2292,6 +2314,7 @@ fn run_session(
         link.desktop.dynamic_range == protocol::DynamicRange::Sdr
     };
     let stream_stats = std::sync::Arc::new(crate::stats::StreamStats::default());
+    crate::prometheus::client::attach(&stream_stats);
     stream_stats
         .stream_fps
         .store(link.desktop.fps.into(), Ordering::Relaxed);
@@ -3058,6 +3081,7 @@ fn run_session(
                     warning_count += 1;
                     tracing::warn!(%text, "session warning");
                 }
+                crate::prometheus::client::second(count as u64, probe_rtts.last().copied());
                 if let Some(recorder) = recorder.as_mut() {
                     recorder.stream(stream_description(
                         &desktop,
@@ -5254,6 +5278,7 @@ fn run_session(
                     warning_count += 1;
                     tracing::warn!(%text, "session warning");
                 }
+                crate::prometheus::client::second(total_frames as u64, rtt);
                 if let Some(recorder) = recorder.as_mut() {
                     recorder.stream(stream_description(
                         &desktop,

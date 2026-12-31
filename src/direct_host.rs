@@ -21,6 +21,8 @@ pub struct Options {
     pair: bool,
     #[command(flatten)]
     identity: crate::portable_identity::Options,
+    #[command(flatten)]
+    prometheus: crate::prometheus::HostOption,
     /// Allow the authenticated guest to control the keyboard and mouse.
     #[arg(long)]
     input: bool,
@@ -81,6 +83,7 @@ impl Output {
             protocol::validate_video_size(width, height)?;
             self.size = Some((width, height));
         }
+        crate::prometheus::host::frame_encoded(data.len(), keyframe, None);
         if keyframe && protocol::keyframe(VideoCodec::H264, &data) {
             if let Some(mut group) = self.group.take() {
                 group.finish()?;
@@ -132,6 +135,13 @@ async fn launch(options: Options, display: impl FnOnce(SocketAddr, &str)) -> Res
     config.quic.mtu_discovery = Some(protocol::QUIC_MTU_DISCOVERY);
     let (mut server, access) =
         crate::portable_identity::start(config, &options.identity, options.pair, display).await?;
+    // Before `signal_ready`, so the app finds its status once sharing runs.
+    crate::prometheus::start_logged(
+        crate::prometheus::Role::Host,
+        options.prometheus.prometheus.as_deref(),
+        0,
+        options.identity.identity_dir(),
+    );
     tracing::info!(
         address=%server.local_addr()?,
         input=options.input, clipboard=options.clipboard, audio=options.audio,
@@ -156,10 +166,13 @@ async fn launch(options: Options, display: impl FnOnce(SocketAddr, &str)) -> Res
 
 async fn serve(request: moq_native::Request, options: &Options) -> Result<()> {
     let mut blank: Blank = Default::default();
+    let session = crate::prometheus::host::Session::start("direct");
     let result = stream(request, options, &mut blank).await;
+    session.end(&result);
     // Awaited, so the displays are back before the next session starts.
     #[cfg(target_os = "macos")]
     if let Some(blanker) = blank.take() {
+        crate::prometheus::host::privacy(false);
         match blanker.end().await {
             Ok(()) => tracing::info!("privacy mode off: displays restored"),
             Err(error) => tracing::warn!(error = format!("{error:#}"), "screen blanking helper"),
@@ -264,6 +277,7 @@ async fn stream(request: moq_native::Request, options: &Options, blank: &mut Bla
             }
         }
         info.privacy_active = blank.is_some();
+        crate::prometheus::host::privacy(blank.is_some());
     }
     advertise_access(&mut info, controls.is_some(), options.clipboard);
     let mut group = metadata.append_group()?;
@@ -288,7 +302,9 @@ async fn stream(request: moq_native::Request, options: &Options, blank: &mut Bla
             _ = session.closed() => return Ok(()),
             result = &mut input => return result,
             _ = check.tick() => {
-                capture.error()?;
+                capture
+                    .error()
+                    .inspect_err(|_| crate::prometheus::host::capture_error())?;
                 if let Some(Err(error)) = audio.as_mut().map(|audio| audio.error()) {
                     tracing::warn!(%error, "desktop audio stopped");
                     audio = None;
@@ -414,6 +430,7 @@ async fn privacy_request(
             Ok((blanker, displays)) => {
                 tracing::info!(displays, "privacy mode on: displays black");
                 *blank = Some(blanker);
+                crate::prometheus::host::privacy(true);
                 notice("Privacy mode on: the host's screen is black while you are connected")
             }
             Err(error) => {
@@ -597,6 +614,7 @@ fn direct_viewer_decodes_a_live_stream() -> Result<()> {
             audio: true,
             fps: 30,
             bitrate: 2000,
+            prometheus: Default::default(),
         },
         move |address, code| {
             let _ = tx.send((address.to_string(), code.to_owned()));

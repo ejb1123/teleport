@@ -69,6 +69,7 @@ mod presence;
 #[cfg(target_os = "linux")]
 mod privacy;
 mod profiles;
+mod prometheus;
 mod protocol;
 #[cfg(target_os = "linux")]
 mod pw_cursor;

@@ -56,15 +56,63 @@ pub(super) fn mono(ui: &mut Ui, text: &str) {
     );
 }
 
+/// What the Prometheus row shows when it is on.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct MetricsRow {
+    /// The line under the label: the page, or why the host could not
+    /// serve it.
+    pub line: String,
+    /// The page to copy, while it is served (or the host is starting).
+    pub url: Option<String>,
+    /// Its port is taken: the address to switch to in one click.
+    pub other_address: Option<String>,
+}
+
+/// The Prometheus row for the setting's `value`, `None` when off.
+/// `status`: how the host's page last started.
+pub(super) fn metrics_row(
+    value: &serde_json::Value,
+    status: Option<&crate::prometheus::Status>,
+) -> Option<MetricsRow> {
+    let address = crate::prometheus::setting(value).ok().flatten()?;
+    let url = crate::prometheus::page(&address);
+    let failed = status.is_some_and(|s| s.url.is_none() && s.error.is_some());
+    if !failed {
+        return Some(MetricsRow {
+            line: url.clone(),
+            url: Some(url),
+            other_address: None,
+        });
+    }
+    let error = status.and_then(|s| s.error.as_deref()).unwrap_or_default();
+    let port = address
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse::<u16>().ok());
+    Some(match port {
+        Some(port) if error.contains("already used") && port < u16::MAX - 100 => MetricsRow {
+            line: format!("Not running: port {port} is used by another program."),
+            url: None,
+            other_address: Some(format!("127.0.0.1:{}", port + 100)),
+        },
+        _ => MetricsRow {
+            line: "Not running: see the host's log for why.".into(),
+            url: None,
+            other_address: None,
+        },
+    })
+}
+
 /// The system service's settings, a row each with its control on the
 /// right. Returns the change asked for: a key and its new value, or `None`
-/// to reset it. `edits` holds values being typed.
+/// to reset it. `edits` holds values being typed; `metrics`: how the
+/// host's Prometheus page last started.
 pub(super) fn settings_rows(
     ui: &mut Ui,
     state: &crate::daemon::State,
     edits: &mut std::collections::BTreeMap<String, String>,
     editable: bool,
     message: &mut String,
+    metrics: Option<&crate::prometheus::Status>,
 ) -> Option<(String, Option<serde_json::Value>)> {
     let mut setting = None;
     let rule = ui.visuals().widgets.noninteractive.bg_stroke;
@@ -74,23 +122,23 @@ pub(super) fn settings_rows(
             ui.painter().hline(row.x_range(), row.top(), rule);
         }
         let cy = row.center().y;
+        let metrics_row = (entry.kind == "metrics")
+            .then(|| metrics_row(&entry.value, metrics))
+            .flatten();
+        let detail = metrics_row
+            .as_ref()
+            .map(|row| row.line.clone())
+            .or_else(|| entry.changed.then(|| "Changed on this computer".to_owned()));
         text(
             ui,
             row.left(),
-            cy - if entry.changed { 8. } else { 0. },
+            cy - if detail.is_some() { 8. } else { 0. },
             &entry.label,
             15.,
             ui.visuals().text_color(),
         );
-        if entry.changed {
-            text(
-                ui,
-                row.left(),
-                cy + 11.,
-                "Changed on this computer",
-                12.,
-                muted(ui),
-            );
+        if let Some(detail) = &detail {
+            text(ui, row.left(), cy + 11., detail, 12., muted(ui));
         }
         let mut right = row.right();
         let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(row));
@@ -106,6 +154,35 @@ pub(super) fn settings_rows(
             right -= 78.;
         }
         match entry.kind.as_str() {
+            "metrics" => {
+                let mut on = metrics_row.is_some();
+                let r = Rect::from_min_size(pos2(right - 30., cy - 16.), vec2(30., 32.));
+                if ui.place(r, egui::Checkbox::without_text(&mut on)).changed() {
+                    setting = Some((entry.key.clone(), Some(on.into())));
+                }
+                let row = metrics_row.unwrap_or(MetricsRow {
+                    line: String::new(),
+                    url: None,
+                    other_address: None,
+                });
+                if let Some(url) = row.url {
+                    let r = Rect::from_min_size(pos2(right - 100., cy - 16.), vec2(62., 32.));
+                    if ui.place(r, Button::new("Copy").corner_radius(6)).clicked() {
+                        ui.ctx().copy_text(url.clone());
+                        *message = format!("Copied {url}");
+                    }
+                }
+                if let Some(address) = row.other_address {
+                    let port = address.rsplit_once(':').map_or("", |(_, port)| port);
+                    let r = Rect::from_min_size(pos2(right - 160., cy - 16.), vec2(122., 32.));
+                    if ui
+                        .place(r, Button::new(format!("Use port {port}")).corner_radius(6))
+                        .clicked()
+                    {
+                        setting = Some((entry.key.clone(), Some(address.into())));
+                    }
+                }
+            }
             "flag" => {
                 let mut on = entry.value.as_bool().unwrap_or(false);
                 let r = Rect::from_min_size(pos2(right - 30., cy - 16.), vec2(30., 32.));
@@ -178,4 +255,108 @@ pub(super) fn settings_rows(
         }
     }
     setting
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn state(value: serde_json::Value) -> crate::daemon::State {
+        crate::daemon::State {
+            local_overrides: true,
+            settings: serde_json::from_value(json!([
+                {"key": "prometheus", "label": "Prometheus metrics (this computer only)",
+                 "kind": "metrics", "value": value, "changed": false},
+            ]))
+            .unwrap(),
+            ..Default::default()
+        }
+    }
+
+    /// One frame of the rows; `click`: a press and release at that point.
+    fn frame(
+        ctx: &egui::Context,
+        state: &crate::daemon::State,
+        status: Option<&crate::prometheus::Status>,
+        click: Option<egui::Pos2>,
+        message: &mut String,
+    ) -> Option<(String, Option<serde_json::Value>)> {
+        let mut events = Vec::new();
+        if let Some(at) = click {
+            events.push(egui::Event::PointerMoved(at));
+            for pressed in [true, false] {
+                events.push(egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                });
+            }
+        }
+        let mut setting = None;
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0., 0.), vec2(600., 200.))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let mut edits = Default::default();
+                setting = settings_rows(ui, state, &mut edits, true, message, status);
+            },
+        );
+        setting
+    }
+
+    /// The switch's centre, as `settings_rows` lays it out: 15 points in
+    /// from the first row's right end, half its 52-point height down.
+    fn at(ctx: &egui::Context) -> egui::Pos2 {
+        let content = ctx.content_rect();
+        pos2(content.right() - 15., content.top() + 26.)
+    }
+
+    #[test]
+    fn the_prometheus_switch_turns_it_on_and_off() {
+        let ctx = egui::Context::default();
+        let mut message = String::new();
+        let off = state(serde_json::Value::Null);
+        assert_eq!(frame(&ctx, &off, None, None, &mut message), None);
+        // A frame first, so egui knows where the switch is.
+        frame(&ctx, &off, None, None, &mut message);
+        let asked = frame(&ctx, &off, None, Some(at(&ctx)), &mut message);
+        assert_eq!(asked, Some(("prometheus".into(), Some(json!(true)))));
+        let on = state(json!(true));
+        frame(&ctx, &on, None, None, &mut message);
+        let asked = frame(&ctx, &on, None, Some(at(&ctx)), &mut message);
+        assert_eq!(asked, Some(("prometheus".into(), Some(json!(false)))));
+    }
+
+    #[test]
+    fn the_row_shows_the_page_or_a_one_click_fix() {
+        assert_eq!(metrics_row(&serde_json::Value::Null, None), None);
+        assert_eq!(metrics_row(&json!("off"), None), None);
+        let served = crate::prometheus::Status {
+            url: Some("http://127.0.0.1:14480/metrics".into()),
+            error: None,
+        };
+        let row = metrics_row(&json!(true), Some(&served)).unwrap();
+        assert_eq!(row.url.as_deref(), Some("http://127.0.0.1:14480/metrics"));
+        assert_eq!(row.line, "http://127.0.0.1:14480/metrics");
+        // Not started yet (no status): the page it will have.
+        assert!(
+            metrics_row(&json!("[::1]:9999"), None)
+                .unwrap()
+                .url
+                .is_some()
+        );
+        let taken = crate::prometheus::Status {
+            url: None,
+            error: Some("Prometheus metrics: port 14480 on this computer is already used by another program. Choose another port, for example 127.0.0.1:14580.".into()),
+        };
+        let row = metrics_row(&json!(true), Some(&taken)).unwrap();
+        assert_eq!(row.url, None);
+        assert_eq!(row.other_address.as_deref(), Some("127.0.0.1:14580"));
+        assert!(row.line.contains("port 14480 is used by another program"));
+    }
 }

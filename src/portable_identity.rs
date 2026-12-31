@@ -34,6 +34,12 @@ pub struct Options {
 }
 
 impl Options {
+    /// The identity directory, when there is one (`--identity-dir`).
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+    pub fn identity_dir(&self) -> Option<&std::path::Path> {
+        self.identity_dir.as_deref()
+    }
+
     fn validate(&self, pair: bool) -> Result<()> {
         ensure!(
             [pair, self.password_login, self.set_password.is_some()]

@@ -289,6 +289,9 @@ headless runs report `frame_time_*_us` and `paced_held_*_us`, which
 
 ## Recording metrics
 
+For live numbers that Prometheus scrapes from the host, client or relay,
+see [Prometheus metrics](metrics.md).
+
 `teleport client --record-metrics` (launcher: **Advanced → Metrics:
 recording**) writes the numbers F8 shows to a file, once a second, for the
 whole session. Review it later with `teleport metrics`, or attach it to a
