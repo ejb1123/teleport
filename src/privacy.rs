@@ -46,13 +46,18 @@ struct State {
 }
 
 /// The host's state file: in its identity directory, else the runtime
-/// directory (per listen port, so test hosts never share it).
+/// directory (per listen port, so test hosts never share it). A host that
+/// picks its own port (`:0`) has no port to find it by again: its file is
+/// its process's own.
 pub fn state_path(identity_dir: Option<&Path>, listen: &str) -> PathBuf {
     match identity_dir {
         Some(directory) => directory.join("privacy-restore.json"),
         None => {
             let port = listen.rsplit(':').next().unwrap_or("0");
-            let port: String = port.chars().filter(char::is_ascii_digit).collect();
+            let mut port: String = port.chars().filter(char::is_ascii_digit).collect();
+            if port.trim_start_matches('0').is_empty() {
+                port = format!("0-{}", std::process::id());
+            }
             std::env::var_os("XDG_RUNTIME_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(std::env::temp_dir)
@@ -465,6 +470,13 @@ mod tests {
         let path = state_path(None, "[::1]:5000");
         assert!(
             path.ends_with("teleport-privacy-5000.json"),
+            "{}",
+            path.display()
+        );
+        // Hosts that pick their own port never share a file.
+        let path = state_path(None, "127.0.0.1:0");
+        assert!(
+            path.ends_with(format!("teleport-privacy-0-{}.json", std::process::id())),
             "{}",
             path.display()
         );

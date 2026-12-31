@@ -618,6 +618,9 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
         crate::identity::write_new(path, &serde_json::to_vec_pretty(&pairing)?)?;
     }
     tracing::info!(address = %server.local_addr()?, "Host ready. UDP port must be reachable.");
+    // For scripts and tests: the bound address (a `--listen` port 0 picks a
+    // free port), once the pairing file is written.
+    println!("HOST ADDRESS {}", server.local_addr()?);
     crate::events::emit(
         "ready",
         serde_json::json!({

@@ -159,7 +159,9 @@ pub async fn serve(options: Options) -> Result<()> {
         .context("no relay certificate")?
         .clone();
     tracing::info!(address = %server.local_addr()?, %fingerprint, "relay ready; clients and hosts pass --relay-fingerprint to pin it");
-    // Printed for scripts and tests that need the fingerprint before logs flush.
+    // Printed for scripts and tests that need them before logs flush: the
+    // address is the bound one (a `--listen` port 0 picks a free port).
+    println!("RELAY ADDRESS {}", server.local_addr()?);
     println!("RELAY FINGERPRINT {fingerprint}");
     start_stun(&options).await?;
     let origin = moq_net::Origin::random().produce();

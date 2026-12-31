@@ -1,9 +1,8 @@
 #![cfg(target_os = "linux")]
 
-use std::{
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant},
-};
+mod support;
+
+use std::process::{Child, Command, Stdio};
 
 struct Process(Child);
 impl Drop for Process {
@@ -13,35 +12,11 @@ impl Drop for Process {
     }
 }
 
-/// A host's log file, printed when the test fails: the host's side of a
-/// failure (why it ended a session) is only there, and the file goes away
-/// with the test's temporary directory.
-struct HostLog(std::path::PathBuf);
-impl HostLog {
-    /// Create `path` for a host's stdout.
-    fn create(path: std::path::PathBuf) -> (Self, std::fs::File) {
-        let file = std::fs::File::create(&path).unwrap();
-        (Self(path), file)
-    }
-}
-impl Drop for HostLog {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            let log = std::fs::read_to_string(&self.0).unwrap_or_else(|error| error.to_string());
-            eprintln!("--- {} ---\n{log}--- end of host log ---", self.0.display());
-        }
-    }
-}
-
 #[test]
 #[ignore = "requires local UDP sockets and GStreamer runtime plugins"]
 fn negotiated_resolution_and_native_portrait() {
     let temp = tempfile::tempdir().unwrap();
     let pairing = temp.path().join("pairing.json");
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let address = socket.local_addr().unwrap().to_string();
-    drop(socket);
-    let (_host_log, log_file) = HostLog::create(temp.path().join("host.log"));
     let mut host = Process(
         teleport()
             .args([
@@ -51,26 +26,17 @@ fn negotiated_resolution_and_native_portrait() {
                 "--encoder",
                 "software",
                 "--listen",
-                &address,
+                support::ANY_PORT,
                 "--width",
                 "640",
                 "--pairing-file",
             ])
             .arg(&pairing)
-            .stdout(log_file)
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while std::fs::read(&pairing)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .is_none()
-    {
-        assert!(host.0.try_wait().unwrap().is_none(), "test host exited");
-        assert!(Instant::now() < deadline, "test host did not become ready");
-        std::thread::sleep(Duration::from_millis(30));
-    }
+    let (address, _host_output) = support::host_ready(&mut host.0);
     for (codec, width, monitor, expected_width, expected_height, software) in [
         ("h264", "1920", "0", 1920, 1080, true),
         ("h264", "0", "1", 720, 1280, true),
@@ -133,11 +99,6 @@ fn negotiated_resolution_and_native_portrait() {
 fn display_negotiation_follows_the_client_and_old_hosts_are_clamped() {
     let temp = tempfile::tempdir().unwrap();
     let pairing = temp.path().join("pairing.json");
-    let log = temp.path().join("host.log");
-    let (_host_log, log_file) = HostLog::create(log.clone());
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let address = socket.local_addr().unwrap().to_string();
-    drop(socket);
     let mut host = Process(
         teleport()
             .args([
@@ -147,26 +108,17 @@ fn display_negotiation_follows_the_client_and_old_hosts_are_clamped() {
                 "--encoder",
                 "software",
                 "--listen",
-                &address,
+                support::ANY_PORT,
                 "--width",
                 "640",
                 "--pairing-file",
             ])
             .arg(&pairing)
-            .stdout(log_file)
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while std::fs::read(&pairing)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .is_none()
-    {
-        assert!(host.0.try_wait().unwrap().is_none(), "test host exited");
-        assert!(Instant::now() < deadline, "test host did not become ready");
-        std::thread::sleep(Duration::from_millis(30));
-    }
+    let (address, mut host_output) = support::host_ready(&mut host.0);
     let client = |args: &[&str]| {
         let output = teleport()
             .args(["client", &address, "--pairing-file"])
@@ -208,7 +160,11 @@ fn display_negotiation_follows_the_client_and_old_hosts_are_clamped() {
         !summary.contains("frames_after_display_change=0"),
         "{summary}"
     );
-    let host_log = std::fs::read_to_string(&log).unwrap();
+    // The session's end: the host has logged all of its negotiations.
+    host_output.expect("the session's end", |line| {
+        line.contains("last session left")
+    });
+    let host_log = host_output.text();
     assert_eq!(
         host_log
             .matches("negotiated stream for client display")
@@ -231,11 +187,6 @@ fn display_negotiation_follows_the_client_and_old_hosts_are_clamped() {
 fn test_host_advertises_and_accepts_gamepad_events() {
     let temp = tempfile::tempdir().unwrap();
     let pairing = temp.path().join("pairing.json");
-    let log = temp.path().join("host.log");
-    let (_host_log, log_file) = HostLog::create(log.clone());
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let address = socket.local_addr().unwrap().to_string();
-    drop(socket);
     let mut host = Process(
         teleport()
             .args([
@@ -245,26 +196,17 @@ fn test_host_advertises_and_accepts_gamepad_events() {
                 "--encoder",
                 "software",
                 "--listen",
-                &address,
+                support::ANY_PORT,
                 "--width",
                 "640",
                 "--pairing-file",
             ])
             .arg(&pairing)
-            .stdout(log_file)
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while std::fs::read(&pairing)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .is_none()
-    {
-        assert!(host.0.try_wait().unwrap().is_none(), "test host exited");
-        assert!(Instant::now() < deadline, "test host did not become ready");
-        std::thread::sleep(Duration::from_millis(30));
-    }
+    let (address, mut host_output) = support::host_ready(&mut host.0);
     // --smoke-input sends connect, button, axis and disconnect to a test host
     // that advertises gamepads; an unknown or invalid event would end the
     // session and fail the client.
@@ -304,46 +246,31 @@ fn test_host_advertises_and_accepts_gamepad_events() {
         "no trigger update: {stdout}"
     );
     assert!(host.0.try_wait().unwrap().is_none(), "host exited");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let text = std::fs::read_to_string(&log).unwrap();
-        if text.contains("gamepad connected")
-            && text.contains("gamepad disconnected")
-            && text.contains("kind=DualSense")
-        {
-            assert!(
-                text.contains("virtual_device=false"),
-                "test host must not create a uinput device: {text}"
-            );
-            assert!(
-                !text.contains("could not be injected"),
-                "pad event rejected: {text}"
-            );
-            // Scrolling (src/scroll.rs): a wheel notch stays discrete; the
-            // trackpad gesture arrives as smooth pixels (5 px per half unit)
-            // and ends with `finish`.
-            assert!(
-                text.contains("test host scroll x=0 y=1"),
-                "no wheel notch: {text}"
-            );
-            assert_eq!(
-                text.matches("test host smooth scroll dx=0.0 dy=-5.0 finish=false")
-                    .count(),
-                12,
-                "smooth deltas: {text}"
-            );
-            assert!(
-                text.contains("test host smooth scroll dx=0.0 dy=0.0 finish=true"),
-                "no gesture end: {text}"
-            );
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "host never handled the pad: {text}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    // The gesture's end comes after its twelve deltas (input is ordered).
+    let text = host_output.expect_all(&[
+        "gamepad connected",
+        "gamepad disconnected",
+        "kind=DualSense",
+        "test host scroll x=0 y=1",
+        "test host smooth scroll dx=0.0 dy=0.0 finish=true",
+    ]);
+    assert!(
+        text.contains("virtual_device=false"),
+        "test host must not create a uinput device: {text}"
+    );
+    assert!(
+        !text.contains("could not be injected"),
+        "pad event rejected: {text}"
+    );
+    // Scrolling (src/scroll.rs): a wheel notch stays discrete; the trackpad
+    // gesture arrives as smooth pixels (5 px per half unit) and ends with
+    // `finish`.
+    assert_eq!(
+        text.matches("test host smooth scroll dx=0.0 dy=-5.0 finish=false")
+            .count(),
+        12,
+        "smooth deltas: {text}"
+    );
 }
 
 /// `--codec auto` (the default) against a host advertising hardware H.264
@@ -355,11 +282,6 @@ fn test_host_advertises_and_accepts_gamepad_events() {
 fn automatic_codec_choice_and_clients_without_selection() {
     let temp = tempfile::tempdir().unwrap();
     let pairing = temp.path().join("pairing.json");
-    let log = temp.path().join("host.log");
-    let (_host_log, log_file) = HostLog::create(log.clone());
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let address = socket.local_addr().unwrap().to_string();
-    drop(socket);
     let mut host = Process(
         teleport()
             .args([
@@ -371,26 +293,17 @@ fn automatic_codec_choice_and_clients_without_selection() {
                 "--smoke-hardware-codecs",
                 "h264,h265",
                 "--listen",
-                &address,
+                support::ANY_PORT,
                 "--width",
                 "640",
                 "--pairing-file",
             ])
             .arg(&pairing)
-            .stdout(log_file)
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while std::fs::read(&pairing)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .is_none()
-    {
-        assert!(host.0.try_wait().unwrap().is_none(), "test host exited");
-        assert!(Instant::now() < deadline, "test host did not become ready");
-        std::thread::sleep(Duration::from_millis(30));
-    }
+    let (address, mut host_output) = support::host_ready(&mut host.0);
     let client = |extra: &[&str]| {
         let output = teleport()
             .args(["client", &address, "--pairing-file"])
@@ -493,8 +406,9 @@ fn automatic_codec_choice_and_clients_without_selection() {
             && ten_bit.contains("10-bit (on)"),
         "{ten_bit}"
     );
+    // Killing the host closes its stdout: everything it logged is read.
     drop(host);
-    let log = std::fs::read_to_string(&log).unwrap();
+    let log = host_output.finish();
     assert!(
         log.contains("chosen_by_client=false") && log.contains("chosen_by_client=true"),
         "{log}"
@@ -510,14 +424,11 @@ fn automatic_codec_choice_and_clients_without_selection() {
 #[test]
 #[ignore = "requires local TCP/UDP sockets and GStreamer plugins"]
 fn one_time_code_saves_trust_and_connects_without_file_transfer() {
-    use std::io::{BufRead, Write};
+    use std::io::Write;
     let temp = tempfile::tempdir().unwrap();
     let identity = temp.path().join("identity");
     let events = temp.path().join("events.jsonl");
     let config = temp.path().join("client-config");
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let address = socket.local_addr().unwrap().to_string();
-    drop(socket);
     let mut host = Process(
         teleport()
             .args([
@@ -528,7 +439,7 @@ fn one_time_code_saves_trust_and_connects_without_file_transfer() {
                 "software",
                 "--pair",
                 "--listen",
-                &address,
+                support::ANY_PORT,
                 "--identity-dir",
             ])
             .arg(&identity)
@@ -538,22 +449,13 @@ fn one_time_code_saves_trust_and_connects_without_file_transfer() {
             .spawn()
             .unwrap(),
     );
-    let stdout = host.0.stdout.take().unwrap();
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-        {
-            if let Some(rest) = line.strip_prefix("Pairing code: ") {
-                let code = rest.split_whitespace().next().unwrap().to_owned();
-                let _ = sender.send(code);
-            }
-        }
-    });
-    let code = receiver
-        .recv_timeout(Duration::from_secs(15))
-        .expect("host did not display a code");
+    let (address, mut host_output) = support::host_ready(&mut host.0);
+    let code = host_output.expect("a pairing code", |line| line.starts_with("Pairing code: "));
+    let code = code["Pairing code: ".len()..]
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned();
     let enroll = |code: &str| {
         let mut child = teleport()
             .args(["pair", &address])
@@ -662,10 +564,6 @@ fn teleport() -> Command {
 fn native_moq_video() {
     let temp = tempfile::tempdir().unwrap();
     let pairing = temp.path().join("pairing.json");
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let address = socket.local_addr().unwrap().to_string();
-    drop(socket);
-    let (_host_log, log_file) = HostLog::create(temp.path().join("host.log"));
     let mut host = Process(
         teleport()
             .args([
@@ -673,7 +571,7 @@ fn native_moq_video() {
                 "--source",
                 "test",
                 "--listen",
-                &address,
+                support::ANY_PORT,
                 "--width",
                 "640",
                 "--fps",
@@ -681,27 +579,12 @@ fn native_moq_video() {
                 "--pairing-file",
             ])
             .arg(&pairing)
-            .stdout(log_file)
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !pairing.exists() {
-        assert!(
-            host.0.try_wait().unwrap().is_none(),
-            "host exited before pairing"
-        );
-        assert!(Instant::now() < deadline, "host startup timed out");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    // A complete JSON file indicates the host finished publishing credentials.
-    loop {
-        if serde_json::from_slice::<serde_json::Value>(&std::fs::read(&pairing).unwrap()).is_ok() {
-            break;
-        }
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    // Ready once its pairing file is complete.
+    let (address, _host_output) = support::host_ready(&mut host.0);
     let output = teleport()
         .args([
             "client",
@@ -824,13 +707,7 @@ fn persistent_identity_and_monitor_switch() {
     let identity = temp.path().join("identity");
     let pairing = identity.join("pairing.json");
     let saved_pairing = temp.path().join("client-pairing.json");
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let address = socket.local_addr().unwrap().to_string();
-    drop(socket);
-
     for attempt in 0..2 {
-        let (_host_log, log_file) =
-            HostLog::create(temp.path().join(format!("host-{attempt}.log")));
         let mut host = Process(
             teleport()
                 .args([
@@ -838,7 +715,7 @@ fn persistent_identity_and_monitor_switch() {
                     "--source",
                     "test",
                     "--listen",
-                    &address,
+                    support::ANY_PORT,
                     "--width",
                     "640",
                     "--fps",
@@ -849,32 +726,16 @@ fn persistent_identity_and_monitor_switch() {
                     "--identity-dir",
                 ])
                 .arg(&identity)
-                .stdout(log_file)
+                .stdout(Stdio::piped())
                 .spawn()
                 .unwrap(),
         );
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            assert!(
-                host.0.try_wait().unwrap().is_none(),
-                "host exited during startup"
-            );
-            if std::fs::read(&pairing)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                .is_some()
-            {
-                break;
-            }
-            assert!(Instant::now() < deadline, "host startup timed out");
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        // Ready (startup finished) once it names its address; on a restart
+        // the pairing file already exists, so it is no signal.
+        let (address, _host_output) = support::host_ready(&mut host.0);
         if attempt == 0 {
             std::fs::copy(&pairing, &saved_pairing).unwrap();
         }
-        // On restart the pairing already exists before bind; allow startup to
-        // finish without modifying the client copy or trusting a new fingerprint.
-        std::thread::sleep(Duration::from_millis(500));
         let output = teleport()
             .args([
                 "client",
@@ -900,8 +761,20 @@ fn persistent_identity_and_monitor_switch() {
             std::fs::read(&saved_pairing).unwrap(),
             "host identity changed across restart"
         );
-        // Drop kills and reaps this host before the same port/identity is reused.
+        // Drop kills and reaps this host before the identity is reused.
         drop(host);
+    }
+}
+
+/// Wait for the X server to report `keycode` pressed (or released) on the
+/// focused test window (it selects key events).
+fn wait_for_key(connection: &impl x11rb::connection::Connection, keycode: u8, pressed: bool) {
+    loop {
+        match connection.wait_for_event().unwrap() {
+            x11rb::protocol::Event::KeyPress(e) if pressed && e.detail == keycode => return,
+            x11rb::protocol::Event::KeyRelease(e) if !pressed && e.detail == keycode => return,
+            _ => (),
+        }
     }
 }
 
@@ -931,8 +804,9 @@ fn xvfb() -> (Process, String) {
     (display, name)
 }
 
-/// Starts an X11 host on `display_name` and waits for its pairing file.
-fn x11_host(display_name: &str, address: &str, pairing: &std::path::Path) -> Process {
+/// Starts an X11 host on `display_name`, waits until it is ready (its
+/// pairing file written) and returns it with its address and output.
+fn x11_host(display_name: &str, pairing: &std::path::Path) -> (Process, String, support::Output) {
     let mut host = Process(
         teleport()
             .env_remove("WAYLAND_DISPLAY")
@@ -943,7 +817,7 @@ fn x11_host(display_name: &str, address: &str, pairing: &std::path::Path) -> Pro
                 "--source",
                 "x11",
                 "--listen",
-                address,
+                support::ANY_PORT,
                 "--width",
                 "640",
                 "--fps",
@@ -951,21 +825,12 @@ fn x11_host(display_name: &str, address: &str, pairing: &std::path::Path) -> Pro
                 "--pairing-file",
             ])
             .arg(pairing)
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while std::fs::read(pairing)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .is_none()
-    {
-        assert!(host.0.try_wait().unwrap().is_none());
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    host
+    let (address, output) = support::host_ready(&mut host.0);
+    (host, address, output)
 }
 
 /// X11 hosts leave the pointer out of the video for clients that draw it
@@ -973,7 +838,6 @@ fn x11_host(display_name: &str, address: &str, pairing: &std::path::Path) -> Pro
 #[test]
 #[ignore = "requires Xvfb, local UDP sockets and GStreamer runtime plugins"]
 fn x11_local_cursor_shapes() {
-    use std::io::BufRead;
     use x11rb::{
         connection::Connection,
         protocol::xproto::{
@@ -1009,10 +873,7 @@ fn x11_local_cursor_shapes() {
         .unwrap();
     let temp = tempfile::tempdir().unwrap();
     let pairing = temp.path().join("pairing.json");
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let address = socket.local_addr().unwrap().to_string();
-    drop(socket);
-    let _host = x11_host(&display_name, &address, &pairing);
+    let (_host, address, _host_output) = x11_host(&display_name, &pairing);
 
     // An opted-out client keeps the pointer in the video and gets no shapes.
     let output = teleport()
@@ -1048,29 +909,9 @@ fn x11_local_cursor_shapes() {
             .spawn()
             .unwrap(),
     );
-    let (lines, received) = std::sync::mpsc::channel();
-    let stdout = client.0.stdout.take().unwrap();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-        {
-            if lines.send(line).is_err() {
-                break;
-            }
-        }
-    });
-    let wait_for = |wanted: &dyn Fn(&str) -> bool, what: &str| -> String {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match received.recv_timeout(left) {
-                Ok(line) if wanted(&line) => return line,
-                Ok(_) => (),
-                Err(_) => panic!("client never logged {what}"),
-            }
-        }
-    };
+    let mut client_output = support::Output::follow(&mut client.0, "client");
+    let mut wait_for =
+        |wanted: &dyn Fn(&str) -> bool, what: &str| client_output.expect(what, |line| wanted(line));
     // The initial shape (Xvfb's root "X" cursor) arrives on opt-in.
     let initial = wait_for(
         &|line| line.contains("remote cursor "),
@@ -1200,10 +1041,6 @@ fn x11_capture_input_and_native_window() {
         .unwrap();
     let temp = tempfile::tempdir().unwrap();
     let pairing = temp.path().join("pairing.json");
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let address = socket.local_addr().unwrap().to_string();
-    drop(socket);
-    let (_host_log, log_file) = HostLog::create(temp.path().join("host.log"));
     let mut host = Process(
         teleport()
             .env_remove("WAYLAND_DISPLAY")
@@ -1215,7 +1052,7 @@ fn x11_capture_input_and_native_window() {
                 "--source",
                 "x11",
                 "--listen",
-                &address,
+                support::ANY_PORT,
                 "--width",
                 "640",
                 "--fps",
@@ -1223,20 +1060,11 @@ fn x11_capture_input_and_native_window() {
                 "--pairing-file",
             ])
             .arg(&pairing)
-            .stdout(log_file)
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while std::fs::read(&pairing)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .is_none()
-    {
-        assert!(host.0.try_wait().unwrap().is_none());
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let (address, _host_output) = support::host_ready(&mut host.0);
     let output = teleport()
         .args([
             "client",
@@ -1262,27 +1090,18 @@ fn x11_capture_input_and_native_window() {
         String::from_utf8_lossy(&output.stdout).contains("remote cursor "),
         "no local cursor shape received"
     );
+    // The client has exited; the host releases what it held. X events
+    // arrive in order: wait for Ctrl's release, the last of them.
     let mut transitions = Vec::new();
     let mut buttons = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        while let Some(event) = connection.poll_for_event().unwrap() {
-            match event {
-                x11rb::protocol::Event::KeyPress(e) => transitions.push((e.detail, true)),
-                x11rb::protocol::Event::KeyRelease(e) => transitions.push((e.detail, false)),
-                x11rb::protocol::Event::ButtonPress(e) => buttons.push((e.detail, true)),
-                x11rb::protocol::Event::ButtonRelease(e) => buttons.push((e.detail, false)),
-                _ => (),
-            }
+    while !transitions.contains(&(37, false)) {
+        match connection.wait_for_event().unwrap() {
+            x11rb::protocol::Event::KeyPress(e) => transitions.push((e.detail, true)),
+            x11rb::protocol::Event::KeyRelease(e) => transitions.push((e.detail, false)),
+            x11rb::protocol::Event::ButtonPress(e) => buttons.push((e.detail, true)),
+            x11rb::protocol::Event::ButtonRelease(e) => buttons.push((e.detail, false)),
+            _ => (),
         }
-        if transitions.contains(&(37, false)) {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "disconnect did not release Ctrl; events: {transitions:?}"
-        );
-        std::thread::sleep(Duration::from_millis(20));
     }
     assert!(
         transitions.contains(&(38, true)) && transitions.contains(&(38, false)),
@@ -1327,7 +1146,7 @@ fn x11_capture_input_and_native_window() {
 
     // Suspend only our isolated test client, simulating sleep/network loss while
     // Ctrl is held. The host must release it without a clean client disconnect.
-    let mut sleeping_client = Process(
+    let sleeping_client = Process(
         teleport()
             .args([
                 "client",
@@ -1342,19 +1161,8 @@ fn x11_capture_input_and_native_window() {
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let keys = connection.query_keymap().unwrap().reply().unwrap().keys;
-        if keys[37 / 8] & (1 << (37 % 8)) != 0 {
-            break;
-        }
-        assert!(
-            sleeping_client.0.try_wait().unwrap().is_none(),
-            "sleep test client exited before holding Ctrl"
-        );
-        assert!(Instant::now() < deadline, "sleep test never held Ctrl");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    // Its --smoke-input holds Ctrl (an X key press on the focused window).
+    wait_for_key(&connection, 37, true);
     assert!(
         Command::new("kill")
             .args(["-STOP", &sleeping_client.0.id().to_string()])
@@ -1362,18 +1170,8 @@ fn x11_capture_input_and_native_window() {
             .unwrap()
             .success()
     );
-    let deadline = Instant::now() + Duration::from_secs(8);
-    loop {
-        let keys = connection.query_keymap().unwrap().reply().unwrap().keys;
-        if keys.iter().all(|byte| *byte == 0) {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "heartbeat timeout did not release held Ctrl"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    // The heartbeat timeout releases it.
+    wait_for_key(&connection, 37, false);
     drop(sleeping_client);
 
     let output = teleport()
@@ -1400,7 +1198,7 @@ fn x11_capture_input_and_native_window() {
 
     // A systemd service stop sends SIGTERM, not Ctrl+C. Terminate only our own
     // host while its client holds Ctrl and verify graceful input cleanup.
-    let mut stopping_client = Process(
+    let _stopping_client = Process(
         teleport()
             .args([
                 "client",
@@ -1416,22 +1214,7 @@ fn x11_capture_input_and_native_window() {
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let keys = connection.query_keymap().unwrap().reply().unwrap().keys;
-        if keys[37 / 8] & (1 << (37 % 8)) != 0 {
-            break;
-        }
-        assert!(
-            stopping_client.0.try_wait().unwrap().is_none(),
-            "service-stop test client exited before holding Ctrl"
-        );
-        assert!(
-            Instant::now() < deadline,
-            "service-stop test never held Ctrl"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_for_key(&connection, 37, true);
     assert!(
         Command::new("kill")
             .args(["-TERM", &host.0.id().to_string()])
@@ -1439,15 +1222,8 @@ fn x11_capture_input_and_native_window() {
             .unwrap()
             .success()
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Some(status) = host.0.try_wait().unwrap() {
-            assert!(status.success(), "SIGTERM host shutdown failed: {status}");
-            break;
-        }
-        assert!(Instant::now() < deadline, "SIGTERM host shutdown timed out");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let status = host.0.wait().unwrap();
+    assert!(status.success(), "SIGTERM host shutdown failed: {status}");
     assert!(
         connection
             .query_keymap()
