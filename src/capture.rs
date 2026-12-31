@@ -1260,6 +1260,7 @@ impl Capture {
             | Event::MonitorFeedback { .. }
             | Event::Probe { .. }
             | Event::ConfigureVideo { .. }
+            | Event::ConfigureEncoder { .. }
             | Event::Feedback { .. }
             | Event::NetworkFeedback { .. }
             | Event::Clipboard { .. }

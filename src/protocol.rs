@@ -466,9 +466,17 @@ pub struct Desktop {
     /// Host applies `SelectCodec::encoder_preset`.
     #[serde(default)]
     pub encoder_presets: bool,
-    /// The host's preset for clients that do not choose one.
+    /// The host's preset for clients that do not choose one; once a client
+    /// has chosen (`SelectCodec`, `ConfigureEncoder`), the session's preset.
     #[serde(default)]
     pub encoder_preset: EncoderPreset,
+    /// Host accepts `Event::ConfigureEncoder` during a session: it restarts
+    /// its encoder with the new preset and answers with `Update::Desktop`.
+    /// Older hosts reject unknown events (ending the session), so clients
+    /// must check this first and otherwise keep the preset until they
+    /// reconnect.
+    #[serde(default)]
+    pub live_encoder_preset: bool,
     /// Host accepts `Event::NetworkFeedback` and controls the bitrate from
     /// it (src/congestion.rs); older hosts reject unknown events.
     #[serde(default)]
@@ -1298,6 +1306,15 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         ten_bit: bool,
     },
+    /// Change the session's encoder preset while video runs (the in-session
+    /// Stream settings panel). The host restarts its encoder with it and
+    /// answers with `Update::Desktop`, whose `encoder_preset` shows the
+    /// preset in use. Only to hosts advertising
+    /// `Desktop::live_encoder_preset`; like every stream change, only the
+    /// session that chose the stream may send it (docs/guests.md).
+    ConfigureEncoder {
+        encoder_preset: EncoderPreset,
+    },
     /// The client's display and stream choices; the host picks the stream
     /// size, rate and bitrate from them ([`negotiate`]) and answers with
     /// `Update::Desktop`. Sent on connect and again when the window's
@@ -1976,6 +1993,66 @@ pub fn evdev(scancode: sdl2::keyboard::Scancode) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configure_encoder_round_trips_and_is_gated_for_older_hosts() {
+        let event = Event::ConfigureEncoder {
+            encoder_preset: EncoderPreset::Quality,
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"configure_encoder","encoder_preset":"quality"}"#
+        );
+        let back: Event = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            back,
+            Event::ConfigureEncoder {
+                encoder_preset: EncoderPreset::Quality
+            }
+        ));
+        back.validate().unwrap();
+        // Never dropped under backpressure: it changes the stream.
+        assert!(!back.is_lossy());
+        assert!(
+            serde_json::from_str::<Event>(
+                r#"{"type":"configure_encoder","encoder_preset":"fast"}"#
+            )
+            .is_err()
+        );
+        // A host from before the event parses input as an enum without it
+        // and fails (the session ends), which is why clients check
+        // `Desktop::live_encoder_preset` first.
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        #[allow(dead_code)]
+        enum OlderEvent {
+            Ping,
+            ConfigureVideo { width: u32, fps: u32, bitrate: u32 },
+        }
+        assert!(serde_json::from_str::<OlderEvent>(&json).is_err());
+        // Older hosts' Desktop has no flag: never sent to them.
+        let old: Desktop = serde_json::from_value(serde_json::json!({ "version": 2,
+            "width": 1280, "height": 720, "fps": 60, "source": "portal",
+            "monitors": [], "active_monitor": 0, "audio": false, "clipboard": false,
+            "encoder_presets": true, "encoder_preset": "balanced" }))
+        .unwrap();
+        assert!(!old.live_encoder_preset);
+        assert_eq!(old.encoder_preset, EncoderPreset::Balanced);
+        // Older clients ignore the new flag in a newer host's Desktop.
+        let mut new = old.clone();
+        new.live_encoder_preset = true;
+        let value = serde_json::to_value(&new).unwrap();
+        assert_eq!(value["live_encoder_preset"], true);
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct OlderDesktop {
+            version: u32,
+            encoder_preset: EncoderPreset,
+        }
+        let older: OlderDesktop = serde_json::from_value(value).unwrap();
+        assert_eq!(older.encoder_preset, EncoderPreset::Balanced);
+    }
 
     #[test]
     fn pen_samples_round_trip_and_reject_invalid_state() {
