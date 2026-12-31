@@ -198,21 +198,38 @@ SIGKILL); another process cannot undo it. So a helper process,
 - the session's end closes the helper's stdin and waits for it to exit, so
   the displays are back before the host serves the next session;
 - the helper restores and exits when stdin closes (the host exited or was
-  killed: within 250 ms), when the host's once-a-second heartbeats stop for
-  10 s (a hung host), and on SIGTERM, SIGINT or SIGHUP; a host stopped with
-  SIGTERM waits for it;
+  killed; the pipe closing wakes it at once), on SIGTERM, SIGINT or SIGHUP
+  (taken with `sigwait`), and when the host's once-a-second heartbeats stop
+  for 10 s. That deadline is the only timed wait: a hung host closes
+  nothing and sends nothing, so silence is the only evidence of a hang;
+- a cancelled session (the host stopped with SIGTERM, or the viewer leaving
+  while the helper starts) kills the helper and waits for its exit;
+- the host waits for the helper's first answer or its exit, whichever comes
+  first (an exit closes its stdout), with no timeout;
 - if the helper itself dies, the WindowServer restores the displays.
 
 Nothing is left on disk, so there is no `privacy-restore` step on macOS.
 
 **Displays.** Every online display is blanked, not only the shared main
-display, since windows can be moved to any of them. While blanked, the
-helper re-blanks a display whose gamma is no longer black: at once on a
-display reconfiguration (plugged in, mode change, wake;
-`CGDisplayRegisterReconfigurationCallback`) and otherwise within 250 ms
-(Night Shift or another app resetting gamma). A display that takes no gamma
-table (some DisplayLink and AirPlay targets) cannot be blanked; the host logs
-it.
+display, since windows can be moved to any of them. The helper sleeps on its
+run loop and re-blanks any display whose gamma is no longer black on each
+event that may have reset it:
+
+| Event | Source |
+| --- | --- |
+| Display plugged in or out, mode change, display wake | `CGDisplayRegisterReconfigurationCallback` |
+| System wake | `IORegisterForSystemPower` (`kIOMessageSystemHasPoweredOn`; sleep is acknowledged at once, never delayed) |
+| Screen lock and unlock | distributed `com.apple.screenIsLocked` / `screenIsUnlocked` |
+| Screensaver start and stop | distributed `com.apple.screensaver.didstart` / `didstop` |
+| Night Shift, True Tone, display profile changes | distributed `com.apple.ColorSync.DisplayProfileNotification` / `DeviceProfilesNotification` |
+| Another app writing gamma, or **quitting after it did** (the WindowServer then restores ColorSync's tables system-wide) | none exists; caught on the next host heartbeat (at most 1 s) |
+
+The last row was measured: a test program that reset the gamma was
+re-blanked at its next heartbeat, and again within a heartbeat of its exit
+undoing everything; when it also posted the ColorSync notification it was
+re-blanked at once. So another app touching gamma can show the screen for up
+to a second. A display that takes no gamma table (some DisplayLink and
+AirPlay targets) cannot be blanked; the host logs it.
 
 ## Tests
 
@@ -223,11 +240,13 @@ it.
   dropped session, crashed host with `privacy-restore`, guard on EOF, guard
   on missing heartbeats, guard idle while heartbeats arrive).
 - Unit, macOS (`screen_blank::tests`): who may start it, every display
-  blanked and refusals counted, re-blanking on reconfiguration and ticks,
-  each way out restoring exactly once (host exited, signal, heartbeat
-  timeout on an injected clock, dropped), and the host waiting for the
-  helper to exit before a session's end returns; all against a fake display
-  backend. `client::tests` covers the client sending its request to a Mac
+  blanked and refusals counted, re-blanking on refresh events and
+  heartbeats but never on a deadline wake-up, each way out restoring exactly
+  once (host exited, signal, heartbeat deadline on an injected clock,
+  dropped), the host waiting for the helper to exit before a session's end
+  returns, and a helper exiting without an answer failing the start; all
+  against a fake display backend and stand-in helper processes, with no
+  sleeps or timeouts. `client::tests` covers the client sending its request to a Mac
   host and the refusal notices.
 - Integration (`cargo test --test virtual_display -- --ignored
   --test-threads=1`): each test starts its own headless KDE desktop with

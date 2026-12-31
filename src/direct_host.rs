@@ -245,7 +245,13 @@ async fn stream(request: moq_native::Request, options: &Options, blank: &mut Bla
         use crate::screen_blank::PrivacyMode;
         info.privacy_mode = options.privacy_mode != PrivacyMode::Off;
         if options.privacy_mode == PrivacyMode::Always {
-            match crate::screen_blank::Blanker::start().await {
+            // Until the helper answers or exits; a viewer leaving meanwhile
+            // cancels the start (dropping it kills the helper).
+            let started = tokio::select! {
+                started = crate::screen_blank::Blanker::start() => started,
+                _ = session.closed() => return Ok(()),
+            };
+            match started {
                 Ok((blanker, displays)) => {
                     tracing::info!(displays, "privacy mode on: displays black");
                     *blank = Some(blanker);
