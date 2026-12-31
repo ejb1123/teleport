@@ -123,7 +123,7 @@ let
         ];
       };
       cargoLock.lockFile = ../Cargo.lock;
-      cargoLock.outputHashes."moq-net-0.2.20" = "sha256-QZOxhfXR1qr7gxGUTmUtltm/Zntt/hDn6o2HsBu2s48=";
+      cargoLock.outputHashes."moq-net-0.2.20" = "sha256-TPbB32N7GtWayh4bsfUZ8eE/uVERR/8LH1om5J3MBPk=";
       nativeBuildInputs = [ w.buildPackages.pkg-config ];
       buildInputs = libraries;
       # Tests run on Linux; the Wine smoke test is docs/windows.md.

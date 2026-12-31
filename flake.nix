@@ -148,7 +148,7 @@
             cargoLock = {
               lockFile = ./Cargo.lock;
               # moq-net from the fork in Cargo.toml's [patch.crates-io].
-              outputHashes."moq-net-0.2.20" = "sha256-QZOxhfXR1qr7gxGUTmUtltm/Zntt/hDn6o2HsBu2s48=";
+              outputHashes."moq-net-0.2.20" = "sha256-TPbB32N7GtWayh4bsfUZ8eE/uVERR/8LH1om5J3MBPk=";
             };
             nativeBuildInputs = [
               pkgs.pkg-config

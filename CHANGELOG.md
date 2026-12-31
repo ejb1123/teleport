@@ -4,6 +4,7 @@
 
 - Linux hosts: a client whose session the host ends is told why. When the host's session failed (for example the capture or encoder would not start), its clients used to see only "host closed the session ... dropped (code 0)"; the connection now closes with the host's error, which the host also logs as "session ended by the host".
 - Clients report the reason a host gives when it closes a direct connection. About one close in seven came out as "connection error: closed": the client's own teardown replaced the host's reason (web-transport-quinn's raw-QUIC close). Direct connections are now dialled so that a close after the host's leaves its reason in place.
+- Connections no longer fail at random right after connecting with "not found" or "dropped" (or, on the host, "host session failed: not found"). The moq-net fork announced a peer's broadcast before it could serve its tracks, so a client or host that subscribed at once was refused (fix on the fork's `teleport/handler-before-announce` branch).
 - `teleport host` and `teleport relay` print the address they bound once they are ready (`HOST ADDRESS 127.0.0.1:4433`, `RELAY ADDRESS ...`), so `--listen 127.0.0.1:0` (a free port the server picks itself) is usable from scripts. A host without an identity directory listening on port 0 keeps its privacy state per process.
 - `tools/homebrew-tap.sh` runs on macOS: it uses BSD-compatible `sed` and falls back to `shasum -a 256` where `sha256sum` is missing. Its output is unchanged.
 
