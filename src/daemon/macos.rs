@@ -95,9 +95,18 @@ pub fn default_identity() -> Result<PathBuf> {
     )
 }
 
+/// Why the host cannot start yet: `--password-login` needs this Mac's
+/// Teleport account, which the user sets in the app (or with
+/// `teleport host --identity-dir … --set-password NAME`). An unreadable
+/// database is left for the host to report.
+pub fn needs_setup(identity: &Path) -> Option<&'static str> {
+    matches!(crate::portable_identity::stored_account(identity), Ok(None)).then_some(
+        "this Mac has no Teleport account yet. Set one up in Teleport → Settings → This Mac → Account; the host starts within seconds after that",
+    )
+}
+
 /// `teleport` arguments that start the host with the daemon's options. It
-/// admits the devices of this host's Teleport account
-/// (`teleport host --identity-dir … --set-password NAME`, once).
+/// admits the devices of this host's Teleport account (`needs_setup`).
 pub fn host_arguments(args: &[String], identity: &Path) -> Vec<OsString> {
     let mut command: Vec<OsString> = vec!["host".into()];
     command.extend(args.iter().map(OsString::from));
@@ -166,6 +175,14 @@ const INTERACTION_NOT_ALLOWED: i32 = -60007;
 /// happens when authd cannot read this program, as in ~/Documents,
 /// ~/Downloads or ~/Desktop (privacy protection): run it from elsewhere.
 pub fn client_token() -> Vec<u8> {
+    // One authorization per process: the rights the daemon obtains with it
+    // (after the dialog) stay in it for the rule's timeout, so the
+    // launcher's next change does not ask again at once.
+    static TOKEN: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    TOKEN.get_or_init(new_token).clone()
+}
+
+fn new_token() -> Vec<u8> {
     let mut authorization: Authorization = std::ptr::null();
     let mut external = ExternalForm { bytes: [0; 32] };
     // The reference must outlive the daemon's use of its external form, so
@@ -262,6 +279,10 @@ pub enum AdminCommand {
     },
 }
 
+/// What a user who has not set up sharing yet does next.
+pub const SETUP_ADVICE: &str =
+    "Set up an account to share this Mac: open Teleport → Settings → This Mac → Account.";
+
 pub fn admin_command(options: AdminOptions) -> Result<()> {
     let call = match &options.command {
         AdminCommand::Service { action } => super::service_call(action),
@@ -273,6 +294,9 @@ pub fn admin_command(options: AdminOptions) -> Result<()> {
         .context("the Teleport host service is not installed (sudo teleport daemon install)")?;
     let reply = super::call(&daemon, &call)?;
     println!("{}", serde_json::to_string_pretty(&reply.state)?);
+    if reply.state.as_ref().is_some_and(|state| state.needs_setup) {
+        eprintln!("{SETUP_ADVICE}");
+    }
     Ok(())
 }
 
@@ -581,14 +605,55 @@ fn install(user: Option<String>, dry_run: bool) -> Result<()> {
         println!("The agent starts when {user} next logs in to the desktop.");
     }
     println!(
-        "Next, as {user}:\n  \
-         teleport host --identity-dir \"$HOME/Library/Application Support/Teleport/host\" --set-password NAME\n    \
-         (once: this Mac's Teleport account; stop it with Ctrl-C afterwards)\n  \
-         teleport host-admin config listen 0.0.0.0:4443    (it starts at 127.0.0.1:4443)\n  \
-         teleport host-admin service status\n\
+        "Next, as {user}: open Teleport → Settings → This Mac. Create this Mac's \
+         Teleport account and choose who may connect (it starts with this Mac only).\n\
          macOS asks once to let Teleport record the screen (System Settings → Privacy & Security)."
     );
     Ok(())
+}
+
+/// The command that installs the service for `user` with `executable`, run
+/// as root (the launcher has macOS ask for an administrator's password).
+/// Both go in as arguments: nothing is parsed by a shell.
+fn install_script(executable: &str, user: &str) -> Vec<String> {
+    [
+        "-e",
+        "on run argv",
+        "-e",
+        "do shell script (quoted form of item 1 of argv) & \" daemon install --user \" & (quoted form of item 2 of argv) with prompt \"Teleport wants to install its sharing service.\" with administrator privileges",
+        "-e",
+        "end run",
+        executable,
+        user,
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+/// Install the service from the app: `teleport daemon install --user ME`
+/// as root, after macOS's administrator dialog. Blocks until it is done.
+pub fn install_from_app() -> Result<()> {
+    let executable = std::fs::canonicalize(crate::self_exe()?)?;
+    let executable = executable
+        .to_str()
+        .context("the program's path is not UTF-8")?
+        .to_owned();
+    ensure!(
+        !executable.starts_with("/Users/"),
+        "Teleport runs from {executable}, inside a home folder, where the service cannot run it. Move Teleport.app to /Applications and open it from there."
+    );
+    let user = super::username(unsafe { libc::getuid() }).context("who is this?")?;
+    let output = Command::new("/usr/bin/osascript")
+        .args(install_script(&executable, &user))
+        .output()
+        .context("run osascript")?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let error = String::from_utf8_lossy(&output.stderr);
+    // -128: the user clicked Cancel.
+    ensure!(!error.contains("-128"), "Cancelled. Nothing was installed.");
+    bail!("The install failed: {}", error.trim())
 }
 
 fn uninstall(dry_run: bool) -> Result<()> {
@@ -675,6 +740,33 @@ mod tests {
         let agent = agent_plist("/Applications/Teleport.app/Contents/MacOS/teleport");
         assert!(agent.contains("<string>agent</string><string>--user-log</string>"));
         assert!(agent.contains("<key>LimitLoadToSessionType</key><string>Aqua</string>"));
+    }
+
+    #[test]
+    fn the_app_installs_with_arguments_not_a_shell_line() {
+        let script = install_script("/Applications/Tele'port.app/Contents/MacOS/teleport", "e j");
+        // The paths stay separate arguments; the script quotes them itself.
+        assert_eq!(
+            script[6],
+            "/Applications/Tele'port.app/Contents/MacOS/teleport"
+        );
+        assert_eq!(script[7], "e j");
+        assert!(script[3].contains("quoted form of item 1 of argv"));
+        assert!(script[3].contains("quoted form of item 2 of argv"));
+        assert!(script[3].ends_with("with administrator privileges"));
+    }
+
+    #[test]
+    fn a_host_without_an_account_waits_for_setup() {
+        let root = tempfile::tempdir().unwrap();
+        let identity = root.path().join("host");
+        assert!(needs_setup(&identity).is_some());
+        crate::portable_identity::save_account(&identity, "studio", "a strong passphrase here")
+            .unwrap();
+        assert!(needs_setup(&identity).is_none());
+        // A database the host cannot read is the host's to report.
+        std::fs::write(identity.join("access.json"), b"not json").unwrap();
+        assert!(needs_setup(&identity).is_none());
     }
 
     #[test]

@@ -142,6 +142,12 @@ pub fn host_arguments(args: &[String], identity: &Path) -> Vec<OsString> {
     command
 }
 
+/// Why the host cannot start yet, if it cannot. The Linux host needs no
+/// setup: it starts with its pairing code and adds the account later.
+pub fn needs_setup(_identity: &Path) -> Option<&'static str> {
+    None
+}
+
 /// Whether this user runs a session host of their own, reachable without
 /// the daemon (the user unit of installs older than the daemon).
 pub fn own_host() -> bool {

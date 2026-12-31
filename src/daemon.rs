@@ -18,7 +18,10 @@ mod platform;
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 #[cfg(target_os = "macos")]
-pub use platform::{AdminOptions, ServiceCommand, admin_command, service_command};
+pub use platform::{
+    AdminOptions, ServiceCommand, admin_command, default_identity, install_from_app,
+    service_command,
+};
 use platform::{KEYS, Request};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -156,6 +159,10 @@ pub struct State {
     pub user: Option<String>,
     /// Whether that session's host process is running.
     pub host_running: bool,
+    /// The host waits for this computer to be set up (macOS: no Teleport
+    /// account yet) and is not started until it is.
+    #[serde(default)]
+    pub needs_setup: bool,
     /// Whether local changes to settings are allowed at all.
     pub local_overrides: bool,
     pub settings: Vec<Setting>,
@@ -402,6 +409,9 @@ enum ToAgent {
 enum FromAgent {
     Host {
         running: bool,
+        /// Not started: this computer is not set up yet.
+        #[serde(default)]
+        needs_setup: bool,
     },
     Admin {
         id: u64,
@@ -419,6 +429,7 @@ struct AgentLink {
     generation: u64,
     sender: mpsc::Sender<Zeroizing<Vec<u8>>>,
     running: bool,
+    needs_setup: bool,
     waiting: HashMap<u64, oneshot::Sender<Result<Value, String>>>,
 }
 
@@ -435,6 +446,7 @@ impl Daemon {
             accepting: self.config.local.accepting,
             user: self.agent.as_ref().map(|a| a.user.clone()),
             host_running: self.agent.as_ref().is_some_and(|a| a.running),
+            needs_setup: self.agent.as_ref().is_some_and(|a| a.needs_setup),
             local_overrides: self.config.local_overrides(),
             settings: self.config.settings(),
         }
@@ -715,6 +727,7 @@ async fn agent_link(daemon: Arc<Mutex<Daemon>>, stream: UnixStream) -> Result<()
             generation,
             sender,
             running: false,
+            needs_setup: false,
             waiting: HashMap::new(),
         });
     }
@@ -729,12 +742,16 @@ async fn agent_link(daemon: Arc<Mutex<Daemon>>, stream: UnixStream) -> Result<()
         loop {
             let frame = read_frame(&mut reader).await?;
             match serde_json::from_slice(&frame)? {
-                FromAgent::Host { running } => {
+                FromAgent::Host {
+                    running,
+                    needs_setup,
+                } => {
                     let mut daemon = daemon.lock().await;
                     if let Some(agent) =
                         daemon.agent.as_mut().filter(|a| a.generation == generation)
                     {
                         agent.running = running;
+                        agent.needs_setup = needs_setup;
                     }
                 }
                 FromAgent::Admin {
@@ -845,13 +862,23 @@ pub async fn run(options: Options) -> Result<()> {
 
 // ------------------------------------------------------------------- agent
 
+/// How often a host that waits for setup checks again. The check reads one
+/// small file; nothing is logged until the answer changes.
+const SETUP_CHECK: Duration = Duration::from_secs(5);
+/// When a host that exited, or failed to start, is started again.
+const RESTART: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
 struct Host {
     child: Option<tokio::process::Child>,
     args: Vec<String>,
     accepting: bool,
-    /// When a crashed host may be started again.
+    /// When a crashed host may be started again, or a waiting one checked.
     retry: Option<tokio::time::Instant>,
+    /// Not started: this computer is not set up yet (`platform::needs_setup`).
+    needs_setup: bool,
 }
+
 impl Host {
     async fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
@@ -877,6 +904,39 @@ impl Host {
         self.retry = None;
         Ok(())
     }
+    /// Start the host, unless this computer is not set up for it yet: then
+    /// say so once and check again every `SETUP_CHECK`. The daemon learns
+    /// either from the next report.
+    fn launch(&mut self, identity: &Path, now: tokio::time::Instant) {
+        if let Some(hint) = platform::needs_setup(identity) {
+            if !self.needs_setup {
+                tracing::warn!("not starting the host: {hint}");
+                self.needs_setup = true;
+            }
+            self.retry = Some(now + SETUP_CHECK);
+            return;
+        }
+        if std::mem::take(&mut self.needs_setup) {
+            tracing::info!("this computer is set up now; starting the host");
+        }
+        if let Err(error) = self.start(identity) {
+            tracing::error!("{error:#}");
+            self.retry = Some(now + RESTART);
+        }
+    }
+    /// The host exited at `now`: when to start it again.
+    fn exited(&mut self, now: tokio::time::Instant) {
+        self.child = None;
+        if self.accepting {
+            self.retry = Some(now + RESTART);
+        }
+    }
+    fn report(&self) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&FromAgent::Host {
+            running: self.child.is_some(),
+            needs_setup: self.needs_setup,
+        })?)
+    }
 }
 
 /// `teleport agent`: runs in the desktop session and keeps the host running
@@ -901,12 +961,7 @@ pub async fn agent(options: AgentOptions) -> Result<()> {
         None => platform::default_identity()?,
     };
     let socket = options.runtime_dir.join("agent.sock");
-    let mut host = Host {
-        child: None,
-        args: Vec::new(),
-        accepting: false,
-        retry: None,
-    };
+    let mut host = Host::default();
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
         let link = async {
@@ -940,8 +995,7 @@ pub async fn agent(options: AgentOptions) -> Result<()> {
 async fn serve_daemon(stream: UnixStream, identity: &Path, host: &mut Host) -> Result<()> {
     let (mut reader, mut writer) = stream.into_split();
     let (sender, mut outgoing) = mpsc::channel::<Vec<u8>>(16);
-    let report = |running: bool| serde_json::to_vec(&FromAgent::Host { running });
-    sender.send(report(host.child.is_some())?).await.ok();
+    sender.send(host.report()?).await.ok();
     loop {
         let exited = async {
             match host.child.as_mut() {
@@ -967,14 +1021,14 @@ async fn serve_daemon(stream: UnixStream, identity: &Path, host: &mut Host) -> R
                         if !accepting || restart {
                             host.stop().await;
                         }
-                        if accepting
-                            && host.child.is_none()
-                            && let Err(error) = host.start(identity)
-                        {
-                            tracing::error!("{error:#}");
-                            host.retry = Some(tokio::time::Instant::now() + Duration::from_secs(10));
+                        if !accepting {
+                            host.needs_setup = false;
+                            host.retry = None;
                         }
-                        sender.send(report(host.child.is_some())?).await.ok();
+                        if accepting && host.child.is_none() {
+                            host.launch(identity, tokio::time::Instant::now());
+                        }
+                        sender.send(host.report()?).await.ok();
                     }
                     ToAgent::Admin { id, mut request } => {
                         let directory = identity.to_owned();
@@ -1007,20 +1061,18 @@ async fn serve_daemon(stream: UnixStream, identity: &Path, host: &mut Host) -> R
             }
             status = exited => {
                 tracing::warn!("the host exited: {status:?}");
-                host.child = None;
-                if host.accepting {
-                    host.retry = Some(tokio::time::Instant::now() + Duration::from_secs(10));
-                }
-                sender.send(report(false)?).await.ok();
+                host.exited(tokio::time::Instant::now());
+                sender.send(host.report()?).await.ok();
             }
             _ = retry => {
                 host.retry = None;
                 if host.accepting && host.child.is_none() {
-                    if let Err(error) = host.start(identity) {
-                        tracing::error!("{error:#}");
-                        host.retry = Some(tokio::time::Instant::now() + Duration::from_secs(10));
+                    let waiting = host.needs_setup;
+                    host.launch(identity, tokio::time::Instant::now());
+                    // Still waiting for setup: nothing new to report.
+                    if !(waiting && host.needs_setup) {
+                        sender.send(host.report()?).await.ok();
                     }
-                    sender.send(report(host.child.is_some())?).await.ok();
                 }
             }
         }
@@ -1122,6 +1174,97 @@ pub fn call_value(directory: &Path, call: &impl Serialize) -> Result<Reply> {
         anyhow::bail!("{error}");
     }
     Ok(reply)
+}
+
+#[cfg(test)]
+mod agent_tests {
+    use super::*;
+    use tokio::time::Instant;
+
+    #[test]
+    fn an_exited_host_is_started_again_while_accepting() {
+        let now = Instant::now();
+        let mut host = Host {
+            accepting: true,
+            ..Host::default()
+        };
+        host.exited(now);
+        assert_eq!(host.retry, Some(now + RESTART));
+        host.accepting = false;
+        host.retry = None;
+        host.exited(now);
+        assert_eq!(host.retry, None);
+    }
+
+    /// The Mac host without an account is not started (it would exit at
+    /// once, again and again): the agent reports "needs setup", checks
+    /// again later, and the daemon's state says so.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_host_waiting_for_setup_is_not_started() {
+        let root = tempfile::tempdir().unwrap();
+        let identity = root.path().join("host");
+        let now = Instant::now();
+        let mut host = Host {
+            accepting: true,
+            ..Host::default()
+        };
+        host.launch(&identity, now);
+        assert!(host.child.is_none() && host.needs_setup);
+        assert_eq!(host.retry, Some(now + SETUP_CHECK));
+        let report: FromAgent = serde_json::from_slice(&host.report().unwrap()).unwrap();
+        assert!(matches!(
+            report,
+            FromAgent::Host {
+                running: false,
+                needs_setup: true
+            }
+        ));
+        // Still no account: the same state, the next check scheduled.
+        let next = now + SETUP_CHECK;
+        host.launch(&identity, next);
+        assert!(host.child.is_none() && host.needs_setup);
+        assert_eq!(host.retry, Some(next + SETUP_CHECK));
+    }
+
+    #[test]
+    fn the_daemon_shows_a_host_waiting_for_setup() {
+        let (sender, _receiver) = mpsc::channel(1);
+        let mut daemon = Daemon {
+            private: true,
+            local_path: PathBuf::new(),
+            config: Config {
+                system: SystemConfig::default(),
+                local: Local::default(),
+            },
+            agent: Some(AgentLink {
+                uid: 501,
+                user: "ej".into(),
+                generation: 1,
+                sender,
+                running: false,
+                needs_setup: true,
+                waiting: HashMap::new(),
+            }),
+            next: 0,
+        };
+        let state = daemon.state();
+        assert!(state.needs_setup && !state.host_running);
+        // Older agents and daemons leave it out: not waiting.
+        let old: FromAgent = serde_json::from_str(r#"{"Host":{"running":true}}"#).unwrap();
+        assert!(matches!(
+            old,
+            FromAgent::Host {
+                running: true,
+                needs_setup: false
+            }
+        ));
+        let mut json = serde_json::to_value(&state).unwrap();
+        json.as_object_mut().unwrap().remove("needs_setup");
+        assert!(!serde_json::from_value::<State>(json).unwrap().needs_setup);
+        daemon.agent = None;
+        assert!(!daemon.state().needs_setup);
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
