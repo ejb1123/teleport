@@ -16,6 +16,13 @@ use std::{
     sync::mpsc,
 };
 
+/// How long any one wait on a process's output may take before the test
+/// fails with what the process printed. Not synchronisation (every wait
+/// returns the moment its line arrives); a failure bound, so a line that
+/// never comes fails the test with its output instead of hanging until the
+/// CI job's own timeout kills it without any.
+pub const WATCHDOG: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// The listen address that makes a host or relay pick a free port.
 pub const ANY_PORT: &str = "127.0.0.1:0";
 
@@ -50,8 +57,9 @@ impl Output {
     /// Wait for the first line (not yet waited past) that `matches`, and
     /// return it; `None` once the process has closed its stdout without one.
     pub fn wait_for(&mut self, mut matches: impl FnMut(&str) -> bool) -> Option<String> {
+        let deadline = std::time::Instant::now() + WATCHDOG;
         loop {
-            let line = self.lines.recv().ok()?;
+            let line = self.next(deadline)?;
             self.seen.push(line.clone());
             if matches(&line) {
                 return Some(line);
@@ -83,8 +91,9 @@ impl Output {
                 .collect::<Vec<_>>()
         };
         self.seen.extend(self.lines.try_iter());
+        let deadline = std::time::Instant::now() + WATCHDOG;
         while !missing(&self.seen).is_empty() {
-            match self.lines.recv() {
+            match self.next(deadline).ok_or(()) {
                 Ok(line) => self.seen.push(line),
                 Err(_) => {
                     let missing = missing(&self.seen);
@@ -94,6 +103,23 @@ impl Output {
             }
         }
         self.text()
+    }
+
+    /// The next line; `None` once the process closed its stdout. Fails the
+    /// test (with the output) past `deadline` (one [`WATCHDOG`] per wait).
+    fn next(&mut self, deadline: std::time::Instant) -> Option<String> {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match self.lines.recv_timeout(left) {
+            Ok(line) => Some(line),
+            Err(mpsc::RecvTimeoutError::Disconnected) => None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let text = self.text();
+                panic!(
+                    "{}: the awaited output did not come within {WATCHDOG:?} (watchdog):\n{text}",
+                    self.name
+                )
+            }
+        }
     }
 
     /// Everything received so far.
@@ -106,7 +132,10 @@ impl Output {
 
     /// Everything, waiting for the process to close its stdout (exit).
     pub fn finish(&mut self) -> String {
-        self.seen.extend(self.lines.iter());
+        let deadline = std::time::Instant::now() + WATCHDOG;
+        while let Some(line) = self.next(deadline) {
+            self.seen.push(line);
+        }
         self.text()
     }
 }
