@@ -1121,7 +1121,7 @@ pub async fn start_with_system(
                 tokio::spawn(async move {
                     tokio::select! {
                         () = admin.hub.wait_change(generation) => (),
-                        _ = stream.readable() => return,
+                        () = crate::daemon::peer_closed(&stream) => return,
                     }
                     let result = admin.request(Request::Status).await;
                     let _ =

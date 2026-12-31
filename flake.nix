@@ -216,7 +216,12 @@
               postBuild = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
                 $CC -O2 -Wall -Wextra -Werror packaging/pam/teleport-pam.c -o teleport-pam -lpam
               '';
-              preCheck = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+              # The UI font the wrapper sets, for the unit tests that draw
+              # text (the sandbox has no fonts of its own).
+              preCheck = ''
+                export TELEPORT_FONT=${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf
+              ''
+              + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
                 $CC -O2 -Wall -Wextra -Werror packaging/pam/test-teleport-pam.c -o test-teleport-pam
                 ./test-teleport-pam
               '';
