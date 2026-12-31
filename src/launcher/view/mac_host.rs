@@ -8,19 +8,13 @@ use super::*;
 use crate::daemon::{Call, State};
 use crate::portable_identity::{self, Saved};
 use anyhow::{Context, ensure};
-use std::{
-    path::Path,
-    sync::mpsc,
-    time::{Duration, Instant},
-};
+use std::{path::Path, sync::mpsc};
 
 const DANGER: Color32 = Color32::from_rgb(200, 48, 48);
 const GREEN: Color32 = Color32::from_rgb(32, 177, 112);
 const AMBER: Color32 = Color32::from_rgb(222, 160, 40);
 /// The port the host listens on unless told otherwise.
 const PORT: u16 = 4443;
-/// A confirmation click must follow within this.
-const CONFIRM: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(in crate::launcher) enum MacSection {
@@ -81,7 +75,6 @@ pub(in crate::launcher) fn account_values(
 }
 
 enum Job {
-    Refresh,
     Account {
         username: String,
         password: Zeroizing<String>,
@@ -94,106 +87,147 @@ enum Job {
     Install,
 }
 
-/// What a job found out, and what to say about it.
-struct Outcome {
-    installed: bool,
-    state: Option<State>,
-    account: Result<Option<String>, String>,
-    fingerprint: Option<String>,
-    result: Result<Option<String>, String>,
-    saved_account: bool,
+/// What the launcher learns, from a finished job or a watch.
+enum Event {
+    /// The sharing service: installed, and its state when it answers.
+    Daemon {
+        installed: bool,
+        state: Option<State>,
+    },
+    /// This Mac's account and fingerprint.
+    Account {
+        account: Result<Option<String>, String>,
+        fingerprint: Option<String>,
+    },
+    /// A job finished: what to say, and whether it saved the account.
+    Done {
+        result: Result<String, String>,
+        saved_account: bool,
+    },
 }
 
-/// What this Mac's sharing looks like right now (local files and the
-/// daemon's state; no password asked).
-fn look(
-    identity: &Path,
-) -> (
-    bool,
-    Option<State>,
-    Result<Option<String>, String>,
-    Option<String>,
-) {
-    let daemon = crate::daemon::directory();
-    let state = daemon
-        .as_deref()
-        .and_then(|directory| crate::daemon::call(directory, &Call::State).ok())
-        .and_then(|reply| reply.state);
-    (
-        daemon.is_some(),
-        state,
-        portable_identity::stored_account(identity).map_err(|e| format!("{e:#}")),
-        portable_identity::fingerprint(identity).ok().flatten(),
-    )
+fn account_event(identity: &Path) -> Event {
+    Event::Account {
+        account: portable_identity::stored_account(identity).map_err(|e| format!("{e:#}")),
+        fingerprint: portable_identity::fingerprint(identity).ok().flatten(),
+    }
 }
 
-/// Save the account. The running host holds its database, so it is
-/// stopped through the daemon for the change and started again after it.
+/// Follow the sharing service: its state as it changes (the daemon answers
+/// `wait_change` when it does), or, while it is not there, its directory
+/// (installed, restarted). Runs for the launcher's life.
+fn follow_daemon(send: impl Fn(Event) -> bool) {
+    loop {
+        // Armed before the look, so nothing after it is missed.
+        let watch = crate::daemon::PathWatch::new(&crate::daemon::runtime_dir()).ok();
+        let directory = crate::daemon::directory();
+        let mut state = directory
+            .as_deref()
+            .and_then(|directory| crate::daemon::call(directory, &Call::State).ok())
+            .and_then(|reply| reply.state);
+        loop {
+            if !send(Event::Daemon {
+                installed: directory.is_some(),
+                state: state.clone(),
+            }) {
+                return;
+            }
+            let (Some(directory), Some(now)) = (&directory, &state) else {
+                break;
+            };
+            state = crate::daemon::wait_change(directory, now.generation)
+                .ok()
+                .and_then(|reply| reply.state);
+            if state.is_none() {
+                break;
+            }
+        }
+        if watch.is_none_or(|mut watch| watch.wait().is_err()) {
+            return;
+        }
+    }
+}
+
+/// Follow this Mac's account: the identity directory's changes (the app,
+/// or `teleport host --set-password` in Terminal).
+fn follow_account(identity: &Path, send: impl Fn(Event) -> bool) {
+    loop {
+        let watch = crate::daemon::PathWatch::new(identity).ok();
+        if !send(account_event(identity)) {
+            return;
+        }
+        if watch.is_none_or(|mut watch| watch.wait().is_err()) {
+            return;
+        }
+    }
+}
+
+const BUSY: &str = "Another Teleport host is using this Mac's account. Quit it, then try again.";
+
+/// Save the account. The running host holds its database, so sharing is
+/// stopped through the daemon for the change, and started again after it.
+/// The daemon's state says when the host has exited (and so let go of the
+/// database): the agent reports it after the exit.
 fn save_account(identity: &Path, username: &str, password: &str) -> anyhow::Result<String> {
+    let directory = crate::daemon::directory();
     if portable_identity::save_account(identity, username, password)? == Saved::Saved {
+        // Tell the agent at once (it also sees the directory change).
+        if let Some(directory) = &directory {
+            let _ = crate::daemon::call(directory, &Call::AccountReady);
+        }
         return Ok("Account saved.".into());
     }
-    let directory = crate::daemon::directory()
-        .context("Another Teleport host is using this Mac's account. Quit it, then try again.")?;
-    let accepting = crate::daemon::call(&directory, &Call::State)?
+    let directory = directory.context(BUSY)?;
+    let state = crate::daemon::call(&directory, &Call::State)?
         .state
-        .is_some_and(|state| state.accepting);
-    ensure!(
-        accepting,
-        "Another Teleport host is using this Mac's account. Quit it, then try again."
-    );
-    crate::daemon::call(&directory, &Call::SetAccepting(false))?;
-    // The host ends its sessions first; the agent gives it 10 seconds.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let saved = loop {
-        match portable_identity::save_account(identity, username, password) {
-            Ok(Saved::Busy) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(250));
-            }
-            other => break other,
+        .context("no answer from the sharing service")?;
+    ensure!(state.accepting && state.host_running, BUSY);
+    let stopped = (|| {
+        let mut state = crate::daemon::call(&directory, &Call::SetAccepting(false))?
+            .state
+            .context("no answer from the sharing service")?;
+        while state.host_running {
+            state = crate::daemon::wait_change(&directory, state.generation)?
+                .state
+                .context("no answer from the sharing service")?;
         }
-    };
+        anyhow::Ok(())
+    })();
+    let saved =
+        stopped.and_then(|()| portable_identity::save_account(identity, username, password));
     let restarted = crate::daemon::call(&directory, &Call::SetAccepting(true));
-    ensure!(
-        saved? == Saved::Saved,
-        "Sharing did not stop in time. Nothing was changed."
-    );
+    ensure!(saved? == Saved::Saved, "{BUSY} Nothing was changed.");
     restarted.context("Account saved, but sharing did not start again. Click Start.")?;
     Ok("Account saved. Sharing restarted with it.".into())
 }
 
-fn run(identity: &Path, job: Job) -> Outcome {
+fn run(identity: &Path, job: Job) -> Event {
     let mut saved_account = false;
     let result = match job {
-        Job::Refresh => Ok(None),
         Job::Account { username, password } => {
             let result = save_account(identity, &username, &password);
             saved_account = result.is_ok();
-            result.map(Some)
+            result
         }
         Job::Setting { key, value } => crate::daemon::directory()
             .context("The sharing service is not installed.")
             .and_then(|directory| crate::daemon::call(&directory, &Call::SetConfig { key, value }))
-            .map(|_| Some("Saved. Sharing restarts with the new setting.".into())),
+            .map(|_| "Saved. Sharing restarts with the new setting.".into()),
         Job::Service(on) => crate::daemon::directory()
             .context("The sharing service is not installed.")
             .and_then(|directory| crate::daemon::call(&directory, &Call::SetAccepting(on)))
             .map(|_| {
-                Some(if on {
+                if on {
                     "Sharing is on.".into()
                 } else {
                     "Sharing is off.".into()
-                })
+                }
             }),
-        Job::Install => crate::daemon::install_from_app()
-            .map(|()| Some("The sharing service is installed.".into())),
+        Job::Install => {
+            crate::daemon::install_from_app().map(|()| "The sharing service is installed.".into())
+        }
     };
-    let (installed, state, account, fingerprint) = look(identity);
-    Outcome {
-        installed,
-        state,
-        account,
-        fingerprint,
+    Event::Done {
         result: result.map_err(|e| format!("{e:#}")),
         saved_account,
     }
@@ -212,17 +246,19 @@ pub(in crate::launcher) struct MacHost {
     /// Username, passphrase, confirmation.
     values: Zeroizing<[String; 3]>,
     account_edited: bool,
-    /// The button waiting for a second click, and since when.
-    confirm: Option<(&'static str, Instant)>,
+    /// The button waiting for a second click. It waits until that click,
+    /// another button, or leaving the section.
+    confirm: Option<&'static str>,
     message: String,
-    pending: Option<mpsc::Receiver<Outcome>>,
-    last_refresh: Option<Instant>,
+    /// What the watches and jobs report.
+    events: Option<(mpsc::Sender<Event>, mpsc::Receiver<Event>)>,
+    /// A job runs.
+    pending: bool,
     /// The section to show next (after saving the account).
     go_to: Option<MacSection>,
     edits: std::collections::BTreeMap<String, String>,
     /// The home screen's reminder was put away.
     dismissed: bool,
-    last_home_check: Option<Instant>,
 }
 
 impl MacHost {
@@ -245,14 +281,12 @@ impl MacHost {
             account_edited: false,
             confirm: None,
             message: String::new(),
-            pending: None,
-            last_refresh: None,
+            events: None,
+            pending: false,
             go_to: None,
             edits: Default::default(),
-            last_home_check: None,
         };
         host.dismissed = host.dismissed_file().is_some_and(|file| file.exists());
-        host.check_home();
         host
     }
 
@@ -262,7 +296,8 @@ impl MacHost {
         Some(identity.parent()?.join("setup-reminder-dismissed"))
     }
 
-    /// Forget typed passphrases (leaving the page or the window).
+    /// Forget typed passphrases and a pending confirmation (leaving the
+    /// page or the window).
     pub(in crate::launcher) fn clear_secrets(&mut self) {
         self.values[1].zeroize();
         self.values[2].zeroize();
@@ -287,92 +322,92 @@ impl MacHost {
         }
     }
 
-    /// The home screen's quick look: two file checks, at most every few
-    /// seconds.
-    pub(in crate::launcher) fn check_home(&mut self) {
-        if !self.probe
-            || self
-                .last_home_check
-                .is_some_and(|when| when.elapsed() < Duration::from_secs(5))
+    /// Start following the service and the account (once), and take what
+    /// they and finished jobs reported. Each report repaints the window.
+    pub(in crate::launcher) fn update(&mut self, ctx: &egui::Context) {
+        if self.events.is_none()
+            && self.probe
+            && let Ok(identity) = self.identity.clone()
         {
-            return;
+            let (sender, receiver) = mpsc::channel();
+            let send = |sender: mpsc::Sender<Event>, ctx: egui::Context| {
+                move |event| {
+                    let sent = sender.send(event).is_ok();
+                    ctx.request_repaint();
+                    sent
+                }
+            };
+            let daemon = send(sender.clone(), ctx.clone());
+            std::thread::spawn(move || follow_daemon(daemon));
+            let account = send(sender.clone(), ctx.clone());
+            std::thread::spawn(move || follow_account(&identity, account));
+            self.events = Some((sender, receiver));
         }
-        self.last_home_check = Some(Instant::now());
-        self.installed = crate::daemon::directory().is_some();
-        if let Ok(identity) = &self.identity {
-            self.account =
-                portable_identity::stored_account(identity).map_err(|e| format!("{e:#}"));
+        let mut events = Vec::new();
+        if let Some((_, receiver)) = &self.events {
+            events.extend(receiver.try_iter());
+        }
+        for event in events {
+            self.apply(event);
         }
     }
 
-    fn start(&mut self, job: Job) {
-        let Ok(identity) = self.identity.clone() else {
-            return;
-        };
-        if !self.probe {
-            return;
-        }
-        let (sender, receiver) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = sender.send(run(&identity, job));
-        });
-        self.pending = Some(receiver);
-        self.last_refresh = Some(Instant::now());
-    }
-
-    /// Collect a finished job; refresh every two seconds while shown.
-    fn poll(&mut self) {
-        if self
-            .confirm
-            .is_some_and(|(_, when)| when.elapsed() > CONFIRM)
-        {
-            self.confirm = None;
-            self.message = "Confirmation expired; no change made.".into();
-        }
-        if let Some(receiver) = &self.pending
-            && let Ok(outcome) = receiver.try_recv()
-        {
-            self.pending = None;
-            self.installed = outcome.installed;
-            self.state = outcome.state;
-            self.account = outcome.account;
-            self.fingerprint = outcome.fingerprint;
-            match outcome.result {
-                Ok(Some(message)) => self.message = message,
-                Ok(None) => {}
-                Err(error) => self.message = error,
+    fn apply(&mut self, event: Event) {
+        match event {
+            Event::Daemon { installed, state } => {
+                self.installed = installed;
+                self.state = state;
             }
-            if outcome.saved_account {
-                self.account_edited = false;
-                self.go_to = Some(MacSection::Sharing);
-                if self.state.as_ref().is_some_and(|s| s.accepting) {
-                    self.message
-                        .push_str(" Next, choose who can connect. Sharing starts within seconds.");
+            Event::Account {
+                account,
+                fingerprint,
+            } => {
+                self.account = account;
+                self.fingerprint = fingerprint;
+            }
+            Event::Done {
+                result,
+                saved_account,
+            } => {
+                self.pending = false;
+                self.message = result.unwrap_or_else(|error| error);
+                if saved_account {
+                    self.account_edited = false;
+                    self.go_to = Some(MacSection::Sharing);
+                    if self.state.as_ref().is_some_and(|s| s.accepting) {
+                        self.message.push_str(" Next, choose who can connect.");
+                    }
                 }
             }
         }
-        if self.pending.is_none()
-            && self
-                .last_refresh
-                .is_none_or(|when| when.elapsed() >= Duration::from_secs(2))
-        {
-            self.start(Job::Refresh);
-        }
     }
 
-    /// A risky button needs a second click within `CONFIRM`.
+    fn start(&mut self, job: Job, ctx: &egui::Context) {
+        let (Ok(identity), Some((sender, _))) = (self.identity.clone(), &self.events) else {
+            return;
+        };
+        let sender = sender.clone();
+        let ctx = ctx.clone();
+        self.pending = true;
+        std::thread::spawn(move || {
+            let _ = sender.send(run(&identity, job));
+            ctx.request_repaint();
+        });
+    }
+
+    /// A risky button needs a second click.
     fn confirmed(&mut self, button: &'static str, warning: &str) -> bool {
-        if self.confirm.is_some_and(|(b, _)| b == button) {
+        if self.confirm == Some(button) {
             self.confirm = None;
             return true;
         }
-        self.confirm = Some((button, Instant::now()));
+        self.confirm = Some(button);
         self.message = warning.into();
         false
     }
 
-    fn save_account(&mut self) {
-        if self.pending.is_some() {
+    fn save_account(&mut self, ctx: &egui::Context) {
+        if self.pending {
             return;
         }
         let existing = matches!(&self.account, Ok(Some(_)));
@@ -384,44 +419,50 @@ impl MacHost {
         {
             return;
         }
+        self.confirm = None;
         match account_values(&mut self.values) {
             Ok((username, password)) => {
                 self.message = "Saving…".into();
-                self.start(Job::Account { username, password });
+                self.start(Job::Account { username, password }, ctx);
             }
             Err(error) => self.message = format!("{error:#}"),
         }
     }
 
-    fn service(&mut self, on: bool) {
-        if self.pending.is_some()
-            || (!on
-                && !self.confirmed(
-                    "stop",
-                    "Stop sharing and end connected sessions? Click again to confirm.",
-                ))
+    fn service(&mut self, on: bool, ctx: &egui::Context) {
+        if self.pending {
+            return;
+        }
+        if !on
+            && !self.confirmed(
+                "stop",
+                "Stop sharing and end connected sessions? Click again to confirm.",
+            )
         {
             return;
         }
+        self.confirm = None;
         self.message = "Waiting for macOS…".into();
-        self.start(Job::Service(on));
+        self.start(Job::Service(on), ctx);
     }
 
-    fn setting(&mut self, key: String, value: Option<serde_json::Value>) {
-        if self.pending.is_some() {
+    fn setting(&mut self, key: String, value: Option<serde_json::Value>, ctx: &egui::Context) {
+        if self.pending {
             return;
         }
+        self.confirm = None;
         self.edits.remove(&key);
         self.message = "Waiting for macOS…".into();
-        self.start(Job::Setting { key, value });
+        self.start(Job::Setting { key, value }, ctx);
     }
 
-    fn install(&mut self) {
-        if self.pending.is_some() {
+    fn install(&mut self, ctx: &egui::Context) {
+        if self.pending {
             return;
         }
+        self.confirm = None;
         self.message = "Waiting for macOS…".into();
-        self.start(Job::Install);
+        self.start(Job::Install, ctx);
     }
 
     /// The status line: a dot, what is going on, and whether Stop (true)
@@ -437,6 +478,11 @@ impl MacHost {
                 AMBER,
                 "Set up an account to share this Mac".into(),
                 Some(true),
+            ),
+            Some(state) if state.host_failed => (
+                AMBER,
+                "Sharing could not start (see ~/Library/Logs/Teleport/agent.log)".into(),
+                Some(false),
             ),
             Some(state) if state.user.is_none() => (
                 AMBER,
@@ -464,7 +510,7 @@ impl MacHost {
 
 /// A button; red with "Click again to confirm" while it waits for that.
 fn action(ui: &mut Ui, host: &MacHost, id: &'static str, label: &str, primary: bool) -> bool {
-    let confirming = host.confirm.is_some_and(|(b, _)| b == id);
+    let confirming = host.confirm == Some(id);
     let button = if confirming {
         Button::new(RichText::new("Click again to confirm").color(Color32::WHITE)).fill(DANGER)
     } else if primary {
@@ -473,7 +519,7 @@ fn action(ui: &mut Ui, host: &MacHost, id: &'static str, label: &str, primary: b
         Button::new(label)
     };
     ui.add_enabled(
-        host.pending.is_none(),
+        !host.pending,
         button.min_size(vec2(0., 34.)).corner_radius(6),
     )
     .clicked()
@@ -507,7 +553,7 @@ impl Launcher {
     /// Draw one This Mac section in `ui` (the settings content column).
     pub(super) fn mac_section(&mut self, ui: &mut Ui, section: MacSection) {
         let host = &mut self.mac;
-        host.poll();
+        host.update(ui.ctx());
         let width = ui.available_width();
         let mut click = None;
         let (dot, label, toggle) = host.status();
@@ -596,7 +642,7 @@ impl Launcher {
                                 .map(|s| s.value.clone())
                                 .unwrap_or_default();
                             let (now, port) = reach(&listen);
-                            let editable = state.local_overrides && host.pending.is_none();
+                            let editable = state.local_overrides && !host.pending;
                             ui.add_enabled_ui(editable, |ui| {
                                 for (choice, title, detail) in [
                                     (
@@ -673,7 +719,7 @@ impl Launcher {
                             );
                             ui.add_space(8.);
                         }
-                        let editable = state.local_overrides && host.pending.is_none();
+                        let editable = state.local_overrides && !host.pending;
                         if let Some((key, value)) =
                             settings_rows(ui, &state, &mut host.edits, editable, &mut host.message)
                         {
@@ -759,10 +805,10 @@ impl Launcher {
             }
         }
         match click {
-            Some(Click::Account) => host.save_account(),
-            Some(Click::Service(on)) => host.service(on),
-            Some(Click::Setting(key, value)) => host.setting(key, value),
-            Some(Click::Install) => host.install(),
+            Some(Click::Account) => host.save_account(ui.ctx()),
+            Some(Click::Service(on)) => host.service(on, ui.ctx()),
+            Some(Click::Setting(key, value)) => host.setting(key, value, ui.ctx()),
+            Some(Click::Install) => host.install(ui.ctx()),
             Some(Click::Section(section)) => host.go_to = Some(section),
             None => {}
         }
@@ -789,6 +835,8 @@ impl MacHost {
             user: Some("ej".into()),
             host_running: false,
             needs_setup: true,
+            host_failed: false,
+            generation: 0,
             local_overrides: true,
             settings: serde_json::from_value(serde_json::json!([
                 {"key": "listen", "label": "Listen address", "kind": "address", "value": "127.0.0.1:4443", "changed": false},
@@ -859,17 +907,18 @@ mod tests {
 
     #[test]
     fn replacing_the_account_needs_a_second_click() {
+        let ctx = egui::Context::default();
         let mut host = MacHost::sample();
         host.set_account(Some("ej"));
         host.values[0] = "ej".into();
         host.values[1] = "a strong passphrase".into();
         host.values[2] = "a strong passphrase".into();
-        host.save_account();
+        host.save_account(&ctx);
         assert!(host.confirming());
         assert!(host.message().contains("Click again"));
         // Nothing taken yet.
         assert_eq!(host.values[1], "a strong passphrase");
-        host.save_account();
+        host.save_account(&ctx);
         assert!(!host.confirming());
         assert!(host.values[1].is_empty() && host.values[2].is_empty());
         assert_eq!(host.message(), "Saving…");
@@ -878,12 +927,67 @@ mod tests {
         host.values[0] = "ej".into();
         host.values[1] = "a strong passphrase".into();
         host.values[2] = "another passphrase".into();
-        host.save_account();
+        host.save_account(&ctx);
         assert!(!host.confirming());
         assert_eq!(host.message(), "The passphrases do not match.");
         // Leaving the page forgets both.
         host.clear_secrets();
         assert!(host.values[1].is_empty() && host.values[2].is_empty());
+    }
+
+    /// A confirmation waits for the user, however long: it ends with the
+    /// second click, another button, or leaving the section.
+    #[test]
+    fn a_confirmation_waits_for_the_user_not_a_timer() {
+        let ctx = egui::Context::default();
+        let mut host = MacHost::sample();
+        host.service(false, &ctx);
+        assert_eq!(host.confirm, Some("stop"));
+        host.setting("fps".into(), None, &ctx);
+        assert_eq!(host.confirm, None, "another button");
+        host.service(false, &ctx);
+        host.clear_secrets();
+        assert_eq!(host.confirm, None, "left the section");
+        host.service(false, &ctx);
+        host.service(false, &ctx);
+        assert_eq!(host.confirm, None, "confirmed");
+        assert_eq!(host.message(), "Waiting for macOS…");
+    }
+
+    /// What the watches and jobs report replaces what is shown.
+    #[test]
+    fn reports_update_the_view() {
+        let mut host = MacHost::sample();
+        assert!(host.reminder());
+        host.apply(Event::Account {
+            account: Ok(Some("ej".into())),
+            fingerprint: Some("ab".repeat(32)),
+        });
+        assert!(!host.reminder());
+        host.pending = true;
+        host.apply(Event::Done {
+            result: Ok("Account saved.".into()),
+            saved_account: true,
+        });
+        assert!(!host.pending);
+        assert_eq!(host.go_to, Some(MacSection::Sharing));
+        assert_eq!(
+            host.message(),
+            "Account saved. Next, choose who can connect."
+        );
+        host.apply(Event::Daemon {
+            installed: false,
+            state: None,
+        });
+        assert_eq!(host.status().1, "The sharing service is not installed");
+        let mut state = MacHost::sample().state.unwrap();
+        state.host_failed = true;
+        state.needs_setup = false;
+        host.apply(Event::Daemon {
+            installed: true,
+            state: Some(state),
+        });
+        assert_eq!(host.status().2, Some(false), "Start tries again");
     }
 
     #[test]

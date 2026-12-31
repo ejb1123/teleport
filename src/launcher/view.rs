@@ -403,13 +403,6 @@ impl Launcher {
         {
             return true;
         }
-        #[cfg(target_os = "macos")]
-        if self.page == Page::Settings
-            && self.approval.is_none()
-            && matches!(self.section(), Section::Mac(_))
-        {
-            return true;
-        }
         false
     }
     /// The height of the home screen's setup reminder, when it shows.
@@ -594,7 +587,7 @@ impl Launcher {
         }
         line(ui, HEADER, 0.);
         #[cfg(target_os = "macos")]
-        self.mac.check_home();
+        self.mac.update(ui.ctx());
         let top = HEADER + self.banner();
         #[cfg(target_os = "macos")]
         if top > HEADER {

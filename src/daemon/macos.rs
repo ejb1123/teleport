@@ -9,7 +9,6 @@ use std::{
     ffi::{CString, OsString, c_char, c_void},
     path::{Path, PathBuf},
     process::Command,
-    time::{Duration, Instant},
 };
 
 const BASE: &str = "/Library/Application Support/Teleport";
@@ -107,7 +106,7 @@ pub fn default_identity() -> Result<PathBuf> {
 /// database is left for the host to report.
 pub fn needs_setup(identity: &Path) -> Option<&'static str> {
     matches!(crate::portable_identity::stored_account(identity), Ok(None)).then_some(
-        "this Mac has no Teleport account yet. Set one up in Teleport → Settings → This Mac → Account; the host starts within seconds after that",
+        "this Mac has no Teleport account yet. Set one up in Teleport → Settings → This Mac → Account; the host starts once it exists",
     )
 }
 
@@ -378,28 +377,31 @@ impl Steps {
             .output()
             .is_ok_and(|output| output.status.success())
     }
-    /// Load `plist` as `label` in `domain` (`system` or `gui/UID`), replacing
-    /// a loaded copy. `launchctl bootout` returns before launchd has let the
-    /// old job go, and a `bootstrap` in that window fails ("5: Input/output
-    /// error"): installing a second time left the daemon unloaded. So wait
-    /// for the old job to go, and try the bootstrap again for a few seconds.
-    fn load(&self, domain: &str, label: &str, plist: &str) -> Result<()> {
+    /// Load `plist` as `label` in `domain` (`system` or `gui/UID`), or
+    /// restart the loaded copy (`job_plan`). `unchanged`: the file held
+    /// the same job before this install wrote it.
+    fn load(&self, domain: &str, label: &str, plist: &str, unchanged: bool) -> Result<()> {
         let target = format!("{domain}/{label}");
-        self.attempt("launchctl", &["bootout", &target]);
-        let bootstrap = ["bootstrap", domain, plist];
-        if self.dry_run {
-            return self.run("launchctl", &bootstrap);
-        }
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while succeeds("launchctl", &["print", &target]) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        loop {
-            match self.run("launchctl", &bootstrap) {
-                Err(_) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(500));
+        let loaded = succeeds("launchctl", &["print", &target]);
+        match job_plan(loaded, unchanged) {
+            JobPlan::Restart => self.run("launchctl", &["kickstart", "-k", &target]),
+            JobPlan::Load => self.run("launchctl", &["bootstrap", domain, plist]),
+            JobPlan::Replace => {
+                // launchd lets the old job go when its process has exited;
+                // a bootstrap before that fails ("5: Input/output error").
+                // So wait for that exit itself, not for a while.
+                let pid = output("launchctl", &["print", &target])
+                    .ok()
+                    .and_then(|text| job_pid(&text));
+                self.attempt("launchctl", &["bootout", &target]);
+                if let Some(pid) = pid {
+                    if self.dry_run {
+                        println!("# wait for process {pid} to exit");
+                    } else {
+                        wait_exit(pid)?;
+                    }
                 }
-                result => return result,
+                self.run("launchctl", &["bootstrap", domain, plist])
             }
         }
     }
@@ -411,6 +413,279 @@ impl Steps {
         std::fs::write(path, content).with_context(|| format!("write {path}"))?;
         self.run("chown", &["root:wheel", path])?;
         self.run("chmod", &["644", path])
+    }
+}
+
+/// What installing does with one launchd job.
+#[derive(Debug, PartialEq, Eq)]
+enum JobPlan {
+    /// Not loaded: load it.
+    Load,
+    /// Loaded from the same file: restart its process (a new app at the
+    /// same path), without unloading it.
+    Restart,
+    /// Loaded from a different file: unload it, wait for its process to
+    /// exit, load the new one.
+    Replace,
+}
+
+fn job_plan(loaded: bool, unchanged: bool) -> JobPlan {
+    match (loaded, unchanged) {
+        (false, _) => JobPlan::Load,
+        (true, true) => JobPlan::Restart,
+        (true, false) => JobPlan::Replace,
+    }
+}
+
+/// The running process of a job, from `launchctl print`.
+fn job_pid(print: &str) -> Option<i32> {
+    print.lines().find_map(|line| {
+        let value = line.trim().strip_prefix("pid = ")?;
+        value.trim().parse().ok().filter(|pid| *pid > 0)
+    })
+}
+
+fn kqueue() -> Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    let fd = unsafe { libc::kqueue() };
+    ensure!(fd >= 0, "kqueue: {}", std::io::Error::last_os_error());
+    // A new descriptor that nothing else owns.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+fn event(ident: usize, filter: i16, flags: u16, fflags: u32) -> libc::kevent {
+    // A plain C struct; all zero is a valid value.
+    let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+    event.ident = ident;
+    event.filter = filter;
+    event.flags = flags;
+    event.fflags = fflags;
+    event
+}
+
+/// Block until process `pid` has exited (kqueue `NOTE_EXIT`); at once when
+/// there is no such process. No time limit: launchd ends the job it was
+/// told to unload (SIGTERM, then SIGKILL after its exit timeout).
+fn wait_exit(pid: i32) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let queue = kqueue()?;
+    let change = event(
+        pid as usize,
+        libc::EVFILT_PROC,
+        libc::EV_ADD | libc::EV_ONESHOT,
+        libc::NOTE_EXIT,
+    );
+    loop {
+        let mut happened = event(0, 0, 0, 0);
+        // `change` and `happened` outlive the call.
+        let count = unsafe {
+            libc::kevent(
+                queue.as_raw_fd(),
+                &change,
+                1,
+                &mut happened,
+                1,
+                std::ptr::null(),
+            )
+        };
+        if count < 0 {
+            let error = std::io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::ESRCH) => return Ok(()),
+                _ => bail!("wait for process {pid}: {error}"),
+            }
+        }
+        if happened.flags & libc::EV_ERROR != 0 && happened.data != 0 {
+            ensure!(
+                happened.data == libc::ESRCH as isize,
+                "wait for process {pid}: {}",
+                std::io::Error::from_raw_os_error(happened.data as i32)
+            );
+        }
+        return Ok(());
+    }
+}
+
+/// Wakes when a directory's entries change: `target`, or while it does not
+/// exist yet its nearest existing ancestor (kqueue `EVFILT_VNODE`). A
+/// file written in place of another (rename), created or removed in it
+/// counts. Callers look again after each wake: the watch is armed before
+/// that, so no change after the look goes unnoticed.
+pub struct PathWatch {
+    target: PathBuf,
+    queue: std::os::fd::OwnedFd,
+    watched: Option<std::os::fd::OwnedFd>,
+}
+
+struct RawFd(std::os::fd::RawFd);
+impl std::os::fd::AsRawFd for RawFd {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.0
+    }
+}
+
+impl PathWatch {
+    pub fn new(target: &Path) -> Result<Self> {
+        let mut watch = Self {
+            target: target.to_owned(),
+            queue: kqueue()?,
+            watched: None,
+        };
+        watch.arm()?;
+        Ok(watch)
+    }
+
+    fn arm(&mut self) -> Result<()> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+        // Closing the old directory removes its event.
+        self.watched = None;
+        for path in self.target.ancestors() {
+            if path.as_os_str().is_empty() {
+                continue;
+            }
+            let name = CString::new(path.as_os_str().as_bytes())?;
+            let fd = unsafe { libc::open(name.as_ptr(), libc::O_EVTONLY | libc::O_CLOEXEC) };
+            if fd < 0 {
+                continue;
+            }
+            // A new descriptor that nothing else owns.
+            let directory = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+            let change = event(
+                fd as usize,
+                libc::EVFILT_VNODE,
+                libc::EV_ADD | libc::EV_CLEAR,
+                libc::NOTE_WRITE | libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE,
+            );
+            // `change` outlives the call.
+            let status = unsafe {
+                libc::kevent(
+                    self.queue.as_raw_fd(),
+                    &change,
+                    1,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            ensure!(
+                status == 0,
+                "watch {}: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            );
+            self.watched = Some(directory);
+            return Ok(());
+        }
+        bail!("nothing to watch for {}", self.target.display())
+    }
+
+    /// Take every waiting event; block for the first when `block`.
+    fn drain(&self, block: bool) -> Result<usize> {
+        use std::os::fd::AsRawFd;
+        let zero = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let mut taken = 0;
+        loop {
+            let mut happened = [event(0, 0, 0, 0); 8];
+            let timeout = if block && taken == 0 {
+                std::ptr::null()
+            } else {
+                &zero
+            };
+            // The buffer and `zero` outlive the call.
+            let count = unsafe {
+                libc::kevent(
+                    self.queue.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    happened.as_mut_ptr(),
+                    happened.len() as i32,
+                    timeout,
+                )
+            };
+            if count < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(error.into());
+            }
+            if count == 0 {
+                return Ok(taken);
+            }
+            taken += count as usize;
+        }
+    }
+
+    /// Block until something changed (for threads without a runtime).
+    pub fn wait(&mut self) -> Result<()> {
+        self.drain(true)?;
+        self.arm()
+    }
+
+    /// Wait until something changed.
+    pub async fn changed(&mut self) -> Result<()> {
+        use std::os::fd::AsRawFd;
+        let queue = tokio::io::unix::AsyncFd::with_interest(
+            RawFd(self.queue.as_raw_fd()),
+            tokio::io::Interest::READABLE,
+        )?;
+        loop {
+            let mut ready = queue.readable().await?;
+            let taken = self.drain(false)?;
+            ready.clear_ready();
+            if taken > 0 {
+                break;
+            }
+        }
+        drop(queue);
+        self.arm()
+    }
+}
+
+/// After a failed start: when another process (a host started by hand,
+/// such as `teleport host --set-password`) holds the identity's account
+/// database, the end of its hold, so the host can start then.
+pub fn released(identity: &Path) -> Option<tokio::task::JoinHandle<()>> {
+    if !crate::portable_identity::database_busy(identity) {
+        return None;
+    }
+    let identity = identity.to_owned();
+    Some(tokio::task::spawn_blocking(move || {
+        if let Err(error) = crate::portable_identity::wait_database_free(&identity) {
+            tracing::warn!("cannot wait for the account database: {error:#}");
+        }
+    }))
+}
+
+/// The agent's wake-up for `needs_setup`: the identity directory changed.
+pub struct SetupWatch(Option<PathWatch>);
+impl SetupWatch {
+    pub fn new(identity: &Path) -> Self {
+        Self(
+            PathWatch::new(identity)
+                .inspect_err(|error| {
+                    tracing::warn!("cannot watch {}: {error:#}", identity.display())
+                })
+                .ok(),
+        )
+    }
+    /// Never returns when nothing can be watched.
+    pub async fn changed(&mut self) {
+        if let Some(watch) = &mut self.0 {
+            match watch.changed().await {
+                Ok(()) => return,
+                Err(error) => {
+                    tracing::warn!("stopped watching for setup: {error:#}");
+                    self.0 = None;
+                }
+            }
+        }
+        std::future::pending().await
     }
 }
 
@@ -596,13 +871,25 @@ fn install(user: Option<String>, dry_run: bool) -> Result<()> {
     if !Path::new(CONFIG).exists() {
         steps.write(CONFIG, DEFAULT_CONFIG)?;
     }
-    steps.write(DAEMON_PLIST, &daemon_plist(executable))?;
-    steps.write(AGENT_PLIST, &agent_plist(executable))?;
+    let (daemon_job, agent_job) = (daemon_plist(executable), agent_plist(executable));
+    let same = |path: &str, job: &str| std::fs::read_to_string(path).is_ok_and(|old| old == job);
+    let (daemon_same, agent_same) = (
+        same(DAEMON_PLIST, &daemon_job),
+        same(AGENT_PLIST, &agent_job),
+    );
+    if !daemon_same {
+        steps.write(DAEMON_PLIST, &daemon_job)?;
+    }
+    if !agent_same {
+        steps.write(AGENT_PLIST, &agent_job)?;
+    }
     let session = format!("gui/{uid}");
-    steps.load("system", DAEMON_LABEL, DAEMON_PLIST)?;
+    steps.load("system", DAEMON_LABEL, DAEMON_PLIST, daemon_same)?;
     // Without a desktop session (not logged in) the agent starts at login.
     let agent = (dry_run || succeeds("launchctl", &["print", &session]))
-        && steps.load(&session, AGENT_LABEL, AGENT_PLIST).is_ok();
+        && steps
+            .load(&session, AGENT_LABEL, AGENT_PLIST, agent_same)
+            .is_ok();
     if dry_run {
         return Ok(());
     }
@@ -760,6 +1047,90 @@ mod tests {
         assert!(script[3].contains("quoted form of item 1 of argv"));
         assert!(script[3].contains("quoted form of item 2 of argv"));
         assert!(script[3].ends_with("with administrator privileges"));
+    }
+
+    #[test]
+    fn launchd_jobs_are_restarted_or_replaced_not_polled() {
+        assert_eq!(job_plan(false, true), JobPlan::Load);
+        assert_eq!(job_plan(false, false), JobPlan::Load);
+        assert_eq!(job_plan(true, true), JobPlan::Restart);
+        assert_eq!(job_plan(true, false), JobPlan::Replace);
+        let print = "system/dev.teleport.daemon = {\n\tactive count = 1\n\tstate = running\n\tpid = 4242\n\tlast exit code = 0\n}";
+        assert_eq!(job_pid(print), Some(4242));
+        assert_eq!(job_pid("\tstate = not running\n"), None);
+        assert_eq!(job_pid("\tpid = 0\n"), None);
+    }
+
+    /// The installer waits for the old job's process to exit: the exit
+    /// itself wakes it, and a process that is gone already does not wait.
+    #[test]
+    fn waiting_for_a_process_ends_with_its_exit() {
+        use std::io::Write;
+        let mut child = Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let mut input = child.stdin.take().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let result = wait_exit(pid);
+            sender.send(()).unwrap();
+            result
+        });
+        // cat is still running: the waiter has not returned.
+        input.write_all(b"x").unwrap();
+        assert!(receiver.try_recv().is_err());
+        drop(input);
+        // EOF ends cat; its exit (not a reap) wakes the waiter.
+        receiver.recv().unwrap();
+        waiter.join().unwrap().unwrap();
+        child.wait().unwrap();
+        // Reaped: no such process any more.
+        wait_exit(pid).unwrap();
+        // Exited but not reaped yet (a zombie): no wait either.
+        let child = Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id() as i32;
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // Waits for the exit and leaves the process to be reaped below.
+        let status = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(status, 0);
+        wait_exit(pid).unwrap();
+        let mut child = child;
+        child.wait().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_watch_wakes_when_the_directory_appears_and_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let identity = root.path().join("Teleport/host");
+        let mut watch = PathWatch::new(&identity).unwrap();
+        // Not there yet: the nearest ancestor is watched.
+        std::fs::create_dir(root.path().join("Teleport")).unwrap();
+        watch.changed().await.unwrap();
+        std::fs::create_dir(&identity).unwrap();
+        watch.changed().await.unwrap();
+        // Now the directory itself: a file renamed into it wakes it.
+        std::fs::write(root.path().join("access.json.tmp"), b"{}").unwrap();
+        std::fs::rename(
+            root.path().join("access.json.tmp"),
+            identity.join("access.json"),
+        )
+        .unwrap();
+        watch.changed().await.unwrap();
+        // The same for a thread without a runtime.
+        std::fs::write(identity.join("other"), b"").unwrap();
+        tokio::task::spawn_blocking(move || watch.wait())
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[test]

@@ -148,6 +148,22 @@ pub fn needs_setup(_identity: &Path) -> Option<&'static str> {
     None
 }
 
+/// What a failed start waits for besides a change: nothing on Linux.
+pub fn released(_identity: &Path) -> Option<tokio::task::JoinHandle<()>> {
+    None
+}
+
+/// The agent's wake-up for `needs_setup`, which never holds on Linux.
+pub struct SetupWatch;
+impl SetupWatch {
+    pub fn new(_identity: &Path) -> Self {
+        Self
+    }
+    pub async fn changed(&mut self) {
+        std::future::pending().await
+    }
+}
+
 /// Whether this user runs a session host of their own, reachable without
 /// the daemon (the user unit of installs older than the daemon).
 pub fn own_host() -> bool {

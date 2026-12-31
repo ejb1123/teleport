@@ -139,6 +139,9 @@ async fn launch(options: Options, display: impl FnOnce(SocketAddr, &str)) -> Res
     );
     #[cfg(target_os = "macos")]
     tracing::info!(privacy_mode = ?options.privacy_mode, "privacy mode");
+    // Tell the agent that started this host (the macOS host service).
+    #[cfg(target_os = "macos")]
+    crate::daemon::signal_ready();
     while let Some(request) = server.accept().await {
         if !access.authorized(request.path()) {
             let _ = request.close(403).await;

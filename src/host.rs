@@ -734,6 +734,8 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
         None;
     // Connections finishing their handshake or waiting for approval.
     let mut admissions = tokio::task::JoinSet::new();
+    // Accepting connections now: tell the agent that started this host.
+    crate::daemon::signal_ready();
     loop {
         while admissions.try_join_next().is_some() {}
         // A provider relay grants each connection a fixed number of requests:

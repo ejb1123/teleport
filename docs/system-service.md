@@ -173,7 +173,7 @@ this Mac**; **Set up** goes to the same place.
 2. **Account**: choose a username and a passphrase of at least 12
    characters, then **Create account**. It is written to
    `~/Library/Application Support/Teleport/host`, as `--set-password`
-   does, and sharing starts within a few seconds.
+   does, and sharing starts.
 3. **Sharing → Who can connect**: **Only this Mac** (`127.0.0.1:4443`,
    where it starts) or **Other computers on my network** (`0.0.0.0:4443`).
    macOS asks for an administrator's password.
@@ -212,9 +212,21 @@ teleport host-admin service status
 ```
 
 Until the account exists the agent does not start the host: it logs one
-line ("not starting the host: this Mac has no Teleport account yet…"),
-checks again every 5 seconds, and starts the host once the account is
-there. `host-admin service status` shows `"needs_setup": true` meanwhile.
+line ("not starting the host: this Mac has no Teleport account yet…") and
+`host-admin service status` shows `"needs_setup": true`. It watches the
+identity directory (kqueue), and the app tells it through the daemon, so
+the host starts as soon as the account is saved. While the
+`--set-password` command above still runs it holds the account database;
+the agent starts the host when that command ends.
+
+How the agent restarts the host (Linux too): the host tells the agent when
+it accepts connections, over a pipe the agent passes it. A host that
+exits after that is started again at once. A host that exits before it
+(a failed start) is not retried on a timer: it waits until its settings
+change, this computer's setup changes, the identity it needs is released,
+or `host-admin service start` (Settings: **Start**). Meanwhile
+`host-admin service status` shows `"host_failed": true`. In 0.12 and earlier every
+exit was retried after 10 seconds.
 
 macOS asks once to let Teleport record the screen, and for keyboard and
 mouse control (`input`) to let it control the computer (System Settings →
