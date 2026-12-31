@@ -1,0 +1,37 @@
+name: Save the Nix store cache
+description: >
+  Writes every store path of this job that cache.nixos.org does not serve to
+  a fresh binary cache and saves it under the key from .github/actions/nix,
+  then deletes this branch's older caches with the same prefix. Paths no
+  longer used are not carried over, so the cache does not grow.
+inputs:
+  key:
+    description: The key output of .github/actions/nix
+    required: true
+  hit:
+    description: The hit output of .github/actions/nix
+    required: true
+  token:
+    description: Token with actions:write, to delete superseded caches
+    default: ${{ github.token }}
+runs:
+  using: composite
+  steps:
+    - if: inputs.hit != 'true'
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/collect.sh" "$RUNNER_TEMP/nix-cache"'
+    - if: inputs.hit != 'true'
+      uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+      with:
+        path: ${{ runner.temp }}/nix-cache
+        key: ${{ inputs.key }}
+    - if: inputs.hit != 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        KEY: ${{ inputs.key }}
+      run: |
+        prefix=${KEY%-*}-
+        gh cache list --ref "$GITHUB_REF" --key "$prefix" --limit 100 --json id,key \
+          --jq ".[] | select(.key != \"$KEY\") | .id" |
+          while read -r id; do gh cache delete "$id"; done

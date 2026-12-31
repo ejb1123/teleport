@@ -683,6 +683,17 @@ The release workflow's jobs:
 | `macos` | macos-15 (arm64), macos-15-intel (x86_64) | `Teleport-VERSION-ARCH.dmg` and `.zip` (`tools/macos-app.sh --dmg`); the bundled binary's `--version` and doctor without Nix on PATH |
 | `release` | ubuntu-24.04 | `SHA256SUMS`, notes, the GitHub Release; the `homebrew-tap-update` artifact, pushed to the Homebrew tap |
 
+**Build cache.** The flake builds the Cargo dependencies as their own
+derivation with crane (`cargoArtifacts` in `flake.nix`), so a source change
+recompiles only Teleport itself. CI (`.github/workflows/ci.yml`) keeps the
+store paths cache.nixos.org does not serve (those dependencies, the patched
+PipeWire and FFmpeg, vendored crates) in one GitHub Actions cache entry per
+runner OS (`.github/actions/nix`, `.github/actions/nix-cache-save`), saved
+when `flake.nix`, `flake.lock`, `nix/`, `Cargo.toml` or `Cargo.lock` change;
+the branch's older entry is then deleted. The release jobs restore the one
+`main` saved. The Intel macOS build has no such cache, as CI does not run on
+Intel.
+
 `linux-test` covers: .deb on Ubuntu 22.04 and 24.04 and Debian 12 and 13;
 .rpm on Fedora (latest), openSUSE Tumbleweed, Leap 15.6 and Leap 16.0; the
 Arch package on Arch and CachyOS; the AppImage on Ubuntu 22.04 and Fedora;

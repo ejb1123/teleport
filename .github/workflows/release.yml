@@ -60,13 +60,21 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ needs.version.outputs.ref }}
+      # The Nix store cache CI saves on main (.github/actions/nix, inlined:
+      # a rebuilt older tag may predate that action). Restore only: a
+      # cache saved for a tag is visible to that tag alone. For Cachix, see
+      # .github/actions/nix.
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/nix-cache
+          key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/**', 'Cargo.toml', 'Cargo.lock') }}
+          restore-keys: nix-${{ runner.os }}-${{ runner.arch }}-
+      - run: mkdir -p "$RUNNER_TEMP/nix-cache" && du -sh "$RUNNER_TEMP/nix-cache"
       - uses: cachix/install-nix-action@b85815f71a6de0ddee80b8a80a98d43f4bcc66c7 # v31
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
-      - uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
-        # Only a speed-up: a hung cache must not block the build.
-        timeout-minutes: 5
-        continue-on-error: true
+          extra_nix_config: |
+            extra-substituters = file://${{ runner.temp }}/nix-cache?trusted=1&priority=50
       - name: Build AppImage, .deb, .rpm and tarball
         run: |
           nix build --print-build-logs .#appimage .#deb .#rpm .#tarball -o out
@@ -225,13 +233,21 @@ jobs:
           ref: ${{ needs.version.outputs.ref }}
           # CFBundleVersion is the commit count.
           fetch-depth: 0
+      # The Nix store cache CI saves on main (.github/actions/nix, inlined:
+      # a rebuilt older tag may predate that action). Restore only: a
+      # cache saved for a tag is visible to that tag alone. For Cachix, see
+      # .github/actions/nix.
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/nix-cache
+          key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/**', 'Cargo.toml', 'Cargo.lock') }}
+          restore-keys: nix-${{ runner.os }}-${{ runner.arch }}-
+      - run: mkdir -p "$RUNNER_TEMP/nix-cache" && du -sh "$RUNNER_TEMP/nix-cache"
       - uses: cachix/install-nix-action@b85815f71a6de0ddee80b8a80a98d43f4bcc66c7 # v31
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
-      - uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
-        # Only a speed-up: a hung cache must not block the build.
-        timeout-minutes: 5
-        continue-on-error: true
+          extra_nix_config: |
+            extra-substituters = file://${{ runner.temp }}/nix-cache?trusted=1&priority=50
       - run: nix build --print-build-logs
       - name: Import the Developer ID certificate
         if: env.SIGN == 'true'

@@ -3,9 +3,17 @@
 
   # 26.05 retains Intel macOS support, which newer nixpkgs has dropped.
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+  # Builds the Cargo dependencies as their own derivation (keyed on
+  # Cargo.lock), so a source change recompiles only this crate.
+  inputs.crane.url = "github:ipetkov/crane";
 
   outputs =
-    { self, nixpkgs, ... }:
+    {
+      self,
+      nixpkgs,
+      crane,
+      ...
+    }:
     let
       systems = [
         "x86_64-linux"
@@ -122,33 +130,38 @@
         let
           pkgs = import nixpkgs { inherit system; };
           deps = environment pkgs;
-          teleport = pkgs.rustPlatform.buildRustPackage {
+          craneLib = crane.mkLib pkgs;
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./Cargo.toml
+              ./Cargo.lock
+              ./build.rs
+              ./src
+              ./tests
+              # Not packaging/linux: the relocatable bundle's scripts must
+              # not rebuild the application.
+              ./packaging/pam
+              ./packaging/polkit
+              ./packaging/icons
+              ./packaging/teleport.desktop
+              ./packaging/teleport-open.desktop
+              ./packaging/Info.plist
+              ./nix/mesa-runtime.sh
+            ];
+          };
+          # Shared by the dependency build and the package, so the package
+          # reuses the dependencies' target directory.
+          cargoArgs = {
             pname = "teleport";
             # Cargo.toml is the one place the version is set (docs/distribution.md).
             version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
-            src = pkgs.lib.fileset.toSource {
-              root = ./.;
-              fileset = pkgs.lib.fileset.unions [
-                ./Cargo.toml
-                ./Cargo.lock
-                ./build.rs
-                ./src
-                ./tests
-                # Not packaging/linux: the relocatable bundle's scripts must
-                # not rebuild the application.
-                ./packaging/pam
-                ./packaging/polkit
-                ./packaging/icons
-                ./packaging/teleport.desktop
-                ./packaging/teleport-open.desktop
-                ./packaging/Info.plist
-                ./nix/mesa-runtime.sh
-              ];
-            };
-            cargoLock = {
-              lockFile = ./Cargo.lock;
+            inherit src;
+            cargoVendorDir = craneLib.vendorCargoDeps {
+              inherit src;
               # moq-net from the fork in Cargo.toml's [patch.crates-io].
-              outputHashes."moq-net-0.2.20" = "sha256-QZOxhfXR1qr7gxGUTmUtltm/Zntt/hDn6o2HsBu2s48=";
+              outputHashes."git+https://github.com/ejb1123/moq?rev=a9f1502854b60c2ee3b8cdf62a80cab1e4eceec8#a9f1502854b60c2ee3b8cdf62a80cab1e4eceec8" =
+                "sha256-QZOxhfXR1qr7gxGUTmUtltm/Zntt/hDn6o2HsBu2s48=";
             };
             nativeBuildInputs = [
               pkgs.pkg-config
@@ -157,66 +170,83 @@
             ];
             dontUseCmakeConfigure = true;
             buildInputs = deps.media;
-            postBuild = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
-              $CC -O2 -Wall -Wextra -Werror packaging/pam/teleport-pam.c -o teleport-pam -lpam
-            '';
-            preCheck = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
-              $CC -O2 -Wall -Wextra -Werror packaging/pam/test-teleport-pam.c -o test-teleport-pam
-              ./test-teleport-pam
-            '';
-            postInstall = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
-              install -Dm755 teleport-pam $out/libexec/teleport-pam
-              install -Dm644 packaging/pam/teleport-pam.c $out/share/teleport/teleport-pam.c
-              install -Dm644 packaging/pam/teleport.arch $out/share/teleport/teleport.pam.arch
-            '';
-            postFixup = ''
-              ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
-                # The relocatable bundle also follows the executable's RPATH.
-                patchelf --add-rpath "${deps.launcherLibPath}" $out/bin/teleport
-              ''}
-              wrapProgram $out/bin/teleport \
-                ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
-                  --unset LD_LIBRARY_PATH --unset LD_PRELOAD \
-                  --run '. ${deps.mesaRuntime}' \
-                  --unset SDL_DYNAMIC_API --unset SDL3_DYNAMIC_API \
-                  --set FONTCONFIG_FILE "${import ./nix/fontconfig.nix { inherit pkgs; }}" \
-                  --set FONTCONFIG_PATH "${pkgs.fontconfig.out}/etc/fonts" \
-                  --set-default LIBVA_DRIVERS_PATH "${deps.vaDrivers}/lib/dri" \
-                  ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isx86_64 ''--set-default ONEVPL_PRIORITY_PATH "${pkgs.vpl-gpu-rt}/lib"''} \
-                  --run 'export GST_REGISTRY="''${GST_REGISTRY:-''${XDG_CACHE_HOME:-$HOME/.cache}/teleport/${builtins.baseNameOf (toString deps.vaDrivers)}-registry.bin}"' \
-                ''} \
-                --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : "${pkgs.lib.makeSearchPath "lib/gstreamer-1.0" (map pkgs.lib.getLib deps.media)}" \
-                --set TELEPORT_FONT "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf" \
-                --set TELEPORT_LIBFIDO2 "${pkgs.lib.getLib pkgs.libfido2}/lib/libfido2${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}" \
-                ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''--prefix PATH : "${
-                  pkgs.lib.makeBinPath [
-                    pkgs.wl-clipboard
-                    pkgs.xclip
-                    # pw-cli: the host's virtual microphone (host --microphone)
-                    pkgs.pipewire
-                  ]
-                }"''} \
-                --set TELEPORT_PACKAGED 1
-            ''
-            + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
-              install -Dm644 packaging/teleport.desktop $out/share/applications/teleport.desktop
-              install -Dm644 packaging/polkit/dev.teleport.policy $out/share/polkit-1/actions/dev.teleport.policy
-              substituteInPlace $out/share/applications/teleport.desktop --replace-fail 'Exec=teleport' "Exec=$out/bin/teleport"
-              install -Dm644 packaging/teleport-open.desktop $out/share/applications/teleport-open.desktop
-              substituteInPlace $out/share/applications/teleport-open.desktop --replace-fail 'Exec=teleport' "Exec=$out/bin/teleport"
-              install -Dm644 packaging/icons/dev.teleport.Teleport.svg $out/share/icons/hicolor/scalable/apps/dev.teleport.Teleport.svg
-              for size in 16 24 32 48 64 128 256 512; do
-                install -Dm644 packaging/icons/hicolor/''${size}x''${size}/dev.teleport.Teleport.png \
-                  $out/share/icons/hicolor/''${size}x''${size}/apps/dev.teleport.Teleport.png
-              done
-            ''
-            + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
-              mkdir -p $out/Applications/Teleport.app/Contents/MacOS
-              cp packaging/Info.plist $out/Applications/Teleport.app/Contents/Info.plist
-              makeWrapper $out/bin/teleport $out/Applications/Teleport.app/Contents/MacOS/teleport
-            '';
-            meta.mainProgram = "teleport";
           };
+          # Compiled dependencies (release, including dev-dependencies for the
+          # tests); rebuilt only when Cargo.lock, Cargo.toml or the toolchain
+          # and libraries change. CI caches it (.github/actions/nix).
+          cargoArtifacts = craneLib.buildDepsOnly (
+            cargoArgs
+            // {
+              # Only `cargo build` and `cargo test` run here; skip crane's
+              # `cargo check` pass, whose metadata nothing reuses.
+              cargoCheckCommand = "true";
+            }
+          );
+          teleport = craneLib.buildPackage (
+            cargoArgs
+            // {
+              inherit cargoArtifacts;
+              postBuild = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+                $CC -O2 -Wall -Wextra -Werror packaging/pam/teleport-pam.c -o teleport-pam -lpam
+              '';
+              preCheck = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+                $CC -O2 -Wall -Wextra -Werror packaging/pam/test-teleport-pam.c -o test-teleport-pam
+                ./test-teleport-pam
+              '';
+              postInstall = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+                install -Dm755 teleport-pam $out/libexec/teleport-pam
+                install -Dm644 packaging/pam/teleport-pam.c $out/share/teleport/teleport-pam.c
+                install -Dm644 packaging/pam/teleport.arch $out/share/teleport/teleport.pam.arch
+              '';
+              postFixup = ''
+                ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+                  # The relocatable bundle also follows the executable's RPATH.
+                  patchelf --add-rpath "${deps.launcherLibPath}" $out/bin/teleport
+                ''}
+                wrapProgram $out/bin/teleport \
+                  ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+                    --unset LD_LIBRARY_PATH --unset LD_PRELOAD \
+                    --run '. ${deps.mesaRuntime}' \
+                    --unset SDL_DYNAMIC_API --unset SDL3_DYNAMIC_API \
+                    --set FONTCONFIG_FILE "${import ./nix/fontconfig.nix { inherit pkgs; }}" \
+                    --set FONTCONFIG_PATH "${pkgs.fontconfig.out}/etc/fonts" \
+                    --set-default LIBVA_DRIVERS_PATH "${deps.vaDrivers}/lib/dri" \
+                    ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isx86_64 ''--set-default ONEVPL_PRIORITY_PATH "${pkgs.vpl-gpu-rt}/lib"''} \
+                    --run 'export GST_REGISTRY="''${GST_REGISTRY:-''${XDG_CACHE_HOME:-$HOME/.cache}/teleport/${builtins.baseNameOf (toString deps.vaDrivers)}-registry.bin}"' \
+                  ''} \
+                  --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : "${pkgs.lib.makeSearchPath "lib/gstreamer-1.0" (map pkgs.lib.getLib deps.media)}" \
+                  --set TELEPORT_FONT "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf" \
+                  --set TELEPORT_LIBFIDO2 "${pkgs.lib.getLib pkgs.libfido2}/lib/libfido2${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}" \
+                  ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''--prefix PATH : "${
+                    pkgs.lib.makeBinPath [
+                      pkgs.wl-clipboard
+                      pkgs.xclip
+                      # pw-cli: the host's virtual microphone (host --microphone)
+                      pkgs.pipewire
+                    ]
+                  }"''} \
+                  --set TELEPORT_PACKAGED 1
+              ''
+              + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+                install -Dm644 packaging/teleport.desktop $out/share/applications/teleport.desktop
+                install -Dm644 packaging/polkit/dev.teleport.policy $out/share/polkit-1/actions/dev.teleport.policy
+                substituteInPlace $out/share/applications/teleport.desktop --replace-fail 'Exec=teleport' "Exec=$out/bin/teleport"
+                install -Dm644 packaging/teleport-open.desktop $out/share/applications/teleport-open.desktop
+                substituteInPlace $out/share/applications/teleport-open.desktop --replace-fail 'Exec=teleport' "Exec=$out/bin/teleport"
+                install -Dm644 packaging/icons/dev.teleport.Teleport.svg $out/share/icons/hicolor/scalable/apps/dev.teleport.Teleport.svg
+                for size in 16 24 32 48 64 128 256 512; do
+                  install -Dm644 packaging/icons/hicolor/''${size}x''${size}/dev.teleport.Teleport.png \
+                    $out/share/icons/hicolor/''${size}x''${size}/apps/dev.teleport.Teleport.png
+                done
+              ''
+              + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
+                mkdir -p $out/Applications/Teleport.app/Contents/MacOS
+                cp packaging/Info.plist $out/Applications/Teleport.app/Contents/Info.plist
+                makeWrapper $out/bin/teleport $out/Applications/Teleport.app/Contents/MacOS/teleport
+              '';
+              meta.mainProgram = "teleport";
+            }
+          );
           # Relocatable Linux bundle and its packages (docs/distribution.md).
           # The system-login PAM helper, linked to run on the distribution's
           # glibc and libpam (.deb, .rpm, Arch package; nix/pam-helper.nix).
