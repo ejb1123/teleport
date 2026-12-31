@@ -1,6 +1,7 @@
 //! Native connection manager. Streaming runs in a separate process.
 pub(crate) mod remap;
 mod sessions;
+mod settings;
 mod view;
 use crate::profiles::Profile;
 use anyhow::{Context, Result};
@@ -48,6 +49,7 @@ fn session_profile(
             fingerprint: Some(pairing.fingerprint.clone()),
             relay: None,
             wake: None,
+            stream: None,
         },
         directory,
     ))
@@ -109,6 +111,8 @@ enum Page {
     Add,
     Auth,
     Relay,
+    Edit,
+    Delete,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AuthMode {
@@ -526,6 +530,8 @@ struct Launcher {
     encoder_preset: usize,
     host_display: usize,
     remap_editor: Option<remap::Editor>,
+    /// Keeps the setting fields in step with the selected desktop.
+    settings_sync: settings::Sync,
     gamepad_type: usize,
     microphone: usize,
     audio_quality: usize,
@@ -584,6 +590,7 @@ impl Launcher {
             encoder_preset: 0usize,
             host_display: 0usize,
             remap_editor: None,
+            settings_sync: settings::Sync::default(),
             gamepad_type: 0usize,
             microphone: 0usize,
             audio_quality: 0usize,
@@ -615,7 +622,15 @@ impl Launcher {
     fn poll(&mut self) -> Result<()> {
         // Follow relay presence for saved desktops in the background; only
         // restart the watches when the saved desktops change.
-        let current = serde_json::to_string(&self.profiles).unwrap_or_default();
+        // (Stream settings do not matter to presence.)
+        let current = serde_json::to_string(
+            &self
+                .profiles
+                .iter()
+                .map(|p| (&p.address, &p.pairing_file, &p.fingerprint, &p.relay))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap_or_default();
         if current != self.presence_profiles {
             self.presence.follow(presence_targets(&self.profiles));
             self.presence_profiles = current;
@@ -1338,6 +1353,7 @@ mod tests {
             fingerprint: Some("ab".repeat(32)),
             relay: None,
             wake: None,
+            stream: None,
         };
         // No relay: inherited relay variables never leak into the client.
         let mut command = std::process::Command::new("teleport");
@@ -1539,6 +1555,7 @@ mod tests {
             fingerprint: None,
             relay: None,
             wake: None,
+            stream: None,
         };
         let client = || {
             Command::new("sh")

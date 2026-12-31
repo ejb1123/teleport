@@ -88,7 +88,7 @@ Teleport username and passphrase. **Remember this device** is checked by
 default. Clear it on a shared computer to sign in for one session. Verify the
 first-contact fingerprint against **Host settings**. For one-time help, see [Quick Support](docs/access.md#quick-support).
 
-Open **•••** on the desktop row for relay settings, sign-in and available power controls. **Stream settings** at the bottom applies to the next connection. The native egui launcher uses software rendering on macOS and Linux. It reads the system appearance on startup and focus, with an optional `TELEPORT_THEME=light` or `dark` override.
+Open **•••** on the desktop row for relay settings, sign-in, available power controls, **Edit** (name and address) and **Delete**. Delete asks first, then removes the desktop's saved sign-in and relay key from this computer; remove the device on the host as well. A new address keeps the desktop's approved host identity, so a different computer at that address is refused. **Stream settings** at the bottom edits the selected desktop's own settings, used for its next connection; a desktop without its own uses the defaults, and **Use defaults** returns to them. The native egui launcher uses software rendering on macOS and Linux. It reads the system appearance on startup and focus, with an optional `TELEPORT_THEME=light` or `dark` override.
 
 NixOS users can use the module instead
 (`services.teleport-desktop`, see [docs/distribution.md](docs/distribution.md)),
