@@ -1078,7 +1078,9 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
         .unwrap()
         .check()
         .unwrap();
-    click(&connection, root, first, 664, 40);
+    // Stats: toolbar x 318 + 22/2 in a 640 px bar centred in 1280 (x 320);
+    // src/client_toolbar.rs `BUTTONS`.
+    click(&connection, root, first, 649, 40);
     let stats_deadline = Instant::now() + Duration::from_secs(10);
     while !rendered_pixel(&connection, first, 750, 140, 0x101721) {
         assert!(
@@ -1087,7 +1089,7 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
         );
         std::thread::sleep(Duration::from_millis(30));
     }
-    click(&connection, root, first, 664, 40);
+    click(&connection, root, first, 649, 40);
     // Fullscreen fills the local display. Chrome overlays the video and hides
     // after the pointer leaves it; returning to the top reveals local controls.
     let original = connection.get_geometry(first).unwrap().reply().unwrap();
