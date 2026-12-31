@@ -7,20 +7,21 @@
 //! out the returned [`Command`]. Attempts start on events, never on a clock,
 //! except for the bounded [`Machine::fallback_at`] retry where no event can
 //! tell that a host came back.
-use crate::protocol::EndReason;
+use crate::protocol::{EndReason, Refusal};
 use std::time::{Duration, Instant};
 
 /// Why a connection attempt failed, attached as `anyhow` context where the
-/// failure is known (`error.context(Failure::Refused)`) and read back with
+/// failure is known (`error.context(Failure::Version)`) and read back with
 /// [`failure`]. Unmarked errors count as [`Failure::Unreachable`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
-    /// Nothing answered: no network, no reply, or the host or relay is
-    /// offline.
+    /// Nothing answered (no network, no reply, the host or relay is
+    /// offline), or the connection closed before the desktop began without
+    /// a reason: a drop, tried again.
     Unreachable,
-    /// The host answered and closed the session before it began: it no
-    /// longer accepts the saved sign-in, or it declined a guest.
-    Refused,
+    /// The host said why it turned the connection away
+    /// ([`crate::protocol::Refused`]).
+    Refused(Refusal),
     /// This device has no usable sign-in for the desktop.
     NoSignIn,
     /// The host runs an incompatible Teleport version.
@@ -34,7 +35,7 @@ impl std::fmt::Display for Failure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::Unreachable => "host unreachable",
-            Self::Refused => "the host refused this session",
+            Self::Refused(refusal) => return write!(formatter, "{refusal}"),
             Self::NoSignIn => "no saved sign-in",
             Self::Version => "incompatible Teleport version",
             Self::Unsupported => "the host cannot serve this session as requested",
@@ -134,6 +135,9 @@ pub enum State {
     },
     /// The host no longer accepts the saved sign-in.
     SignIn,
+    /// The host turned this device away for now: a guest not approved,
+    /// no room, or a reason newer than this client.
+    Declined(Refusal),
     /// A single-use sign-in was used up.
     SingleUseEnded,
     /// A session sharing the SSH agent stopped; reconnecting needs consent.
@@ -357,7 +361,10 @@ impl Machine {
         self.attempt = None;
         self.detail = Some(detail);
         match failure.unwrap_or(Failure::Unreachable) {
-            Failure::NoSignIn | Failure::Refused => {
+            Failure::NoSignIn
+            | Failure::Refused(
+                Refusal::AuthRejected | Refusal::Expired | Refusal::SingleUseSpent,
+            ) => {
                 self.auto = false;
                 self.state = if self.kind.single_use {
                     State::SingleUseEnded
@@ -366,7 +373,12 @@ impl Machine {
                 };
                 Command::Redraw
             }
-            Failure::Version | Failure::Unsupported => {
+            Failure::Refused(refusal @ (Refusal::NotApproved | Refusal::Full | Refusal::Other)) => {
+                self.auto = false;
+                self.state = State::Declined(refusal);
+                Command::Redraw
+            }
+            Failure::Version | Failure::Unsupported | Failure::Refused(Refusal::Unsupported) => {
                 self.auto = false;
                 self.state = State::Incompatible {
                     version: failure == Some(Failure::Version),
@@ -567,6 +579,13 @@ impl Machine {
                     (EndReason::OwnerLeft, None) => {
                         "The host's owner left, so guests were disconnected.".to_owned()
                     }
+                    (EndReason::HostStopping, None) => format!("{name} stopped sharing."),
+                    (EndReason::AccountChanged, None) => format!(
+                        "The Teleport account on {name} changed, so this device needs to sign in again."
+                    ),
+                    (EndReason::Revoked, None) => {
+                        format!("This device's access to {name} was removed.")
+                    }
                     (EndReason::Unsupported | EndReason::Other, None) => {
                         "The host closed this session.".to_owned()
                     }
@@ -584,8 +603,23 @@ impl Machine {
                 (
                     format!("Sign in to {name} again"),
                     format!(
-                        "{name} didn't accept the saved sign-in. It may have been removed or replaced on the host, or the host declined the request."
+                        "{name} didn't accept the saved sign-in: it was removed, replaced or has expired on the host."
                     ),
+                )
+            }
+            State::Declined(refusal) => {
+                tone = Tone::Attention;
+                (
+                    format!("{name} didn't let this device in"),
+                    match refusal {
+                        Refusal::NotApproved => format!(
+                            "Someone at {name} declined the request, or nobody answered it in time. Ask them, then try again."
+                        ),
+                        Refusal::Full => format!(
+                            "{name} has no room for another session right now. Try again when someone leaves."
+                        ),
+                        _ => format!("{name} turned the connection away. Details says why."),
+                    },
                 )
             }
             State::SingleUseEnded => {
@@ -652,8 +686,21 @@ impl Machine {
                 }
                 buttons.push(Button::new(Action::Close, "Disconnect"));
             }
+            State::HostEnded {
+                reason: EndReason::AccountChanged | EndReason::Revoked,
+                ..
+            } => {
+                buttons.push(Button::primary(Action::SignIn, "Sign in…"));
+                buttons.push(Button::new(Action::Close, "Close"));
+            }
             State::HostEnded { .. } | State::Failed => {
                 buttons.push(Button::primary(Action::Retry, "Reconnect"));
+                buttons.push(Button::new(Action::Close, "Close"));
+            }
+            State::Declined(_) => {
+                if let Some(label) = retry_label {
+                    buttons.push(Button::primary(Action::Retry, label));
+                }
                 buttons.push(Button::new(Action::Close, "Close"));
             }
             State::SignIn => {
@@ -957,18 +1004,108 @@ mod tests {
     }
 
     #[test]
+    fn every_host_end_reason_stops_reconnects_with_a_way_back() {
+        let now = Instant::now();
+        for (reason, primary, says) in [
+            (
+                EndReason::ByHost,
+                Action::Retry,
+                "Someone at Studio disconnected",
+            ),
+            (EndReason::Idle, Action::Retry, "idle for too long"),
+            (EndReason::OwnerLeft, Action::Retry, "owner left"),
+            (
+                EndReason::HostStopping,
+                Action::Retry,
+                "Studio stopped sharing.",
+            ),
+            (
+                EndReason::AccountChanged,
+                Action::SignIn,
+                "needs to sign in again",
+            ),
+            (
+                EndReason::Revoked,
+                Action::SignIn,
+                "access to Studio was removed",
+            ),
+            (EndReason::Unsupported, Action::Retry, "closed this session"),
+            (EndReason::Other, Action::Retry, "closed this session"),
+        ] {
+            let mut machine = connected(AUTO);
+            machine.ended(Ended::ByHost { reason, text: None }, None);
+            assert_eq!(machine.state(), &State::HostEnded { reason, text: None });
+            for signal in [
+                Signal::NetworkChanged,
+                Signal::SystemWake,
+                Signal::HostOnline,
+                Signal::FocusGained,
+                Signal::Fallback,
+            ] {
+                assert_eq!(machine.signal(signal, now), Command::Nothing, "{reason:?}");
+            }
+            let view = machine.view(&context());
+            assert!(view.body[0].contains(says), "{reason:?}: {}", view.body[0]);
+            assert_eq!(view.primary(), Some(primary), "{reason:?}");
+        }
+    }
+
+    #[test]
     fn failures_map_to_states() {
         let now = Instant::now();
         let cases = [
-            (Some(Failure::Refused), AUTO, State::SignIn),
+            // Only a typed refusal asks for a sign-in.
+            (
+                Some(Failure::Refused(Refusal::AuthRejected)),
+                AUTO,
+                State::SignIn,
+            ),
+            (
+                Some(Failure::Refused(Refusal::Expired)),
+                AUTO,
+                State::SignIn,
+            ),
+            (
+                Some(Failure::Refused(Refusal::SingleUseSpent)),
+                AUTO,
+                State::SignIn,
+            ),
             (Some(Failure::NoSignIn), AUTO, State::SignIn),
             (
-                Some(Failure::Refused),
+                Some(Failure::Refused(Refusal::SingleUseSpent)),
                 Kind {
                     single_use: true,
                     ..AUTO
                 },
                 State::SingleUseEnded,
+            ),
+            (
+                Some(Failure::Refused(Refusal::AuthRejected)),
+                Kind {
+                    single_use: true,
+                    ..AUTO
+                },
+                State::SingleUseEnded,
+            ),
+            (
+                Some(Failure::Refused(Refusal::NotApproved)),
+                AUTO,
+                State::Declined(Refusal::NotApproved),
+            ),
+            (
+                Some(Failure::Refused(Refusal::Full)),
+                AUTO,
+                State::Declined(Refusal::Full),
+            ),
+            (
+                Some(Failure::Refused(Refusal::Other)),
+                AUTO,
+                State::Declined(Refusal::Other),
+            ),
+            (
+                Some(Failure::Refused(Refusal::Unsupported)),
+                AUTO,
+                State::Incompatible { version: false },
             ),
             (
                 Some(Failure::Version),
@@ -1005,10 +1142,10 @@ mod tests {
 
     #[test]
     fn errors_carry_their_failure_through_context() {
-        let error = anyhow::anyhow!("closed by peer")
-            .context(Failure::Refused)
-            .context("host rejected or closed this session");
-        assert_eq!(failure(&error), Some(Failure::Refused));
+        let error = anyhow::anyhow!("expired")
+            .context(Failure::Refused(Refusal::Expired))
+            .context("the host refused this session");
+        assert_eq!(failure(&error), Some(Failure::Refused(Refusal::Expired)));
         assert_eq!(failure(&anyhow::anyhow!("other")), None);
     }
 

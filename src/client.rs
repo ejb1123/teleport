@@ -717,30 +717,15 @@ async fn connect_via(
     };
     // Something answered for this desktop; it now checks the sign-in.
     progress.report(Stage::SigningIn);
-    let incoming_broadcasts = incoming.consume();
-    let announced = incoming_broadcasts.announced_broadcast("desktop");
-    tokio::pin!(announced);
-    let mut waiting = Box::pin(tokio::time::sleep(Duration::from_secs(3)));
-    let remote = loop {
-        break tokio::select! {
-            result = &mut announced => result.context("host did not announce desktop")?,
-            error = session.closed() => return Err(anyhow::anyhow!("{error}").context(Failure::Refused).context(format!("host rejected or closed this session; check saved credentials and requested features (a guest may have been denied or not approved in time){}", if options.forward_ssh_agent { "; SSH forwarding requires a current host with --allow-ssh-agent" } else { "" }))),
-            // Guests wait for the host to approve them (docs/guests.md).
-            _ = &mut waiting => {
-                tracing::info!("waiting for the host; a guest's connection waits until the host approves it");
-                waiting = Box::pin(tokio::time::sleep(Duration::from_secs(3600)));
-                continue;
+    let (remote, desktop) = desktop_metadata(&incoming, session.closed())
+        .await
+        .map_err(|error| {
+            if options.forward_ssh_agent && crate::connection::failure(&error).is_none() {
+                error.context("SSH forwarding requires a current host with --allow-ssh-agent")
+            } else {
+                error
             }
-        };
-    };
-    let desktop: Desktop = tokio::select! {
-        result = async {
-            let mut metadata = remote.track("desktop")?.subscribe(None).await?;
-            let mut group = metadata.recv_group().await?.context("desktop metadata missing")?;
-            Ok::<_, anyhow::Error>(serde_json::from_slice(&protocol::read_frame(&mut group, protocol::MAX_CONTROL).await?.context("empty desktop metadata")?)?)
-        } => result?,
-        error = session.closed() => anyhow::bail!("host closed the session before desktop negotiation: {error}"),
-    };
+        })?;
     progress.report(Stage::Starting);
     if desktop.version != protocol::VERSION {
         return Err(anyhow::anyhow!(
@@ -1244,11 +1229,7 @@ pub fn run(mut options: Options, runtime: &Runtime) -> Result<()> {
                 machine.ended(ended, Some(detail))
             }
             Err(error) => {
-                let ended = if error.downcast_ref::<crate::connection::Lost>().is_some() {
-                    Ended::Dropped
-                } else {
-                    Ended::Failed
-                };
+                let ended = session_error(&error);
                 tracing::warn!(
                     error = format!("{error:#}"),
                     ?ended,
@@ -1258,6 +1239,88 @@ pub fn run(mut options: Options, runtime: &Runtime) -> Result<()> {
             }
         };
     }
+}
+
+/// How a running session stopped: as the host said
+/// (`Update::SessionEnded`), or, without a word from it, a drop. Hosts that
+/// predate `SessionEnded` end sessions without one, so their kicks read as
+/// drops (docs/reconnecting.md, "Host compatibility").
+fn stopped_by(
+    host_ended: Option<(protocol::EndReason, Option<String>)>,
+) -> crate::connection::Ended {
+    match host_ended {
+        Some((reason, text)) => crate::connection::Ended::ByHost { reason, text },
+        None => crate::connection::Ended::Dropped,
+    }
+}
+
+/// How a session that failed stopped: a lost connection (marked
+/// [`crate::connection::Lost`]) is a drop and may reconnect; anything else
+/// failed in this client.
+fn session_error(error: &anyhow::Error) -> crate::connection::Ended {
+    if error.downcast_ref::<crate::connection::Lost>().is_some() {
+        crate::connection::Ended::Dropped
+    } else {
+        crate::connection::Ended::Failed
+    }
+}
+
+/// Wait for the host's desktop and read its metadata.
+///
+/// A typed refusal in its place ([`protocol::Refused`]) fails with
+/// [`Failure::Refused`](crate::connection::Failure::Refused): only that may
+/// ask for a sign-in. The connection closing first without one is a drop
+/// ([`Failure::Unreachable`](crate::connection::Failure::Unreachable)) and
+/// is tried again: hosts that predate refusals close the same way when
+/// they restart, lose the network or decline a guest.
+async fn desktop_metadata<E: std::fmt::Display>(
+    incoming: &moq_net::origin::Producer,
+    closed: impl std::future::Future<Output = E>,
+) -> Result<(moq_net::broadcast::Consumer, Desktop)> {
+    use crate::connection::Failure;
+    tokio::pin!(closed);
+    let dropped = |error: E, when: &str| {
+        anyhow::anyhow!("{error}")
+            .context(Failure::Unreachable)
+            .context(format!(
+                "the host closed the connection {when}, without a reason; trying again"
+            ))
+    };
+    let incoming_broadcasts = incoming.consume();
+    let announced = incoming_broadcasts.announced_broadcast("desktop");
+    tokio::pin!(announced);
+    // Only for the log: a guest's connection waits, without a limit, until
+    // the host's owner approves it (docs/guests.md).
+    let waiting = tokio::time::sleep(Duration::from_secs(3));
+    tokio::pin!(waiting);
+    let mut logged = false;
+    let remote = loop {
+        break tokio::select! {
+            result = &mut announced => result.context("host did not announce desktop")?,
+            error = &mut closed => return Err(dropped(error, "before the desktop was announced")),
+            _ = &mut waiting, if !logged => {
+                tracing::info!("waiting for the host; a guest's connection waits until the host approves it");
+                logged = true;
+                continue;
+            }
+        };
+    };
+    let metadata = tokio::select! {
+        result = async {
+            let mut metadata = remote.track("desktop")?.subscribe(None).await?;
+            let mut group = metadata.recv_group().await?.context("desktop metadata missing")?;
+            protocol::read_frame(&mut group, protocol::MAX_CONTROL).await?.context("empty desktop metadata")
+        } => result?,
+        error = &mut closed => return Err(dropped(error, "before desktop negotiation")),
+    };
+    if let Some(refused) = protocol::Refused::parse(&metadata) {
+        let reason = match &refused.text {
+            Some(text) => format!("{}: {text}", refused.refused),
+            None => refused.refused.to_string(),
+        };
+        return Err(anyhow::anyhow!(reason).context(Failure::Refused(refused.refused)));
+    }
+    Ok((remote, serde_json::from_slice(&metadata)?))
 }
 
 /// Exit status of a session that asks the launcher to sign in again
@@ -5830,10 +5893,7 @@ fn run_session(
                 Backdrop::None
             }),
         };
-        let ended = match host_ended {
-            Some((reason, text)) => crate::connection::Ended::ByHost { reason, text },
-            None => crate::connection::Ended::Dropped,
-        };
+        let ended = stopped_by(host_ended);
         let detail = stopped.map_or_else(
             || "the host ended this session".to_owned(),
             |error| format!("{error:#}"),
@@ -7299,9 +7359,10 @@ fn button(button: MouseButton, extra_buttons: bool) -> Option<u8> {
 }
 
 /// Whether to send `Event::ClientFeatures`: hosts taking keyframe requests
-/// (every Linux host) read it, and macOS hosts read privacy mode from it.
+/// (every Linux host) read it, macOS hosts read privacy mode from it, and
+/// hosts advertising `session_end` (macOS, Windows) read that from it.
 fn sends_features(desktop: &Desktop, privacy: bool) -> bool {
-    desktop.keyframe_requests || (privacy && desktop.privacy_mode)
+    desktop.keyframe_requests || desktop.session_end || (privacy && desktop.privacy_mode)
 }
 
 /// Why a session that asked for privacy mode (`--privacy`, launcher "Host
@@ -7795,5 +7856,199 @@ mod tests {
             ..Default::default()
         };
         assert!(privacy_refusal(&guest).unwrap().contains("owner"));
+    }
+
+    /// The host side of [`desktop_metadata`]: a `desktop` broadcast on the
+    /// origin the client reads, with `metadata` as its metadata.
+    fn announce(
+        origin: &moq_net::origin::Producer,
+        metadata: &[u8],
+    ) -> Result<(moq_net::broadcast::Producer, moq_net::track::Producer)> {
+        let mut broadcast = origin.create_broadcast("desktop", moq_net::broadcast::Route::new())?;
+        let mut track = broadcast.create_track("desktop", None)?;
+        let mut group = track.append_group()?;
+        group.write_frame(moq_net::Timestamp::now(), metadata.to_vec())?;
+        group.finish()?;
+        broadcast.set_route(moq_net::broadcast::Route::announced())?;
+        Ok((broadcast, track))
+    }
+
+    #[tokio::test]
+    async fn only_a_typed_refusal_asks_for_a_sign_in() -> Result<()> {
+        use crate::connection::{Failure, Kind, Machine, State, failure};
+        use protocol::Refusal;
+        let auto = Kind {
+            auto: true,
+            single_use: false,
+            agent: false,
+        };
+        for (refusal, state) in [
+            (Refusal::AuthRejected, State::SignIn),
+            (Refusal::Expired, State::SignIn),
+            (Refusal::SingleUseSpent, State::SignIn),
+            (Refusal::NotApproved, State::Declined(Refusal::NotApproved)),
+            (Refusal::Full, State::Declined(Refusal::Full)),
+            (Refusal::Unsupported, State::Incompatible { version: false }),
+        ] {
+            // As a host sends it (src/refusal.rs).
+            let origin = moq_net::Origin::random().produce();
+            let _published = crate::refusal::publish(
+                &origin,
+                &protocol::Refused::new(refusal, Some("Ask the host")),
+            )?;
+            let error = desktop_metadata(&origin, std::future::pending::<String>())
+                .await
+                .err()
+                .context("a refusal must fail the connection")?;
+            assert_eq!(failure(&error), Some(Failure::Refused(refusal)));
+            assert!(format!("{error:#}").contains("Ask the host"), "{error:#}");
+            let (mut machine, _) = Machine::start(auto);
+            machine.failed(failure(&error), format!("{error:#}"), Instant::now());
+            assert_eq!(machine.state(), &state, "{refusal:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_close_without_a_refusal_is_a_drop_and_tried_again() -> Result<()> {
+        use crate::connection::{Command, Failure, Kind, Machine, Signal, State, failure};
+        // An older host turning the connection away, restarting or losing
+        // the network: the connection closes before the desktop, no reason.
+        let origin = moq_net::Origin::random().produce();
+        let error = desktop_metadata(&origin, async { "closed by peer: unauthorized" })
+            .await
+            .err()
+            .context("a close must fail the connection")?;
+        assert_eq!(failure(&error), Some(Failure::Unreachable));
+        let now = Instant::now();
+        let (mut machine, _) = Machine::start(Kind {
+            auto: true,
+            single_use: false,
+            agent: false,
+        });
+        machine.failed(failure(&error), format!("{error:#}"), now);
+        assert_eq!(machine.state(), &State::Unreachable);
+        assert_eq!(
+            machine.signal(Signal::NetworkChanged, now),
+            Command::Attempt
+        );
+        // Announced, then closed before the metadata arrived: the same.
+        let origin = moq_net::Origin::random().produce();
+        let mut broadcast = origin.create_broadcast("desktop", moq_net::broadcast::Route::new())?;
+        let _track = broadcast.create_track("desktop", None)?;
+        broadcast.set_route(moq_net::broadcast::Route::announced())?;
+        let error = desktop_metadata(&origin, async { "connection lost" })
+            .await
+            .err()
+            .context("a close must fail the connection")?;
+        assert_eq!(failure(&error), Some(Failure::Unreachable));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_desktop_reads_as_one() -> Result<()> {
+        let origin = moq_net::Origin::random().produce();
+        let desktop = Desktop {
+            version: protocol::VERSION,
+            width: 1920,
+            height: 1080,
+            session_end: true,
+            ..Default::default()
+        };
+        let _host = announce(&origin, &serde_json::to_vec(&desktop)?)?;
+        let (_, read) = desktop_metadata(&origin, std::future::pending::<String>()).await?;
+        assert_eq!((read.width, read.height), (1920, 1080));
+        // Hosts that send SessionEnded only when told hear about it.
+        assert!(sends_features(&read, false));
+        Ok(())
+    }
+
+    /// A host that predates `SessionEnded` kicking this client: it sends a
+    /// notice and closes. The window cannot tell that from a drop, so it
+    /// reconnects (or offers to): the documented limitation
+    /// (docs/reconnecting.md). Nothing in the client fails on the way.
+    #[test]
+    fn an_older_host_kicking_this_client_reads_as_a_drop() -> Result<()> {
+        use crate::connection::{Command, Context as Card, Ended, Kind, Machine, State, Why};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        // Broadcasts start their own tasks on the runtime.
+        let _runtime = runtime.enter();
+        let origin = moq_net::Origin::random().produce();
+        let mut broadcast = origin.create_broadcast("desktop", moq_net::broadcast::Route::new())?;
+        let mut updates = broadcast.create_track(
+            "updates",
+            moq_net::track::Info::default().with_ordered(true),
+        )?;
+        broadcast.set_route(moq_net::broadcast::Route::announced())?;
+        let track = runtime.block_on(async {
+            origin
+                .consume()
+                .announced_broadcast("desktop")
+                .await
+                .context("not announced")?
+                .track("updates")?
+                .subscribe(None)
+                .await
+                .map_err(anyhow::Error::from)
+        })?;
+        let (sender, mut received) = mpsc::channel(4);
+        let (stopped, stop) = tokio::sync::oneshot::channel();
+        let mut network = Network(runtime.spawn(async move {
+            let result = receive_updates(track, sender, PongArrivals(Default::default())).await;
+            let _ = stopped.send(());
+            result
+        }));
+        // The kick, as such a host does it: a notice, then the connection
+        // goes (its tracks with it).
+        let mut group = updates.append_group()?;
+        group.write_frame(
+            moq_net::Timestamp::now(),
+            serde_json::to_vec(&Update::Notice {
+                text: "You were disconnected by the host".into(),
+            })?,
+        )?;
+        group.finish()?;
+        drop((updates, broadcast, origin));
+        // The network task's own signal that it ended.
+        runtime.block_on(stop)?;
+        let mut host_ended = None;
+        while let Ok(update) = received.try_recv() {
+            match update {
+                Update::SessionEnded { reason, text } => host_ended = Some((reason, text)),
+                Update::Notice { text } => assert!(text.contains("disconnected")),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let error = check_network(&mut network, &runtime)
+            .err()
+            .context("the ended network task must stop the session")?;
+        // The windowed path (`run_session`) and the error path agree.
+        assert_eq!(stopped_by(host_ended), Ended::Dropped);
+        assert_eq!(session_error(&error), Ended::Dropped);
+        let card = Card {
+            name: "Studio".into(),
+            wake: false,
+            relay: false,
+        };
+        for (auto, state) in [
+            (true, State::Reconnecting(Why::Dropped)),
+            (false, State::Lost),
+        ] {
+            let kind = Kind {
+                auto,
+                single_use: false,
+                agent: false,
+            };
+            let (mut machine, _) = Machine::start(kind);
+            machine.connected();
+            let command = machine.ended(Ended::Dropped, Some(format!("{error:#}")));
+            assert_eq!(command == Command::Attempt, auto);
+            assert_eq!(machine.state(), &state);
+            let view = machine.view(&card);
+            assert!(!view.title.is_empty() && !view.buttons.is_empty());
+        }
+        Ok(())
     }
 }

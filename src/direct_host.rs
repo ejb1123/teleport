@@ -4,12 +4,25 @@
 mod audio;
 #[cfg(not(windows))]
 use crate::mac_host as capture;
-use crate::protocol::{self, Desktop, Event, Input, Update, VideoCodec};
+use crate::protocol::{self, Desktop, EndReason, Event, Input, Update, VideoCodec};
 #[cfg(windows)]
 use crate::windows_host as capture;
 use anyhow::{Context, Result, ensure};
-use std::{net::SocketAddr, time::Duration};
-use tokio::sync::oneshot;
+use std::{
+    net::SocketAddr,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+use tokio::sync::{oneshot, watch};
+
+/// Why the host is stopping, once it is: sessions end with it.
+type Ending = watch::Receiver<Option<EndReason>>;
+
+/// Longest the host waits, after telling a client why its session ends,
+/// for that client to close the connection. Its close is the signal; one
+/// that never closes (a hung client) must not hold up the host's exit, and
+/// nothing tells it apart from a slow one.
+const END_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(clap::Args)]
 pub struct Options {
@@ -99,31 +112,52 @@ impl Output {
 
 #[cfg(any(windows, target_os = "macos"))]
 pub async fn run(options: Options) -> Result<()> {
-    // Let the session destructors release held keys and stop capture on
-    // a normal console shutdown, just as they do on a remote disconnect.
+    let (stop, ending) = watch::channel(None);
+    let launch = launch(options, ending, crate::pairing::print_code);
+    tokio::pin!(launch);
     tokio::select! {
-        result = launch(options, crate::pairing::print_code) => result,
-        result = shutdown() => result,
+        result = &mut launch => return result,
+        reason = stopping() => {
+            let reason = reason?;
+            tracing::info!(?reason, "stopping: ending the session");
+            stop.send_replace(Some(reason));
+        }
     }
+    // The session tells its client why (`Update::SessionEnded`), releases
+    // held keys, stops capture and restores the displays, as on a remote
+    // disconnect; then the host exits.
+    launch.await
 }
 
 #[cfg(windows)]
-async fn shutdown() -> Result<()> {
+async fn stopping() -> Result<EndReason> {
     tokio::signal::ctrl_c().await?;
-    Ok(())
+    Ok(EndReason::HostStopping)
 }
 
+/// SIGTERM (the sharing service stopping or restarting it) and Ctrl+C stop
+/// sharing; SIGUSR1 stops it for a change of the Teleport account
+/// (`daemon::Call::StopForAccount`).
 #[cfg(target_os = "macos")]
-async fn shutdown() -> Result<()> {
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        result = tokio::signal::ctrl_c() => result?,
-        _ = terminate.recv() => (),
-    }
-    Ok(())
+async fn stopping() -> Result<EndReason> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut account = signal(SignalKind::user_defined1())?;
+    Ok(tokio::select! {
+        result = tokio::signal::ctrl_c() => {
+            result?;
+            EndReason::HostStopping
+        }
+        _ = terminate.recv() => EndReason::HostStopping,
+        _ = account.recv() => EndReason::AccountChanged,
+    })
 }
 
-async fn launch(options: Options, display: impl FnOnce(SocketAddr, &str)) -> Result<()> {
+async fn launch(
+    options: Options,
+    mut ending: Ending,
+    display: impl FnOnce(SocketAddr, &str),
+) -> Result<()> {
     let mut config = moq_native::ServerConfig::default();
     config.bind = Some(options.listen.clone());
     config.version = vec![protocol::WIRE_VERSION.parse().map_err(anyhow::Error::msg)?];
@@ -142,21 +176,81 @@ async fn launch(options: Options, display: impl FnOnce(SocketAddr, &str)) -> Res
     // Tell the agent that started this host (the macOS host service).
     #[cfg(target_os = "macos")]
     crate::daemon::signal_ready();
-    while let Some(request) = server.accept().await {
+    loop {
+        let request = tokio::select! {
+            request = server.accept() => match request {
+                Some(request) => request,
+                None => break,
+            },
+            _ = ending.wait_for(Option::is_some) => break,
+        };
         if !access.authorized(request.path()) {
-            let _ = request.close(403).await;
+            refuse(request).await;
             continue;
         }
-        if let Err(error) = serve(request, &options).await {
+        if let Err(error) = serve(request, &options, ending.clone()).await {
             tracing::warn!(%error,"direct desktop disconnected");
+        }
+        if ending.borrow().is_some() {
+            break;
         }
     }
     Ok(())
 }
 
-async fn serve(request: moq_native::Request, options: &Options) -> Result<()> {
+/// Turn away a connection whose sign-in this host does not accept, saying
+/// so ([`crate::refusal`]): its client asks to sign in again rather than
+/// retrying. Held in the background until the client leaves.
+async fn refuse(request: moq_native::Request) {
+    tracing::warn!("rejected unauthorized client");
+    let Some(permit) = crate::refusal::permit() else {
+        let _ = request.close(403).await;
+        return;
+    };
+    let outgoing = moq_net::Origin::random().produce();
+    let published = match crate::refusal::publish(
+        &outgoing,
+        &protocol::Refused::new(protocol::Refusal::AuthRejected, None),
+    ) {
+        Ok(published) => published,
+        Err(error) => {
+            tracing::warn!(%error, "refusal not published");
+            let _ = request.close(403).await;
+            return;
+        }
+    };
+    tokio::spawn(async move {
+        let _permit = permit;
+        // The handshake is part of what the linger bounds.
+        let session = tokio::time::timeout(
+            crate::refusal::LINGER,
+            request.with_publisher(&outgoing).ok(),
+        )
+        .await;
+        if let Ok(Ok(session)) = session {
+            crate::refusal::linger(published, async move {
+                session.closed().await;
+            })
+            .await;
+        }
+    });
+}
+
+async fn serve(request: moq_native::Request, options: &Options, ending: Ending) -> Result<()> {
     let mut blank: Blank = Default::default();
-    let result = stream(request, options, &mut blank).await;
+    let streaming = AtomicBool::new(false);
+    let mut stopped = ending.clone();
+    let result = tokio::select! {
+        result = stream(request, options, &mut blank, ending, &streaming) => result,
+        // Stopping before the desktop streams: nothing to tell yet. Once it
+        // streams, `stream` ends the session itself.
+        _ = async {
+            let _ = stopped.wait_for(Option::is_some).await;
+            if streaming.load(Ordering::Acquire) {
+                std::future::pending::<()>().await;
+            }
+        } => Ok(()),
+    };
     // Awaited, so the displays are back before the next session starts.
     #[cfg(target_os = "macos")]
     if let Some(blanker) = blank.take() {
@@ -168,7 +262,13 @@ async fn serve(request: moq_native::Request, options: &Options) -> Result<()> {
     result
 }
 
-async fn stream(request: moq_native::Request, options: &Options, blank: &mut Blank) -> Result<()> {
+async fn stream(
+    request: moq_native::Request,
+    options: &Options,
+    blank: &mut Blank,
+    mut ending: Ending,
+    streaming: &AtomicBool,
+) -> Result<()> {
     let outgoing = moq_net::Origin::random().produce();
     let incoming = moq_net::Origin::random().produce();
     let session = tokio::time::timeout(
@@ -189,6 +289,7 @@ async fn stream(request: moq_native::Request, options: &Options, blank: &mut Bla
         "updates",
         moq_net::track::Info::default().with_ordered(true),
     )?;
+    let mut end_updates = updates.clone();
     let (ready, mut first) = oneshot::channel();
     let output = Output {
         video,
@@ -266,6 +367,7 @@ async fn stream(request: moq_native::Request, options: &Options, blank: &mut Bla
         info.privacy_active = blank.is_some();
     }
     advertise_access(&mut info, controls.is_some(), options.clipboard);
+    info.session_end = true;
     let mut group = metadata.append_group()?;
     group.write_frame(moq_net::Timestamp::now(), serde_json::to_vec(&info)?)?;
     group.finish()?;
@@ -280,13 +382,34 @@ async fn stream(request: moq_native::Request, options: &Options, blank: &mut Bla
     let privacy = options.privacy_mode;
     #[cfg(not(target_os = "macos"))]
     let privacy = ();
-    let input = receive_input(incoming, updates, controls, &info, privacy, blank);
+    streaming.store(true, Ordering::Release);
+    // The client reads `Update::SessionEnded` (`ClientFeatures`).
+    let session_end = AtomicBool::new(false);
+    let input = receive_input(
+        incoming,
+        updates,
+        controls,
+        &info,
+        privacy,
+        blank,
+        &session_end,
+    );
     tokio::pin!(input);
     let mut check = tokio::time::interval(Duration::from_millis(200));
     loop {
         tokio::select! {
             _ = session.closed() => return Ok(()),
             result = &mut input => return result,
+            reason = async { ending.wait_for(Option::is_some).await.ok().and_then(|reason| *reason) } => {
+                let reason = reason.unwrap_or(EndReason::HostStopping);
+                return end_session(
+                    &mut end_updates,
+                    session_end.load(Ordering::Acquire),
+                    reason,
+                    session.closed(),
+                )
+                .await;
+            }
             _ = check.tick() => {
                 capture.error()?;
                 if let Some(Err(error)) = audio.as_mut().map(|audio| audio.error()) {
@@ -317,6 +440,39 @@ fn advertise_access(info: &mut Desktop, input: bool, clipboard: bool) {
         },
         others: 0,
     });
+}
+
+/// End a streaming session for `reason`: a client that reads it
+/// (`declared`) is told why, so it does not reconnect against the host's
+/// will, and closes the connection (`closed`) once it has; at most
+/// [`END_GRACE`] is given. Older clients see the close as a drop.
+async fn end_session<T>(
+    updates: &mut moq_net::track::Producer,
+    declared: bool,
+    reason: EndReason,
+    closed: impl std::future::Future<Output = T>,
+) -> Result<()> {
+    end_session_within(updates, declared, reason, closed, END_GRACE).await
+}
+
+async fn end_session_within<T>(
+    updates: &mut moq_net::track::Producer,
+    declared: bool,
+    reason: EndReason,
+    closed: impl std::future::Future<Output = T>,
+    grace: Duration,
+) -> Result<()> {
+    if !declared {
+        return Ok(());
+    }
+    let mut group = updates.append_group()?;
+    group.write_frame(
+        moq_net::Timestamp::now(),
+        serde_json::to_vec(&Update::SessionEnded { reason, text: None })?,
+    )?;
+    group.finish()?;
+    let _ = tokio::time::timeout(grace, closed).await;
+    Ok(())
 }
 
 fn notice(text: &str) -> Update {
@@ -434,6 +590,7 @@ async fn receive_input(
     #[cfg(target_os = "macos")] privacy: crate::screen_blank::PrivacyMode,
     #[cfg(not(target_os = "macos"))] _privacy: (),
     blank: &mut Blank,
+    session_end: &AtomicBool,
 ) -> Result<()> {
     #[cfg(not(target_os = "macos"))]
     let _ = blank;
@@ -482,6 +639,13 @@ async fn receive_input(
                 "motion ID on non-motion event"
             );
             deadline = tokio::time::Instant::now() + protocol::INPUT_TIMEOUT;
+            if let Event::ClientFeatures {
+                session_end: declared,
+                ..
+            } = &message.event
+            {
+                session_end.store(*declared, Ordering::Release);
+            }
             #[cfg(target_os = "macos")]
             if let Event::ClientFeatures { privacy: asks, .. } = &message.event
                 && let Some(update) = privacy_request(privacy, *asks, blank).await
@@ -503,6 +667,159 @@ async fn receive_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An `updates` track and the client's subscription to it.
+    async fn updates() -> Result<(
+        moq_net::broadcast::Producer,
+        moq_net::track::Producer,
+        moq_net::track::Subscriber,
+    )> {
+        let origin = moq_net::Origin::random().produce();
+        let mut broadcast = origin.create_broadcast("desktop", moq_net::broadcast::Route::new())?;
+        let track = broadcast.create_track(
+            "updates",
+            moq_net::track::Info::default().with_ordered(true),
+        )?;
+        broadcast.set_route(moq_net::broadcast::Route::announced())?;
+        let subscriber = origin
+            .consume()
+            .announced_broadcast("desktop")
+            .await
+            .context("not announced")?
+            .track("updates")?
+            .subscribe(None)
+            .await?;
+        Ok((broadcast, track, subscriber))
+    }
+
+    #[tokio::test]
+    async fn every_stop_reason_reaches_a_client_that_reads_it() -> Result<()> {
+        for reason in [EndReason::HostStopping, EndReason::AccountChanged] {
+            let (_broadcast, mut track, mut subscriber) = updates().await?;
+            // The client closes the connection once it has read why: the
+            // host goes on at once.
+            let (closed, close) = oneshot::channel::<()>();
+            let ended = tokio::spawn({
+                let mut track = track.clone();
+                async move { end_session(&mut track, true, reason, close).await }
+            });
+            let mut group = subscriber.recv_group().await?.context("no update")?;
+            let frame = protocol::read_frame(&mut group, protocol::MAX_CONTROL)
+                .await?
+                .context("empty update")?;
+            let update: Update = serde_json::from_slice(&frame)?;
+            update.validate()?;
+            assert!(
+                matches!(update, Update::SessionEnded { reason: got, text: None } if got == reason),
+                "{update:?}"
+            );
+            drop(closed);
+            ended.await??;
+            track.finish()?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_older_client_is_told_nothing() -> Result<()> {
+        let (_broadcast, mut track, mut subscriber) = updates().await?;
+        end_session(&mut track, false, EndReason::HostStopping, async {}).await?;
+        track.finish()?;
+        // The track ends without an update: the client sees the close.
+        assert!(subscriber.recv_group().await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_client_that_never_closes_does_not_hold_the_host() -> Result<()> {
+        let (_broadcast, mut track, mut subscriber) = updates().await?;
+        // The bound applies without the client's close: with none, at once.
+        end_session_within(
+            &mut track,
+            true,
+            EndReason::HostStopping,
+            std::future::pending::<()>(),
+            Duration::ZERO,
+        )
+        .await?;
+        // It was still told.
+        assert!(subscriber.recv_group().await?.is_some());
+        Ok(())
+    }
+
+    /// The signals that stop the host, as the sharing service sends them.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn stop_signals_carry_their_reason() -> Result<()> {
+        use futures_util::FutureExt;
+        for (signal, reason) in [
+            (libc::SIGUSR1, EndReason::AccountChanged),
+            (libc::SIGTERM, EndReason::HostStopping),
+        ] {
+            let stop = stopping();
+            tokio::pin!(stop);
+            // The first poll installs the handlers; only then is the
+            // signal sent (to this process, which they now catch).
+            assert!((&mut stop).now_or_never().is_none());
+            assert_eq!(unsafe { libc::raise(signal) }, 0);
+            assert_eq!(stop.await?, reason);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_client_declares_it_reads_session_ends() -> Result<()> {
+        let incoming = moq_net::Origin::random().produce();
+        let mut controls =
+            incoming.create_broadcast("controls", moq_net::broadcast::Route::new())?;
+        let mut input =
+            controls.create_track("input", moq_net::track::Info::default().with_ordered(true))?;
+        controls.set_route(moq_net::broadcast::Route::announced())?;
+        let mut send = |sequence: u64, event: &str| -> Result<()> {
+            let mut group = input.append_group()?;
+            group.write_frame(
+                moq_net::Timestamp::now(),
+                format!(r#"{{"sequence":{sequence},"event":{event}}}"#).into_bytes(),
+            )?;
+            group.finish()?;
+            Ok(())
+        };
+        send(0, r#"{"type":"client_features","session_end":true}"#)?;
+        // Answered in order: its reply says the declaration was read.
+        send(1, r#"{"type":"probe","id":7}"#)?;
+        let (_broadcast, track, mut replies) = updates().await?;
+        let declared = AtomicBool::new(false);
+        let mut blank: Blank = Default::default();
+        let info = Desktop::default();
+        #[cfg(target_os = "macos")]
+        let privacy = crate::screen_blank::PrivacyMode::Off;
+        #[cfg(not(target_os = "macos"))]
+        let privacy = ();
+        let receiving = receive_input(
+            incoming.clone(),
+            track,
+            None,
+            &info,
+            privacy,
+            &mut blank,
+            &declared,
+        );
+        let reply = tokio::select! {
+            result = receiving => anyhow::bail!("input stopped: {result:?}"),
+            group = replies.recv_group() => {
+                let mut group = group?.context("no reply")?;
+                protocol::read_frame(&mut group, protocol::MAX_CONTROL)
+                    .await?
+                    .context("empty reply")?
+            }
+        };
+        assert!(matches!(
+            serde_json::from_slice(&reply)?,
+            Update::Pong { id: 7, .. }
+        ));
+        assert!(declared.load(Ordering::Acquire));
+        Ok(())
+    }
 
     #[test]
     fn access_channels_are_independent() {
@@ -587,6 +904,7 @@ fn direct_viewer_decodes_a_live_stream() -> Result<()> {
     let pairing = directory.path().join("viewer.json");
     let runtime = tokio::runtime::Runtime::new()?;
     let (tx, rx) = std::sync::mpsc::channel();
+    let (_stop, ending) = watch::channel(None);
     let host = runtime.spawn(launch(
         Options {
             listen: "127.0.0.1:0".into(),
@@ -598,6 +916,7 @@ fn direct_viewer_decodes_a_live_stream() -> Result<()> {
             fps: 30,
             bitrate: 2000,
         },
+        ending,
         move |address, code| {
             let _ = tx.send((address.to_string(), code.to_owned()));
         },

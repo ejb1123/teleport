@@ -643,6 +643,7 @@ pub struct AccessStatus {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod server {
     use super::*;
+    use crate::protocol::Refusal;
     use opaque_ke::{
         ClientRegistration, ClientRegistrationFinishParameters, CredentialFinalization,
         CredentialRequest, ServerLogin, ServerLoginParameters, ServerRegistration, ServerSetup,
@@ -1687,10 +1688,21 @@ mod server {
             let mut issued = false;
             let mut system_login = false;
             if !saved && let Some(session) = sessions.get_mut(&hash) {
-                ensure!(
-                    !session.active && session.live(&record) && proof.accepts(session.kind.key()),
-                    "invalid, used or expired login credential"
-                );
+                // Typed for the client (`protocol::Refused`): a used or
+                // expired one asks to sign in again, like an unknown one.
+                let refusal = if !proof.accepts(session.kind.key()) {
+                    Some(Refusal::AuthRejected)
+                } else if session.active {
+                    Some(Refusal::SingleUseSpent)
+                } else if !session.live(&record) {
+                    Some(Refusal::Expired)
+                } else {
+                    None
+                };
+                if let Some(refusal) = refusal {
+                    return Err(anyhow::anyhow!("invalid, used or expired login credential")
+                        .context(refusal));
+                }
                 system_login = matches!(session.kind, LoginKind::System);
                 session.active = true;
             } else if !saved {
@@ -1702,12 +1714,20 @@ mod server {
                     .sessions
                     .get_mut(&hash)
                     .context("unauthorized session")?;
-                ensure!(
-                    session.started.is_none()
-                        && session.live(std::time::Instant::now())
-                        && proof.accepts(Some(&session.device_key)),
-                    "session ticket already used or expired"
-                );
+                let refusal = if !proof.accepts(Some(&session.device_key)) {
+                    Some(Refusal::AuthRejected)
+                } else if session.started.is_some() {
+                    Some(Refusal::SingleUseSpent)
+                } else if !session.live(std::time::Instant::now()) {
+                    Some(Refusal::Expired)
+                } else {
+                    None
+                };
+                if let Some(refusal) = refusal {
+                    return Err(
+                        anyhow::anyhow!("session ticket already used or expired").context(refusal)
+                    );
+                }
                 session.started = Some(std::time::Instant::now());
                 issued = true;
             }
@@ -2261,11 +2281,16 @@ mod server {
             // Only ticket sessions may unlock the desktop (--unlock-on-system-login).
             assert!(lease.system_login() && lease.owner());
             assert!(!state.begin_session(&state.legacy.token)?.system_login());
-            assert!(state.begin_session(&ticket.token).is_err());
+            // Refused with a reason the client can act on.
+            let refusal = |token: &str| {
+                crate::refusal::of(&state.begin_session(token).err().expect("refused"))
+            };
+            assert_eq!(refusal(&ticket.token), Refusal::SingleUseSpent);
             assert!(state.authorized(&ticket.token));
             drop(lease);
             assert!(!state.authorized(&ticket.token));
-            assert!(state.begin_session(&ticket.token).is_err());
+            // Gone with its session: as unknown as any other.
+            assert_eq!(refusal(&ticket.token), Refusal::AuthRejected);
 
             let expired = state.issue_system_session(generation)?;
             state
@@ -2276,7 +2301,7 @@ mod server {
                 .unwrap()
                 .deadline = std::time::Instant::now() - Duration::from_secs(1);
             assert!(!state.authorized(&expired.token));
-            assert!(state.begin_session(&expired.token).is_err());
+            assert_eq!(refusal(&expired.token), Refusal::Expired);
             let active = state.issue_system_session(generation)?;
             let _lease = state.begin_session(&active.token)?;
             state.revoke_all_devices()?;

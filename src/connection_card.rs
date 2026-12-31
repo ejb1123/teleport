@@ -825,7 +825,7 @@ pub fn fill_round(
 mod tests {
     use super::*;
     use crate::connection::{Context, Ended, Failure, Kind, Machine, Signal};
-    use crate::protocol::EndReason;
+    use crate::protocol::{EndReason, Refusal};
     use std::time::Instant;
 
     fn theme(dark: bool) -> Theme {
@@ -913,11 +913,26 @@ mod tests {
         states.push(("host-ended", by_host));
         let mut sign_in = Machine::start(auto).0;
         sign_in.failed(
-            Some(Failure::Refused),
-            "host rejected or closed this session".into(),
+            Some(Failure::Refused(Refusal::AuthRejected)),
+            "the host did not accept the sign-in".into(),
             now,
         );
         states.push(("sign-in", sign_in));
+        let mut declined = Machine::start(auto).0;
+        declined.failed(
+            Some(Failure::Refused(Refusal::NotApproved)),
+            "the host did not approve this device".into(),
+            now,
+        );
+        states.push(("declined", declined));
+        for (name, reason) in [
+            ("host-stopping", EndReason::HostStopping),
+            ("account-changed", EndReason::AccountChanged),
+        ] {
+            let mut ended = connected(auto);
+            ended.ended(Ended::ByHost { reason, text: None }, None);
+            states.push((name, ended));
+        }
         let mut ticket = connected(Kind {
             single_use: true,
             ..auto

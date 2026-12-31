@@ -73,6 +73,7 @@ mod protocol;
 #[cfg(target_os = "linux")]
 mod pw_cursor;
 mod redeem;
+mod refusal;
 mod relay;
 mod relay_enroll;
 #[cfg(target_os = "macos")]

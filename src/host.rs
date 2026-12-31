@@ -854,7 +854,10 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
                             Ok(member) => {
                                 admissions.spawn(admit(member, hub.clone(), join_sender.clone()));
                             }
-                            Err(error) => tracing::warn!(error = format!("{error:#}"), "relayed client refused"),
+                            Err((error, accepted)) => {
+                                tracing::warn!(error = format!("{error:#}"), "relayed client refused");
+                                refuse_relayed(link, *accepted, crate::refusal::of(&error));
+                            }
                         }
                     }
                     (None, _, Some(_)) => {
@@ -959,8 +962,7 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
             bool::from(crate::e2e::credential_hash(&supplied).ct_eq(&grant.credential))
         });
         if !authorized {
-            request.close().await;
-            tracing::warn!("rejected unauthorized client");
+            refuse_request(request, protocol::Refusal::AuthRejected);
             continue;
         }
         let lease = if let Some(access) = &access {
@@ -973,8 +975,8 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
             };
             match lease {
                 Ok(lease) => Some(lease),
-                Err(_) => {
-                    request.close().await;
+                Err(error) => {
+                    refuse_request(request, crate::refusal::of(&error));
                     continue;
                 }
             }
@@ -1007,7 +1009,7 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
             Some(lease) => match lease.access() {
                 Some(role) => role,
                 None => {
-                    request.close().await;
+                    refuse_request(request, protocol::Refusal::AuthRejected);
                     continue;
                 }
             },
@@ -1153,6 +1155,33 @@ impl Member {
         }
     }
 
+    /// Turn this connection away before it joined, saying why
+    /// ([`crate::refusal`]), and close it once the client has read it.
+    fn refuse(self, refusal: protocol::Refusal, text: Option<&str>) {
+        let refused = protocol::Refused::new(refusal, text);
+        let Some(permit) = crate::refusal::permit() else {
+            self.close();
+            return;
+        };
+        let published = match crate::refusal::publish(&self.outgoing, &refused) {
+            Ok(published) => published,
+            Err(error) => {
+                tracing::warn!(%error, "refusal not published");
+                self.close();
+                return;
+            }
+        };
+        let gone = self.departure();
+        tokio::spawn(async move {
+            let _permit = permit;
+            crate::refusal::linger(published, async move {
+                gone.await;
+            })
+            .await;
+            self.close();
+        });
+    }
+
     /// Disconnect (denied, kicked, revoked, refused).
     fn close(self) {
         if let Transport::Direct {
@@ -1166,20 +1195,97 @@ impl Member {
     }
 }
 
+/// Turn a connection away before anything is leased for it, saying why
+/// ([`crate::refusal`]): accepted only to read the reason, in the
+/// background, then closed.
+fn refuse_request(request: crate::p2p::Incoming, refusal: protocol::Refusal) {
+    tracing::warn!(%refusal, "rejected client");
+    tokio::spawn(async move {
+        let Some(_permit) = crate::refusal::permit() else {
+            request.close().await;
+            return;
+        };
+        let outgoing = moq_net::Origin::random().produce();
+        let published =
+            match crate::refusal::publish(&outgoing, &protocol::Refused::new(refusal, None)) {
+                Ok(published) => published,
+                Err(_) => {
+                    request.close().await;
+                    return;
+                }
+            };
+        // The handshake is part of what the linger bounds.
+        let session = tokio::time::timeout(
+            crate::refusal::LINGER,
+            request.ok(&outgoing, moq_net::Origin::random().produce()),
+        )
+        .await;
+        if let Ok(Ok(session)) = session {
+            crate::refusal::linger(published, async move {
+                session.closed().await;
+            })
+            .await;
+        }
+    });
+}
+
+/// [`refuse_request`] for a relayed client: the reason goes through its
+/// end-to-end bridge, kept until the client leaves the relay.
+fn refuse_relayed(
+    link: &crate::relay::Link,
+    accepted: crate::relay::Accepted,
+    refusal: protocol::Refusal,
+) {
+    let Some(permit) = crate::refusal::permit() else {
+        return;
+    };
+    let bridged = match crate::relay::host(link, &accepted) {
+        Ok(bridged) => bridged,
+        Err(error) => {
+            tracing::warn!(%error, "relayed refusal not sent");
+            return;
+        }
+    };
+    let published =
+        match crate::refusal::publish(&bridged.outgoing, &protocol::Refused::new(refusal, None)) {
+            Ok(published) => published,
+            Err(error) => {
+                tracing::warn!(%error, "relayed refusal not sent");
+                return;
+            }
+        };
+    let mut gone = bridged.gone.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        crate::refusal::linger(published, async move {
+            let _ = gone.wait_for(|left| *left).await;
+        })
+        .await;
+        drop((bridged, accepted));
+    });
+}
+
 /// A relayed client that has already proven the session keys (see
 /// `relay::intake`). Only now is the credential leased (claiming a
 /// single-use ticket); the desktop is captured once it joins.
+/// Refused: the reason, and the client to say it to.
 fn relayed_member(
     link: &crate::relay::Link,
     accepted: crate::relay::Accepted,
     access: &Arc<crate::access::ServerState>,
     hub: &crate::guests::Hub,
-) -> Result<Member> {
-    let lease = access
+) -> Result<Member, (anyhow::Error, Box<crate::relay::Accepted>)> {
+    let leased = access
         .begin_session_hash(accepted.credential.to_vec(), accepted.device_key.as_deref())
-        .context("relayed credential not usable")?;
-    let role = lease.access().context("relayed credential not usable")?;
-    let bridged = crate::relay::host(link, &accepted)?;
+        .and_then(|lease| {
+            let role = lease.access().context(protocol::Refusal::AuthRejected)?;
+            Ok((crate::relay::host(link, &accepted)?, lease, role))
+        })
+        .context("relayed credential not usable");
+    let (bridged, lease, role) = match leased {
+        Ok(leased) => leased,
+        Err(error) => return Err((error, Box::new(accepted))),
+    };
     let credential = accepted.credential;
     Ok(Member {
         id: hub.next_id(),
@@ -1211,7 +1317,7 @@ async fn admit(
     }
     // The role now, not when the connection was leased.
     let Some(role) = member.current_role() else {
-        member.close();
+        member.refuse(protocol::Refusal::AuthRejected, None);
         return;
     };
     member.role = role;
@@ -1221,7 +1327,10 @@ async fn admit(
         && hub.blocked(device)
     {
         tracing::info!(session = member.id, guest = %member.role.name, "guest refused for now (recently denied or kicked)");
-        member.close();
+        member.refuse(
+            protocol::Refusal::NotApproved,
+            Some("The host recently declined or disconnected this device"),
+        );
         return;
     }
     // Trusted guests skip approval only while an owner is there, unless the
@@ -1265,7 +1374,17 @@ async fn admit(
                 "session_refused",
                 serde_json::json!({"session": member.id, "name": member.role.name, "reason": format!("{outcome:?}")}),
             );
-            member.close();
+            let (refusal, text) = if outcome == Approval::Allowed {
+                (protocol::Refusal::AuthRejected, None)
+            } else if outcome == Approval::TimedOut {
+                (
+                    protocol::Refusal::NotApproved,
+                    Some("Nobody at the host answered in time"),
+                )
+            } else {
+                (protocol::Refusal::NotApproved, None)
+            };
+            member.refuse(refusal, text);
             return;
         }
         tracing::info!(session = member.id, guest = %member.role.name, "guest approved");
@@ -1501,12 +1620,32 @@ impl Shared {
     }
 }
 
+/// The typed refusal for [`Members::join`]'s `reason`; `None` for a
+/// failure here, which the client may retry.
+fn join_refusal(reason: &str) -> Option<protocol::Refusal> {
+    use protocol::Refusal;
+    Some(match reason {
+        "the host's session limit is reached" | "no gamepad slots left" => Refusal::Full,
+        "device access revoked" => Refusal::AuthRejected,
+        "trusted guest, but no owner is connected any more" => Refusal::NotApproved,
+        "invalid connection request"
+        | "SSH agent forwarding is only for the first session"
+        | "the shared stream's dynamic range differs" => Refusal::Unsupported,
+        _ => return None,
+    })
+}
+
+/// [`Members::detach`]'s reason when the host shuts down.
+const HOST_STOPPING: &str = "the host is stopping";
+
 /// The typed reason a client gets for [`Members::detach`]'s `reason`.
 fn end_reason(reason: &str) -> protocol::EndReason {
     match reason {
         "disconnected by the host" => protocol::EndReason::ByHost,
         "idle" => protocol::EndReason::Idle,
         "the last owner left" => protocol::EndReason::OwnerLeft,
+        "device access revoked" => protocol::EndReason::Revoked,
+        HOST_STOPPING => protocol::EndReason::HostStopping,
         _ => protocol::EndReason::Unsupported,
     }
 }
@@ -2093,6 +2232,28 @@ impl Members {
 
     /// [`Self::detach`], then the session policy: guests leave with the
     /// last owner (unless kept).
+    /// The host is shutting down: every session is told so (clients that
+    /// read it do not reconnect against it) and closes.
+    async fn end_all(&mut self, capture: &mut Capture) {
+        let departures: Vec<_> = self
+            .sessions
+            .values()
+            .map(|session| session.member.departure())
+            .collect();
+        for id in self.order.clone() {
+            self.detach(
+                id,
+                HOST_STOPPING,
+                Some("The host is shutting down".into()),
+                capture,
+            )
+            .await;
+        }
+        // Each client closes once it has read why; that is the signal.
+        // `CLOSE_GRACE` bounds a client that never does.
+        let _ = tokio::time::timeout(CLOSE_GRACE, futures_util::future::join_all(departures)).await;
+    }
+
     async fn remove(
         &mut self,
         id: crate::guests::SessionId,
@@ -2327,13 +2488,18 @@ impl Members {
         events: &tokio::sync::mpsc::Sender<(crate::guests::SessionId, Event)>,
         departures: &Departures,
     ) -> Option<crate::guests::SessionId> {
+        // Typed where the client can act on it; a bare close (a failure
+        // here) reads as a drop and is tried again.
         let refuse = |member: Member, reason: &str| {
             tracing::warn!(session = member.id, name = %member.role.name, reason, "session refused");
             crate::events::emit(
                 "session_refused",
                 serde_json::json!({"session": member.id, "name": member.role.name, "reason": reason}),
             );
-            member.close();
+            match join_refusal(reason) {
+                Some(refusal) => member.refuse(refusal, None),
+                None => member.close(),
+            }
             None
         };
         if self.sessions.len() >= self.policy.max_sessions {
@@ -3395,7 +3561,11 @@ async fn run_session(
                     members.publish(hub);
                 }
                 Some(Command::Approvals) => members.sync_approvals(hub),
-                Some(Command::Shutdown) | None => return Ok(None),
+                Some(Command::Shutdown) => {
+                    members.end_all(capture).await;
+                    return Ok(None);
+                }
+                None => return Ok(None),
             },
             shape = async {
                 match cursor_watcher.as_mut() {
@@ -4495,6 +4665,9 @@ fn desktop_for_monitor(
         virtual_monitor: capture.virtual_monitors_available(),
         privacy_mode: options.privacy_available,
         privacy_active: capture.privacy(),
+        // Sends SessionEnded to clients that declare it; they send
+        // ClientFeatures to this host anyway (`keyframe_requests`).
+        session_end: true,
         microphone: false,
         audio_options: true,
         audio_surround: true,
@@ -5171,6 +5344,51 @@ async fn ordered_group(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_removal_with_a_notice_has_its_typed_reason() {
+        use protocol::EndReason;
+        for (reason, typed) in [
+            ("disconnected by the host", EndReason::ByHost),
+            ("idle", EndReason::Idle),
+            ("the last owner left", EndReason::OwnerLeft),
+            ("device access revoked", EndReason::Revoked),
+            (HOST_STOPPING, EndReason::HostStopping),
+            (
+                "client cannot decode the shared stream",
+                EndReason::Unsupported,
+            ),
+        ] {
+            assert_eq!(end_reason(reason), typed, "{reason}");
+        }
+    }
+
+    #[test]
+    fn join_refusals_are_typed_and_failures_are_not() {
+        use protocol::Refusal;
+        for (reason, refusal) in [
+            ("the host's session limit is reached", Some(Refusal::Full)),
+            ("no gamepad slots left", Some(Refusal::Full)),
+            ("device access revoked", Some(Refusal::AuthRejected)),
+            (
+                "trusted guest, but no owner is connected any more",
+                Some(Refusal::NotApproved),
+            ),
+            ("invalid connection request", Some(Refusal::Unsupported)),
+            (
+                "SSH agent forwarding is only for the first session",
+                Some(Refusal::Unsupported),
+            ),
+            (
+                "the shared stream's dynamic range differs",
+                Some(Refusal::Unsupported),
+            ),
+            // A failure here: the client tries again.
+            ("publishing failed", None),
+        ] {
+            assert_eq!(join_refusal(reason), refusal, "{reason}");
+        }
+    }
 
     #[test]
     fn cap_accounts_for_each_screen_and_viewer() -> Result<()> {

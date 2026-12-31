@@ -324,9 +324,18 @@ fn save_account(identity: &Path, username: &str, password: &str) -> anyhow::Resu
         .context("no answer from the sharing service")?;
     ensure!(state.accepting && state.host_running, BUSY);
     let stopped = (|| {
-        let mut state = crate::daemon::call(&directory, &Call::SetAccepting(false))?
-            .state
-            .context("no answer from the sharing service")?;
+        // Sessions are told the account changed, so their clients ask to
+        // sign in again rather than reconnect.
+        let reply = match crate::daemon::call(&directory, &Call::StopForAccount) {
+            Ok(reply) => reply,
+            // A sharing service from before it closes the connection
+            // unanswered (its own errors and refusals are answers).
+            Err(error) if older_service(&error) => {
+                crate::daemon::call(&directory, &Call::SetAccepting(false))?
+            }
+            Err(error) => return Err(error),
+        };
+        let mut state = reply.state.context("no answer from the sharing service")?;
         while state.host_running {
             state = crate::daemon::wait_change(&directory, state.generation)?
                 .state
@@ -340,6 +349,14 @@ fn save_account(identity: &Path, username: &str, password: &str) -> anyhow::Resu
     ensure!(saved? == Saved::Saved, "{BUSY} Nothing was changed.");
     restarted.context("Account saved, but sharing did not start again. Click Start.")?;
     Ok("Account saved. Sharing restarted with it.".into())
+}
+
+/// The sharing service closed the connection without an answer: one that
+/// predates the call it was sent.
+fn older_service(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::UnexpectedEof)
 }
 
 fn run(identity: &Path, job: Job) -> Event {
@@ -1398,5 +1415,16 @@ mod tests {
         let mut host = MacHost::sample();
         host.dismiss();
         assert!(!host.reminder());
+    }
+
+    #[test]
+    fn only_an_unanswered_call_falls_back_to_a_plain_stop() {
+        let unanswered =
+            anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+        assert!(older_service(&unanswered));
+        // A refusal or cancelled password prompt is an answer: not asked twice.
+        assert!(!older_service(&anyhow::anyhow!(
+            "Not authorized. No change was made."
+        )));
     }
 }

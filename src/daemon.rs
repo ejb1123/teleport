@@ -118,6 +118,11 @@ pub enum Call {
     Host(Request),
     State,
     SetAccepting(bool),
+    /// `SetAccepting(false)` for a change of this computer's Teleport
+    /// account (macOS): the host tells its sessions why they end, so their
+    /// clients ask to sign in again. Daemons from before it close the
+    /// connection unanswered; callers then send `SetAccepting(false)`.
+    StopForAccount,
     /// Override one setting locally; `None` returns it to the system's value.
     SetConfig {
         key: String,
@@ -138,7 +143,7 @@ impl Call {
     pub fn action(&self, owner: bool) -> Action {
         match self {
             Self::State | Self::WaitChange { .. } | Self::AccountReady => Action::Status,
-            Self::SetAccepting(_) => Action::Service,
+            Self::SetAccepting(_) | Self::StopForAccount => Action::Service,
             Self::SetConfig { .. } => Action::Configure,
             Self::Host(request) => platform::host_action(request, owner),
         }
@@ -421,6 +426,10 @@ enum ToAgent {
     Configure {
         accepting: bool,
         args: Vec<String>,
+        /// The host stops for an account change (`Call::StopForAccount`).
+        /// Agents from before it ignore the field and stop it plainly.
+        #[serde(default)]
+        account_changed: bool,
     },
     /// This user's session may not run the host; do not try again.
     Refused {
@@ -499,15 +508,20 @@ impl Daemon {
             settings: self.config.settings(),
         }
     }
-    fn configure(&self) -> Result<Zeroizing<Vec<u8>>> {
+    fn configure(&self, account_changed: bool) -> Result<Zeroizing<Vec<u8>>> {
         Ok(Zeroizing::new(serde_json::to_vec(&ToAgent::Configure {
             accepting: self.config.local.accepting,
             args: self.config.args(),
+            account_changed,
         })?))
     }
     /// Tell the connected agent about a change.
     async fn push(&self) {
-        if let (Some(agent), Ok(message)) = (&self.agent, self.configure()) {
+        self.push_for(false).await;
+    }
+    /// [`Self::push`]; `account_changed`: a stop is for an account change.
+    async fn push_for(&self, account_changed: bool) {
+        if let (Some(agent), Ok(message)) = (&self.agent, self.configure(account_changed)) {
             let _ = agent.sender.send(message).await;
         }
     }
@@ -709,6 +723,13 @@ async fn handle(daemon: &Arc<Mutex<Daemon>>, call: &mut Call) -> Result<Reply> {
             daemon.push().await;
             daemon.changed();
         }
+        Call::StopForAccount => {
+            let mut daemon = daemon.lock().await;
+            daemon.config.local.accepting = false;
+            save_local(&daemon.local_path, &daemon.config.local)?;
+            daemon.push_for(true).await;
+            daemon.changed();
+        }
         Call::SetConfig { key, value } => {
             let mut daemon = daemon.lock().await;
             ensure!(
@@ -800,7 +821,7 @@ async fn agent_link(daemon: Arc<Mutex<Daemon>>, stream: UnixStream) -> Result<()
             daemon.agent.as_ref().is_none_or(|a| a.uid == uid),
             "another user's desktop already runs the host"
         );
-        sender.send(daemon.configure()?).await.ok();
+        sender.send(daemon.configure(false)?).await.ok();
         daemon.agent = Some(AgentLink {
             uid,
             user: user.clone(),
@@ -1016,12 +1037,24 @@ struct Host {
     missing: Option<Missing>,
 }
 
+/// The signal that stops the host for an account change: the macOS host
+/// tells its sessions so (`direct_host`). Other hosts only know SIGTERM.
+const ACCOUNT_CHANGED: libc::c_int = if cfg!(target_os = "macos") {
+    libc::SIGUSR1
+} else {
+    libc::SIGTERM
+};
+
 impl Host {
     async fn stop(&mut self) {
+        self.stop_with(libc::SIGTERM).await;
+    }
+    /// Stop the host with `signal` (SIGTERM, or [`ACCOUNT_CHANGED`]).
+    async fn stop_with(&mut self, signal: libc::c_int) {
         if let Some(mut child) = self.child.take() {
             if let Some(pid) = child.id() {
-                // The host ends its sessions and restores monitors on SIGTERM.
-                unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+                // The host ends its sessions and restores monitors on it.
+                unsafe { libc::kill(pid as i32, signal) };
             }
             // A host that does not exit within this is hung: no signal
             // tells that apart from a slow exit.
@@ -1256,12 +1289,12 @@ async fn serve_daemon(
                 let frame = frame?;
                 match serde_json::from_slice(&frame)? {
                     ToAgent::Refused { reason } => return Err(Refused(reason).into()),
-                    ToAgent::Configure { accepting, args } => {
+                    ToAgent::Configure { accepting, args, account_changed } => {
                         let restart = args != host.args;
                         host.accepting = accepting;
                         host.args = args;
                         if !accepting || restart {
-                            host.stop().await;
+                            host.stop_with(if account_changed { ACCOUNT_CHANGED } else { libc::SIGTERM }).await;
                         }
                         if !accepting {
                             host.needs_setup = false;
@@ -1756,11 +1789,43 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_for_an_account_change_reaches_the_agent_and_older_ones_read_it() {
+        let message = serde_json::to_vec(&ToAgent::Configure {
+            accepting: false,
+            args: Vec::new(),
+            account_changed: true,
+        })
+        .unwrap();
+        assert!(matches!(
+            serde_json::from_slice(&message).unwrap(),
+            ToAgent::Configure {
+                accepting: false,
+                account_changed: true,
+                ..
+            }
+        ));
+        // From a daemon that predates it: a plain stop.
+        let older = br#"{"Configure":{"accepting":false,"args":[]}}"#;
+        assert!(matches!(
+            serde_json::from_slice(older).unwrap(),
+            ToAgent::Configure {
+                account_changed: false,
+                ..
+            }
+        ));
+        assert_ne!(ACCOUNT_CHANGED, libc::SIGKILL);
+        #[cfg(target_os = "macos")]
+        assert_eq!(ACCOUNT_CHANGED, libc::SIGUSR1);
+    }
+
+    #[test]
     fn each_request_needs_the_right_authorization() {
         let host = |request| Call::Host(request);
         assert_eq!(Call::State.action(false), Action::Status);
         assert_eq!(host(Request::Status).action(false), Action::Status);
         assert_eq!(Call::SetAccepting(false).action(true), Action::Service);
+        assert_eq!(Call::StopForAccount.action(true), Action::Service);
+        assert_eq!(Call::StopForAccount.action(false), Action::Service);
         assert_eq!(
             Call::SetConfig {
                 key: "listen".into(),
