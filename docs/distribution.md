@@ -42,7 +42,7 @@ yet (see "Release artifacts").
 | Any glibc Linux | AppImage (below), or `tar -xzf teleport-VERSION-x86_64-linux.tar.gz` and run `teleport-VERSION-x86_64-linux/AppRun` | AppImage: Ubuntu 22.04, Fedora 44; tarball: Debian 12, Arch: doctor, loopback session |
 | Any Linux with Flatpak (client) | `flatpak install --user ./Teleport-VERSION-x86_64.flatpak` | 2026-10-17 locally (doctor, loopback in the sandbox); the release job is not run yet |
 | macOS 11+ (client) | open the .dmg and drag Teleport to Applications, or `brew install --cask ejb1123/teleport/teleport-desktop` | not tested: no Mac; the release job runs doctor; `brew audit` of the cask passes |
-| NixOS | the flake (see "Opt-in NixOS graphical-session service") | CI (`nix build`) |
+| NixOS | the flake (see "NixOS host service") | CI (`nix build`) |
 
 Then start `teleport` (the launcher, also in the desktop menu) on the client,
 and on the host follow "Debian, Ubuntu, Fedora: .deb and .rpm" below for the
@@ -140,7 +140,7 @@ journalctl --user -u teleport-desktop -f
 Follow [Native launcher](#native-launcher) to set up the host account and connect. KDE pre-authorisation, which the NixOS
 module's `preauthorizeRemoteDesktop` does at every start:
 `flatpak permission-set kde-authorized remote-desktop dev.teleport.Host yes`
-(see "Opt-in NixOS graphical-session service" for what it allows). Uninstalling
+(see "NixOS host service" for what it allows). Uninstalling
 leaves the group and per-user state in `~/.local/state/teleport`.
 
 For optional **Advanced → System login**, add `--system-auth-helper /usr/lib/teleport/teleport-pam`
@@ -458,7 +458,7 @@ store paths, plugins that need extra entitlements).
 **Nix-dependent launcher** (a wrapper script around the store binary) for
 people who use Nix: keep it in a Nix profile so its closure stays installed.
 
-## Opt-in NixOS graphical-session service
+## NixOS host service
 
 Add the flake's `nixosModules.default` to your configuration imports, then:
 
@@ -474,7 +474,10 @@ services.teleport-desktop = {
 # networking.firewall.allowedTCPPorts = [ 4443 ];
 ```
 
-This is a user service tied to an existing graphical login; it neither enables
+The module runs [the always-on host service](system-service.md): a system
+daemon that owns the settings and admin access, and an agent in the graphical
+session that runs the host (`mode = "user"` gives the session-only host of
+0.10 and earlier). The host is tied to an existing graphical login; it neither enables
 automatic login nor creates a login-screen desktop. It preserves host identity
 under `~/.local/state/teleport/host`. Set up the host account and sign in
 as described under [Native launcher](#native-launcher). The initial Wayland portal request requires local consent.

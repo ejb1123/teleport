@@ -1,5 +1,9 @@
 # Teleport release notes
 
+## Unreleased
+
+- **NixOS: the always-on host service is the default.** `services.teleport-desktop.mode` is now `"system"` unless you set it: `teleportd` runs from boot and the session runs an agent that starts the host. Move options that are now settings out of `extraArgs` (for example `audioSource` for `--audio-source`); the module names them. After the switch, restart the session service once (`systemctl --user restart teleport-desktop`) or log in again. `mode = "user"` keeps the session-only host. See docs/system-service.md.
+
 ## 0.10.0
 
 - One **Settings** window: stream settings and, on Linux hosts, this computer's host settings (account, trusted devices, Quick Support, sessions and sign-in security) share a sidebar. **Host settings** and `teleport host-manager` open it at the host sections.
