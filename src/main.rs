@@ -12,6 +12,7 @@ mod clipboard;
 mod congestion;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod daemon;
+mod direct_dial;
 #[cfg(any(windows, target_os = "macos", all(test, target_os = "linux")))]
 mod direct_host;
 mod discovery;

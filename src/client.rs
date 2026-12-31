@@ -651,12 +651,10 @@ async fn connect_via(
             session
         }
         _ => {
-            let client = config
-                .init()?
-                .with_publisher(&outgoing)
-                .with_subscriber(incoming.clone());
             tracing::info!(address = %options.address, "connecting with pinned TLS certificate");
-            let attempt = client.connect(url);
+            // Dialled so that a host's close reason reaches the errors below
+            // (see `direct_dial`).
+            let attempt = crate::direct_dial::connect(&config, url, &outgoing, incoming.clone());
             let result = match direct_timeout {
                 Some(limit) => match tokio::time::timeout(limit, attempt).await {
                     Ok(result) => result,
@@ -670,10 +668,10 @@ async fn connect_via(
             match result {
                 Ok(session) => session,
                 Err(error) if direct_timeout.is_some() => {
-                    return Err(anyhow::Error::from(error).context(DirectUnreachable));
+                    return Err(error.context(DirectUnreachable));
                 }
                 Err(error) => {
-                    return Err(anyhow::Error::from(error).context(
+                    return Err(error.context(
                         "QUIC connection failed; check address, saved sign-in and UDP firewall",
                     ));
                 }

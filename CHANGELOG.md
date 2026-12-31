@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Linux hosts: a client whose session the host ends is told why. When the host's session failed (for example the capture or encoder would not start), its clients used to see only "host closed the session ... dropped (code 0)"; the connection now closes with the host's error, which the host also logs as "session ended by the host".
+- Clients report the reason a host gives when it closes a direct connection. About one close in seven came out as "connection error: closed": the client's own teardown replaced the host's reason (web-transport-quinn's raw-QUIC close). Direct connections are now dialled so that a close after the host's leaves its reason in place.
 - `tools/homebrew-tap.sh` runs on macOS: it uses BSD-compatible `sed` and falls back to `shasum -a 256` where `sha256sum` is missing. Its output is unchanged.
 
 ## 0.12.0
