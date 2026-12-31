@@ -168,6 +168,12 @@ pub enum Request {
     },
     TakeControl,
     ReleaseControl,
+    /// The status once something it shows has changed since `generation`
+    /// (`Response::generation`); at once when it already has. Hosts older
+    /// than this answer "invalid admin request".
+    WaitChange {
+        generation: u64,
+    },
 }
 impl Request {
     pub fn clear_password(&mut self) {
@@ -214,6 +220,9 @@ pub struct Response {
     /// A newly created invite's link: as secret as a pairing code.
     #[serde(default)]
     pub invite: Option<String>,
+    /// Changes when anything above may have (`Request::WaitChange`).
+    #[serde(default)]
+    pub generation: u64,
 }
 #[derive(Serialize, Deserialize)]
 pub struct Device {
@@ -369,6 +378,18 @@ fn socket_address(directory: &Path) -> Result<(std::fs::File, PathBuf)> {
     Ok((directory, address))
 }
 pub fn call(directory: &Path, request: &Request) -> Result<Response> {
+    // A host that has not answered by then is hung: nothing else would tell.
+    exchange(directory, request, Some(Duration::from_secs(15)))
+}
+
+/// The host's status once it has changed since `generation` (0: at once).
+/// No time limit: it answers when something changes, and a host that stops
+/// closes the connection.
+pub fn wait_change(directory: &Path, generation: u64) -> Result<Response> {
+    exchange(directory, &Request::WaitChange { generation }, None)
+}
+
+fn exchange(directory: &Path, request: &Request, wait: Option<Duration>) -> Result<Response> {
     use std::io::{Read, Write};
     use std::os::{
         fd::AsRawFd,
@@ -403,7 +424,7 @@ pub fn call(directory: &Path, request: &Request) -> Result<Response> {
             && credentials.uid == unsafe { libc::geteuid() },
         "admin server belongs to another user"
     );
-    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+    stream.set_read_timeout(wait)?;
     stream.set_write_timeout(Some(Duration::from_secs(15)))?;
     let data = Zeroizing::new(serde_json::to_vec(request)?);
     ensure!(data.len() <= 8192, "admin request too large");
@@ -760,6 +781,10 @@ impl Control {
     }
     async fn request(self: &Arc<Self>, request: Request) -> Result<Response> {
         use crate::guests::Command;
+        let changes = !matches!(
+            request,
+            Request::Status | Request::Sessions | Request::WaitChange { .. }
+        );
         let mut code = None;
         let mut relay_pairing = None;
         let mut invite = None;
@@ -803,7 +828,7 @@ impl Control {
             }
             Request::TakeControl => self.hub.command(Command::TakeControl)?,
             Request::ReleaseControl => self.hub.command(Command::ReleaseControl)?,
-            Request::Status => (),
+            Request::Status | Request::WaitChange { .. } => (),
             Request::OpenPairing | Request::OpenSupport | Request::OpenSupportWith { .. } => {
                 // A pairing code enrolls an owner device; guests watch the
                 // screen it would be shown on.
@@ -890,6 +915,11 @@ impl Control {
                 self.hub.poke(Command::Refresh);
             }
         }
+        if changes {
+            self.hub.changed();
+        }
+        // Before the status: a change after this is seen by the next wait.
+        let generation = self.hub.generation();
         let status = self.access.status();
         Ok(Response {
             error: None,
@@ -926,6 +956,7 @@ impl Control {
             approvals: self.hub.approvals(),
             invites: self.access.invites(),
             invite,
+            generation,
         })
     }
     async fn network(self: Arc<Self>) -> Result<()> {
@@ -938,6 +969,7 @@ impl Control {
                         || c.generation != self.epoch.load(Ordering::SeqCst)
                 }) {
                     network.code = None;
+                    self.hub.changed();
                 }
                 if network.code.is_none()
                     && self.access.status().username.is_none()
@@ -962,9 +994,24 @@ impl Control {
                 self.exchange(stream, peer.ip(), false),
             );
             tokio::select! { _ = exchange => (), _ = self.changed.notified() => () }
+            // A device paired, an invite redeemed or a code attempt used.
+            self.hub.changed();
         }
     }
 }
+/// Write one admin answer.
+async fn respond(stream: &mut tokio::net::UnixStream, result: Result<Response>) -> Result<()> {
+    let response = result.unwrap_or_else(|e| Response {
+        error: Some(e.to_string()),
+        ..Default::default()
+    });
+    let data = serde_json::to_vec(&response)?;
+    ensure!(data.len() <= 65536, "admin response too large");
+    stream.write_u32(data.len() as u32).await?;
+    stream.write_all(&data).await?;
+    Ok(())
+}
+
 #[cfg(test)]
 pub async fn start(
     directory: &Path,
@@ -1054,26 +1101,41 @@ pub async fn start_with_system(
             {
                 continue;
             }
-            let _ = tokio::time::timeout(Duration::from_secs(15), async {
+            let read = tokio::time::timeout(Duration::from_secs(15), async {
                 let length = stream.read_u32().await? as usize;
                 ensure!(length <= 8192, "admin request too large");
                 let mut data = Zeroizing::new(vec![0; length]);
                 stream.read_exact(&mut data).await?;
-                let parsed = serde_json::from_slice(&data);
+                let parsed = serde_json::from_slice::<Request>(&data).ok();
                 data.zeroize();
-                let result = match parsed {
-                    Ok(request) => admin.request(request).await,
-                    Err(_) => anyhow::bail!("invalid admin request"),
-                };
-                let response = result.unwrap_or_else(|e| Response {
-                    error: Some(e.to_string()),
-                    ..Default::default()
+                Ok::<_, anyhow::Error>(parsed)
+            })
+            .await;
+            let Ok(Ok(parsed)) = read else {
+                continue;
+            };
+            // A wait for a change answers later: not in the way of other
+            // requests, and over when the caller closes the connection.
+            if let Some(Request::WaitChange { generation }) = parsed {
+                let admin = admin.clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        () = admin.hub.wait_change(generation) => (),
+                        _ = stream.readable() => return,
+                    }
+                    let result = admin.request(Request::Status).await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(15), respond(&mut stream, result))
+                            .await;
                 });
-                let data = serde_json::to_vec(&response)?;
-                ensure!(data.len() <= 65536, "admin response too large");
-                stream.write_u32(data.len() as u32).await?;
-                stream.write_all(&data).await?;
-                Ok::<_, anyhow::Error>(())
+                continue;
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(15), async {
+                let result = match parsed {
+                    Some(request) => admin.request(request).await,
+                    None => Err(anyhow::anyhow!("invalid admin request")),
+                };
+                respond(&mut stream, result).await
             })
             .await;
         }
@@ -1270,6 +1332,44 @@ mod tests {
         Ok(())
     }
 
+    /// The settings window follows the host without asking on a timer: a
+    /// wait answers when something changes, and other requests are answered
+    /// meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wait_for_a_change_answers_with_the_change() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
+        let pairing = crate::protocol::Pairing {
+            token: "a".repeat(64),
+            fingerprint: "b".repeat(64),
+            device_key: None,
+        };
+        let access = crate::access::ServerState::open(directory.path(), pairing.clone())?;
+        let reservation = TcpListener::bind("127.0.0.1:0").await?;
+        let address = reservation.local_addr()?;
+        drop(reservation);
+        let (_service, control) = start(directory.path(), address, pairing, access).await?;
+        let path = directory.path().to_owned();
+        // 0 is never current: the first wait answers at once.
+        let first = tokio::task::spawn_blocking(move || wait_change(&path, 0)).await??;
+        let generation = first.generation;
+        let path = directory.path().to_owned();
+        let waiting = tokio::task::spawn_blocking(move || wait_change(&path, generation));
+        let path = directory.path().to_owned();
+        let status = tokio::task::spawn_blocking(move || call(&path, &Request::Status)).await??;
+        assert_eq!(status.generation, generation, "a look changes nothing");
+        assert!(!waiting.is_finished());
+        control.request(Request::ClosePairing).await?;
+        let changed = waiting.await??;
+        assert_ne!(changed.generation, generation);
+        // Answers from hosts before this have no generation.
+        let old: Response = serde_json::from_str(
+            r#"{"error":null,"listen":"","fingerprint":"","username":null,"devices":[],"pairing_open":false,"code":null}"#,
+        )?;
+        assert_eq!(old.generation, 0);
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn local_admin_and_revocable_code_enrollment() -> Result<()> {
         let directory = tempfile::tempdir()?;
@@ -1403,6 +1503,7 @@ mod tests {
             key: Some("relay key".into()),
             stun_listen: Some("off".into()),
             no_namespace_discovery: false,
+            prometheus: Default::default(),
         }));
         let endpoint = crate::relay::Endpoint {
             url: format!("moqt://{relay_address}").parse()?,

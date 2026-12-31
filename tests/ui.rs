@@ -995,9 +995,17 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
             .env("SDL_RENDER_DRIVER", "opengl")
             .env("TELEPORT_THEME", "dark")
             .env("SDL_OPENGL_LIBRARY", "/nonexistent/libGL.so")
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
+    // Each "desktop connected" line the client prints (the launcher reads
+    // the same lines): a reconnect is observed, not waited for.
+    let mut client_output = support::Output::follow(&mut client.0, "client");
+    let connected = |output: &mut support::Output, what: &str| {
+        output.expect(what, |line| line.contains("desktop connected"));
+    };
+    connected(&mut client_output, "the first session");
     let first = desktop_window(
         &connection,
         root,
@@ -1210,27 +1218,33 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
     // `first` is alive: no DestroyNotify for it so far is about it.
     discard_events(&connection);
     click(&connection, root, first, 868, 40);
-    // SDL may reuse the same X resource ID after rebuilding its video context.
-    // Observe actual destruction, then wait for a newly connected desktop title.
-    loop {
-        if let x11rb::protocol::Event::DestroyNotify(event) =
-            support::next_x_event(&connection, "the first desktop window's destruction")
-            && event.window == first
-        {
-            break;
+    // Reconnecting keeps the session window: the connection card shows in
+    // it and the new session takes it over.
+    connected(&mut client_output, "the reconnected session");
+    // Every event so far has arrived (a round trip): none destroyed `first`.
+    connection.get_input_focus().unwrap().reply().unwrap();
+    while let Some(event) = connection.poll_for_event().unwrap() {
+        if let x11rb::protocol::Event::DestroyNotify(event) = event {
+            assert_ne!(
+                event.window, first,
+                "reconnect destroyed the session window"
+            );
         }
     }
-    let second = desktop_window(
-        &connection,
-        root,
-        &mut client,
-        "Teleport - Remote Desktop",
-        None,
+    assert_eq!(
+        desktop_window(
+            &connection,
+            root,
+            &mut client,
+            "Teleport - Remote Desktop",
+            None,
+        ),
+        first
     );
-    click(&connection, root, second, 900, 40);
+    click(&connection, root, first, 900, 40);
     wait_exit(&mut client);
     // Not to take the client's window for the launcher's ("Teleport").
-    wait_destroyed(&connection, root, second);
+    wait_destroyed(&connection, root, first);
 
     let mut launcher = Process(
         teleport(&display_name)

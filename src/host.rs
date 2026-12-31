@@ -123,6 +123,8 @@ pub struct Options {
     /// Private host identity directory. Defaults to ~/.local/state/teleport/host for normal startup.
     #[arg(long, conflicts_with = "pairing_file")]
     pub identity_dir: Option<PathBuf>,
+    #[command(flatten)]
+    pub prometheus: crate::prometheus::HostOption,
     /// Enable System login with an installed, host-native PAM
     /// helper: /usr/lib/teleport/teleport-pam from the .deb, .rpm and Arch
     /// packages (system-login.md).
@@ -421,6 +423,12 @@ pub async fn run(mut options: Options) -> Result<()> {
     if let Some(directory) = &options.identity_dir {
         crate::identity::open(directory)?;
     }
+    crate::prometheus::start_logged(
+        crate::prometheus::Role::Host,
+        options.prometheus.prometheus.as_deref(),
+        0,
+        options.identity_dir.as_deref(),
+    );
     // A host that died in privacy mode may have left the monitors off (its
     // guard normally turns them back on).
     options.privacy_state =
@@ -442,14 +450,27 @@ pub async fn run(mut options: Options) -> Result<()> {
         crate::session_lock::warn_unless_preauthorized().await;
     }
     crate::kms::set_device(options.kms_device.clone());
-    let mut capture = Capture::open_host(
+    let capture = Capture::open_host(
         &options.source,
         options.restore_token.as_deref(),
         options.monitor,
         !options.embedded_cursor,
         options.virtual_display,
     )
-    .await?;
+    .await;
+    let mut capture = match capture {
+        Ok(capture) => capture,
+        Err(error) => {
+            // At login the session may not be complete yet: tell the agent
+            // what was missing, so it starts this host again when it is
+            // there instead of waiting for someone.
+            if let Some(missing) = crate::daemon::missing_dependency(&options.source).await {
+                tracing::warn!("{} is not there yet", missing.label());
+                crate::daemon::signal_missing(missing);
+            }
+            return Err(error);
+        }
+    };
     // No monitor now: a virtual display only while a client is connected.
     capture.release_fallback().await;
     if options.privacy_mode != PrivacyMode::Off {
@@ -645,6 +666,7 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
     });
     // Sessions, approvals and policy, shared with the admin socket.
     let hub = crate::guests::Hub::new(options.policy());
+    crate::prometheus::host::watch_hub(&hub);
     let admin = if let (Some(directory), Some(access)) =
         (options.identity_dir.as_deref(), access.as_ref())
     {
@@ -738,6 +760,8 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
         None;
     // Connections finishing their handshake or waiting for approval.
     let mut admissions = tokio::task::JoinSet::new();
+    // Accepting connections now: tell the agent that started this host.
+    crate::daemon::signal_ready();
     loop {
         while admissions.try_join_next().is_some() {}
         // A provider relay grants each connection a fixed number of requests:
@@ -843,7 +867,10 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
                             Ok(member) => {
                                 admissions.spawn(admit(member, hub.clone(), join_sender.clone()));
                             }
-                            Err(error) => tracing::warn!(error = format!("{error:#}"), "relayed client refused"),
+                            Err((error, accepted)) => {
+                                tracing::warn!(error = format!("{error:#}"), "relayed client refused");
+                                refuse_relayed(link, *accepted, crate::refusal::of(&error));
+                            }
                         }
                     }
                     (None, _, Some(_)) => {
@@ -948,8 +975,7 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
             bool::from(crate::e2e::credential_hash(&supplied).ct_eq(&grant.credential))
         });
         if !authorized {
-            request.close().await;
-            tracing::warn!("rejected unauthorized client");
+            refuse_request(request, protocol::Refusal::AuthRejected);
             continue;
         }
         let lease = if let Some(access) = &access {
@@ -962,8 +988,8 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
             };
             match lease {
                 Ok(lease) => Some(lease),
-                Err(_) => {
-                    request.close().await;
+                Err(error) => {
+                    refuse_request(request, crate::refusal::of(&error));
                     continue;
                 }
             }
@@ -996,7 +1022,7 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
             Some(lease) => match lease.access() {
                 Some(role) => role,
                 None => {
-                    request.close().await;
+                    refuse_request(request, protocol::Refusal::AuthRejected);
                     continue;
                 }
             },
@@ -1142,6 +1168,33 @@ impl Member {
         }
     }
 
+    /// Turn this connection away before it joined, saying why
+    /// ([`crate::refusal`]), and close it once the client has read it.
+    fn refuse(self, refusal: protocol::Refusal, text: Option<&str>) {
+        let refused = protocol::Refused::new(refusal, text);
+        let Some(permit) = crate::refusal::permit() else {
+            self.close();
+            return;
+        };
+        let published = match crate::refusal::publish(&self.outgoing, &refused) {
+            Ok(published) => published,
+            Err(error) => {
+                tracing::warn!(%error, "refusal not published");
+                self.close();
+                return;
+            }
+        };
+        let gone = self.departure();
+        tokio::spawn(async move {
+            let _permit = permit;
+            crate::refusal::linger(published, async move {
+                gone.await;
+            })
+            .await;
+            self.close();
+        });
+    }
+
     /// Disconnect (denied, kicked, revoked, refused).
     fn close(mut self) {
         // Taken out, so `Drop` does not close it a second time.
@@ -1186,20 +1239,97 @@ impl Drop for Member {
     }
 }
 
+/// Turn a connection away before anything is leased for it, saying why
+/// ([`crate::refusal`]): accepted only to read the reason, in the
+/// background, then closed.
+fn refuse_request(request: crate::p2p::Incoming, refusal: protocol::Refusal) {
+    tracing::warn!(%refusal, "rejected client");
+    tokio::spawn(async move {
+        let Some(_permit) = crate::refusal::permit() else {
+            request.close().await;
+            return;
+        };
+        let outgoing = moq_net::Origin::random().produce();
+        let published =
+            match crate::refusal::publish(&outgoing, &protocol::Refused::new(refusal, None)) {
+                Ok(published) => published,
+                Err(_) => {
+                    request.close().await;
+                    return;
+                }
+            };
+        // The handshake is part of what the linger bounds.
+        let session = tokio::time::timeout(
+            crate::refusal::LINGER,
+            request.ok(&outgoing, moq_net::Origin::random().produce()),
+        )
+        .await;
+        if let Ok(Ok(session)) = session {
+            crate::refusal::linger(published, async move {
+                session.closed().await;
+            })
+            .await;
+        }
+    });
+}
+
+/// [`refuse_request`] for a relayed client: the reason goes through its
+/// end-to-end bridge, kept until the client leaves the relay.
+fn refuse_relayed(
+    link: &crate::relay::Link,
+    accepted: crate::relay::Accepted,
+    refusal: protocol::Refusal,
+) {
+    let Some(permit) = crate::refusal::permit() else {
+        return;
+    };
+    let bridged = match crate::relay::host(link, &accepted) {
+        Ok(bridged) => bridged,
+        Err(error) => {
+            tracing::warn!(%error, "relayed refusal not sent");
+            return;
+        }
+    };
+    let published =
+        match crate::refusal::publish(&bridged.outgoing, &protocol::Refused::new(refusal, None)) {
+            Ok(published) => published,
+            Err(error) => {
+                tracing::warn!(%error, "relayed refusal not sent");
+                return;
+            }
+        };
+    let mut gone = bridged.gone.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        crate::refusal::linger(published, async move {
+            let _ = gone.wait_for(|left| *left).await;
+        })
+        .await;
+        drop((bridged, accepted));
+    });
+}
+
 /// A relayed client that has already proven the session keys (see
 /// `relay::intake`). Only now is the credential leased (claiming a
 /// single-use ticket); the desktop is captured once it joins.
+/// Refused: the reason, and the client to say it to.
 fn relayed_member(
     link: &crate::relay::Link,
     accepted: crate::relay::Accepted,
     access: &Arc<crate::access::ServerState>,
     hub: &crate::guests::Hub,
-) -> Result<Member> {
-    let lease = access
+) -> Result<Member, (anyhow::Error, Box<crate::relay::Accepted>)> {
+    let leased = access
         .begin_session_hash(accepted.credential.to_vec(), accepted.device_key.as_deref())
-        .context("relayed credential not usable")?;
-    let role = lease.access().context("relayed credential not usable")?;
-    let bridged = crate::relay::host(link, &accepted)?;
+        .and_then(|lease| {
+            let role = lease.access().context(protocol::Refusal::AuthRejected)?;
+            Ok((crate::relay::host(link, &accepted)?, lease, role))
+        })
+        .context("relayed credential not usable");
+    let (bridged, lease, role) = match leased {
+        Ok(leased) => leased,
+        Err(error) => return Err((error, Box::new(accepted))),
+    };
     let credential = accepted.credential;
     Ok(Member {
         id: hub.next_id(),
@@ -1231,7 +1361,7 @@ async fn admit(
     }
     // The role now, not when the connection was leased.
     let Some(role) = member.current_role() else {
-        member.close();
+        member.refuse(protocol::Refusal::AuthRejected, None);
         return;
     };
     member.role = role;
@@ -1241,7 +1371,10 @@ async fn admit(
         && hub.blocked(device)
     {
         tracing::info!(session = member.id, guest = %member.role.name, "guest refused for now (recently denied or kicked)");
-        member.close();
+        member.refuse(
+            protocol::Refusal::NotApproved,
+            Some("The host recently declined or disconnected this device"),
+        );
         return;
     }
     // Trusted guests skip approval only while an owner is there, unless the
@@ -1288,7 +1421,17 @@ async fn admit(
                 "session_refused",
                 serde_json::json!({"session": member.id, "name": member.role.name, "reason": format!("{outcome:?}")}),
             );
-            member.close();
+            let (refusal, text) = if outcome == Approval::Allowed {
+                (protocol::Refusal::AuthRejected, None)
+            } else if outcome == Approval::TimedOut {
+                (
+                    protocol::Refusal::NotApproved,
+                    Some("Nobody at the host answered in time"),
+                )
+            } else {
+                (protocol::Refusal::NotApproved, None)
+            };
+            member.refuse(refusal, text);
             return;
         }
         tracing::info!(session = member.id, guest = %member.role.name, "guest approved");
@@ -1412,6 +1555,7 @@ async fn restore_capture(capture: &mut Capture) {
 /// `restore_capture` retries before the next client. A fallback virtual
 /// display is given up until the next client.
 async fn leave_privacy(capture: &mut Capture) {
+    crate::prometheus::host::privacy(false);
     if capture.privacy()
         && let Err(error) = capture.set_privacy(false, None).await
     {
@@ -1470,6 +1614,7 @@ async fn enter_privacy(
     match result {
         Ok(count) => {
             tracing::info!(monitors = count, "privacy mode on: physical monitors off");
+            crate::prometheus::host::privacy(true);
             Ok(privacy)
         }
         Err(error) => {
@@ -1574,6 +1719,36 @@ impl Shared {
     }
 }
 
+/// The typed refusal for [`Members::join`]'s `reason`; `None` for a
+/// failure here, which the client may retry.
+fn join_refusal(reason: &str) -> Option<protocol::Refusal> {
+    use protocol::Refusal;
+    Some(match reason {
+        "the host's session limit is reached" | "no gamepad slots left" => Refusal::Full,
+        "device access revoked" => Refusal::AuthRejected,
+        "trusted guest, but no owner is connected any more" => Refusal::NotApproved,
+        "invalid connection request"
+        | "SSH agent forwarding is only for the first session"
+        | "the shared stream's dynamic range differs" => Refusal::Unsupported,
+        _ => return None,
+    })
+}
+
+/// [`Members::detach`]'s reason when the host shuts down.
+const HOST_STOPPING: &str = "the host is stopping";
+
+/// The typed reason a client gets for [`Members::detach`]'s `reason`.
+fn end_reason(reason: &str) -> protocol::EndReason {
+    match reason {
+        "disconnected by the host" => protocol::EndReason::ByHost,
+        "idle" => protocol::EndReason::Idle,
+        "the last owner left" => protocol::EndReason::OwnerLeft,
+        "device access revoked" => protocol::EndReason::Revoked,
+        HOST_STOPPING => protocol::EndReason::HostStopping,
+        _ => protocol::EndReason::Unsupported,
+    }
+}
+
 /// What a session's client declared (`Event::ClientFeatures`).
 #[derive(Default, Clone, Copy)]
 struct Features {
@@ -1582,6 +1757,8 @@ struct Features {
     rumble: bool,
     lights: bool,
     frame_timing: bool,
+    /// Reads `Update::SessionEnded` (so it does not reconnect when removed).
+    session_end: bool,
 }
 
 /// One session inside the engine.
@@ -2111,14 +2288,25 @@ impl Members {
     ) -> Option<crate::access::SessionRole> {
         let mut session = self.sessions.remove(&id)?;
         self.order.retain(|other| *other != id);
+        // A removal with a notice is on purpose: clients that understand it
+        // are told why and do not reconnect against the host's will.
         if let Some(text) = notice {
-            let _ = publish_update(&mut session.updates, Update::Notice { text });
+            let update = if session.features.session_end {
+                Update::SessionEnded {
+                    reason: end_reason(reason),
+                    text: Some(text.chars().take(protocol::MAX_END_TEXT).collect()),
+                }
+            } else {
+                Update::Notice { text }
+            };
+            let _ = publish_update(&mut session.updates, update);
         }
         if self.arbiter.forget(id) {
             capture.release_keyboard_mouse().await;
         }
         capture.destroy_pads(session.pad_block);
         tracing::info!(session = id, name = %session.role.name, role = session.role.role.label(), transport = session.member.kind, reason, "session left");
+        crate::prometheus::host::session_ended(reason);
         crate::events::emit(
             "session_left",
             serde_json::json!({"session": id, "name": session.role.name, "reason": reason}),
@@ -2144,6 +2332,28 @@ impl Members {
 
     /// [`Self::detach`], then the session policy: guests leave with the
     /// last owner (unless kept).
+    /// The host is shutting down: every session is told so (clients that
+    /// read it do not reconnect against it) and closes.
+    async fn end_all(&mut self, capture: &mut Capture) {
+        let departures: Vec<_> = self
+            .sessions
+            .values()
+            .map(|session| session.member.departure())
+            .collect();
+        for id in self.order.clone() {
+            self.detach(
+                id,
+                HOST_STOPPING,
+                Some("The host is shutting down".into()),
+                capture,
+            )
+            .await;
+        }
+        // Each client closes once it has read why; that is the signal.
+        // `CLOSE_GRACE` bounds a client that never does.
+        let _ = tokio::time::timeout(CLOSE_GRACE, futures_util::future::join_all(departures)).await;
+    }
+
     async fn remove(
         &mut self,
         id: crate::guests::SessionId,
@@ -2378,13 +2588,18 @@ impl Members {
         events: &tokio::sync::mpsc::Sender<(crate::guests::SessionId, Event)>,
         departures: &Departures,
     ) -> Option<crate::guests::SessionId> {
+        // Typed where the client can act on it; a bare close (a failure
+        // here) reads as a drop and is tried again.
         let refuse = |member: Member, reason: &str| {
             tracing::warn!(session = member.id, name = %member.role.name, reason, "session refused");
             crate::events::emit(
                 "session_refused",
                 serde_json::json!({"session": member.id, "name": member.role.name, "reason": reason}),
             );
-            member.close();
+            match join_refusal(reason) {
+                Some(refusal) => member.refuse(refusal, None),
+                None => member.close(),
+            }
             None
         };
         if self.sessions.len() >= self.policy.max_sessions {
@@ -2509,6 +2724,7 @@ impl Members {
             }
         }
         tracing::info!(session = id, name = %role.name, role = role.role.label(), permissions = %role.permissions.label(), transport = self.sessions[&id].member.kind, "session joined the shared desktop");
+        crate::prometheus::host::session_started(self.sessions[&id].member.kind);
         crate::events::emit(
             "session_joined",
             serde_json::json!({
@@ -2911,6 +3127,7 @@ async fn run_session(
         // session (displays hotplugging as they wake): PipeWire then has no
         // such node and the capture never starts. Recreate it once.
         Err(error) if capture.is_portal() => {
+            crate::prometheus::host::capture_error();
             tracing::warn!(
                 error = format!("{error:#}"),
                 "capture would not start; recreating the desktop portal session"
@@ -3455,7 +3672,11 @@ async fn run_session(
                     members.publish(hub);
                 }
                 Some(Command::Approvals) => members.sync_approvals(hub),
-                Some(Command::Shutdown) | None => return Ok(None),
+                Some(Command::Shutdown) => {
+                    members.end_all(capture).await;
+                    return Ok(None);
+                }
+                None => return Ok(None),
             },
             shape = async {
                 match cursor_watcher.as_mut() {
@@ -3835,7 +4056,7 @@ async fn run_session(
                             tracing::warn!(%error, index, "auxiliary encoder could not adapt its bitrate");
                         }
                     }
-                    Event::ClientFeatures { keyframe_requests , pointer_datagrams, local_cursor, rumble: plays_rumble, cursor_positions: wants_positions, frame_timing, privacy: wants_privacy, virtual_monitor: wants_virtual, gamepad_lights, guests, microphone: wants_microphone, video_formats } => {
+                    Event::ClientFeatures { keyframe_requests , pointer_datagrams, local_cursor, rumble: plays_rumble, cursor_positions: wants_positions, frame_timing, privacy: wants_privacy, virtual_monitor: wants_virtual, gamepad_lights, guests, microphone: wants_microphone, video_formats, session_end } => {
                         let is_leader = members.is_leader(from);
                         let first_declaration = members.sessions.get(&from).is_some_and(|s| !s.features.declared);
                         if let Some(session) = members.sessions.get_mut(&from) {
@@ -3845,6 +4066,7 @@ async fn run_session(
                                 rumble: session.features.rumble || plays_rumble,
                                 lights: session.features.lights || gamepad_lights,
                                 frame_timing: session.features.frame_timing || frame_timing,
+                                session_end: session.features.session_end || session_end,
                             };
                         }
                         if guests && first_declaration {
@@ -4169,6 +4391,7 @@ async fn run_session(
                         members.desktop(&info)?;
                     }
                     Event::Feedback { queue_ms, dropped_groups } => {
+                        crate::prometheus::host::groups_dropped(dropped_groups);
                         let changed = if members.is_leader(from) {
                             adaptive && last_feedback.elapsed() >= Duration::from_millis(900) && {
                                 last_feedback = Instant::now();
@@ -4554,6 +4777,9 @@ fn desktop_for_monitor(
         virtual_monitor: capture.virtual_monitors_available(),
         privacy_mode: options.privacy_available,
         privacy_active: capture.privacy(),
+        // Sends SessionEnded to clients that declare it; they send
+        // ClientFeatures to this host anyway (`keyframe_requests`).
+        session_end: true,
         microphone: false,
         audio_options: true,
         audio_surround: true,
@@ -5293,6 +5519,51 @@ mod tests {
             crate::session_close::take_closed(),
             ["the host ended this session"]
         );
+    }
+
+    #[test]
+    fn each_removal_with_a_notice_has_its_typed_reason() {
+        use protocol::EndReason;
+        for (reason, typed) in [
+            ("disconnected by the host", EndReason::ByHost),
+            ("idle", EndReason::Idle),
+            ("the last owner left", EndReason::OwnerLeft),
+            ("device access revoked", EndReason::Revoked),
+            (HOST_STOPPING, EndReason::HostStopping),
+            (
+                "client cannot decode the shared stream",
+                EndReason::Unsupported,
+            ),
+        ] {
+            assert_eq!(end_reason(reason), typed, "{reason}");
+        }
+    }
+
+    #[test]
+    fn join_refusals_are_typed_and_failures_are_not() {
+        use protocol::Refusal;
+        for (reason, refusal) in [
+            ("the host's session limit is reached", Some(Refusal::Full)),
+            ("no gamepad slots left", Some(Refusal::Full)),
+            ("device access revoked", Some(Refusal::AuthRejected)),
+            (
+                "trusted guest, but no owner is connected any more",
+                Some(Refusal::NotApproved),
+            ),
+            ("invalid connection request", Some(Refusal::Unsupported)),
+            (
+                "SSH agent forwarding is only for the first session",
+                Some(Refusal::Unsupported),
+            ),
+            (
+                "the shared stream's dynamic range differs",
+                Some(Refusal::Unsupported),
+            ),
+            // A failure here: the client tries again.
+            ("publishing failed", None),
+        ] {
+            assert_eq!(join_refusal(reason), refusal, "{reason}");
+        }
     }
 
     #[test]

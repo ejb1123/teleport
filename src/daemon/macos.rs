@@ -9,7 +9,6 @@ use std::{
     ffi::{CString, OsString, c_char, c_void},
     path::{Path, PathBuf},
     process::Command,
-    time::{Duration, Instant},
 };
 
 const BASE: &str = "/Library/Application Support/Teleport";
@@ -70,6 +69,18 @@ pub const KEYS: &[Key] = &[
             max: 100_000,
         },
     },
+    Key {
+        name: "privacy_mode",
+        flag: "--privacy-mode",
+        label: "Privacy mode (black screen while connected)",
+        kind: Kind::Choice(&["off", "request", "always"]),
+    },
+    Key {
+        name: "prometheus",
+        flag: "--prometheus",
+        label: "Prometheus metrics (this computer only)",
+        kind: Kind::Metrics,
+    },
 ];
 
 /// The direct host takes no requests while it runs: nothing to pass on.
@@ -95,9 +106,18 @@ pub fn default_identity() -> Result<PathBuf> {
     )
 }
 
+/// Why the host cannot start yet: `--password-login` needs this Mac's
+/// Teleport account, which the user sets in the app (or with
+/// `teleport host --identity-dir … --set-password NAME`). An unreadable
+/// database is left for the host to report.
+pub fn needs_setup(identity: &Path) -> Option<&'static str> {
+    matches!(crate::portable_identity::stored_account(identity), Ok(None)).then_some(
+        "this Mac has no Teleport account yet. Set one up in Teleport → Settings → This Mac → Account; the host starts once it exists",
+    )
+}
+
 /// `teleport` arguments that start the host with the daemon's options. It
-/// admits the devices of this host's Teleport account
-/// (`teleport host --identity-dir … --set-password NAME`, once).
+/// admits the devices of this host's Teleport account (`needs_setup`).
 pub fn host_arguments(args: &[String], identity: &Path) -> Vec<OsString> {
     let mut command: Vec<OsString> = vec!["host".into()];
     command.extend(args.iter().map(OsString::from));
@@ -166,6 +186,14 @@ const INTERACTION_NOT_ALLOWED: i32 = -60007;
 /// happens when authd cannot read this program, as in ~/Documents,
 /// ~/Downloads or ~/Desktop (privacy protection): run it from elsewhere.
 pub fn client_token() -> Vec<u8> {
+    // One authorization per process: the rights the daemon obtains with it
+    // (after the dialog) stay in it for the rule's timeout, so the
+    // launcher's next change does not ask again at once.
+    static TOKEN: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    TOKEN.get_or_init(new_token).clone()
+}
+
+fn new_token() -> Vec<u8> {
     let mut authorization: Authorization = std::ptr::null();
     let mut external = ExternalForm { bytes: [0; 32] };
     // The reference must outlive the daemon's use of its external form, so
@@ -262,6 +290,10 @@ pub enum AdminCommand {
     },
 }
 
+/// What a user who has not set up sharing yet does next.
+pub const SETUP_ADVICE: &str =
+    "Set up an account to share this Mac: open Teleport → Settings → This Mac → Account.";
+
 pub fn admin_command(options: AdminOptions) -> Result<()> {
     let call = match &options.command {
         AdminCommand::Service { action } => super::service_call(action),
@@ -273,6 +305,9 @@ pub fn admin_command(options: AdminOptions) -> Result<()> {
         .context("the Teleport host service is not installed (sudo teleport daemon install)")?;
     let reply = super::call(&daemon, &call)?;
     println!("{}", serde_json::to_string_pretty(&reply.state)?);
+    if reply.state.as_ref().is_some_and(|state| state.needs_setup) {
+        eprintln!("{SETUP_ADVICE}");
+    }
     Ok(())
 }
 
@@ -348,28 +383,31 @@ impl Steps {
             .output()
             .is_ok_and(|output| output.status.success())
     }
-    /// Load `plist` as `label` in `domain` (`system` or `gui/UID`), replacing
-    /// a loaded copy. `launchctl bootout` returns before launchd has let the
-    /// old job go, and a `bootstrap` in that window fails ("5: Input/output
-    /// error"): installing a second time left the daemon unloaded. So wait
-    /// for the old job to go, and try the bootstrap again for a few seconds.
-    fn load(&self, domain: &str, label: &str, plist: &str) -> Result<()> {
+    /// Load `plist` as `label` in `domain` (`system` or `gui/UID`), or
+    /// restart the loaded copy (`job_plan`). `unchanged`: the file held
+    /// the same job before this install wrote it.
+    fn load(&self, domain: &str, label: &str, plist: &str, unchanged: bool) -> Result<()> {
         let target = format!("{domain}/{label}");
-        self.attempt("launchctl", &["bootout", &target]);
-        let bootstrap = ["bootstrap", domain, plist];
-        if self.dry_run {
-            return self.run("launchctl", &bootstrap);
-        }
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while succeeds("launchctl", &["print", &target]) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        loop {
-            match self.run("launchctl", &bootstrap) {
-                Err(_) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(500));
+        let loaded = succeeds("launchctl", &["print", &target]);
+        match job_plan(loaded, unchanged) {
+            JobPlan::Restart => self.run("launchctl", &["kickstart", "-k", &target]),
+            JobPlan::Load => self.run("launchctl", &["bootstrap", domain, plist]),
+            JobPlan::Replace => {
+                // launchd lets the old job go when its process has exited;
+                // a bootstrap before that fails ("5: Input/output error").
+                // So wait for that exit itself, not for a while.
+                let pid = output("launchctl", &["print", &target])
+                    .ok()
+                    .and_then(|text| job_pid(&text));
+                self.attempt("launchctl", &["bootout", &target]);
+                if let Some(pid) = pid {
+                    if self.dry_run {
+                        println!("# wait for process {pid} to exit");
+                    } else {
+                        wait_exit(pid)?;
+                    }
                 }
-                result => return result,
+                self.run("launchctl", &["bootstrap", domain, plist])
             }
         }
     }
@@ -381,6 +419,143 @@ impl Steps {
         std::fs::write(path, content).with_context(|| format!("write {path}"))?;
         self.run("chown", &["root:wheel", path])?;
         self.run("chmod", &["644", path])
+    }
+}
+
+/// What installing does with one launchd job.
+#[derive(Debug, PartialEq, Eq)]
+enum JobPlan {
+    /// Not loaded: load it.
+    Load,
+    /// Loaded from the same file: restart its process (a new app at the
+    /// same path), without unloading it.
+    Restart,
+    /// Loaded from a different file: unload it, wait for its process to
+    /// exit, load the new one.
+    Replace,
+}
+
+fn job_plan(loaded: bool, unchanged: bool) -> JobPlan {
+    match (loaded, unchanged) {
+        (false, _) => JobPlan::Load,
+        (true, true) => JobPlan::Restart,
+        (true, false) => JobPlan::Replace,
+    }
+}
+
+/// The running process of a job, from `launchctl print`.
+fn job_pid(print: &str) -> Option<i32> {
+    print.lines().find_map(|line| {
+        let value = line.trim().strip_prefix("pid = ")?;
+        value.trim().parse().ok().filter(|pid| *pid > 0)
+    })
+}
+
+fn kqueue() -> Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    let fd = unsafe { libc::kqueue() };
+    ensure!(fd >= 0, "kqueue: {}", std::io::Error::last_os_error());
+    // A new descriptor that nothing else owns.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+fn event(ident: usize, filter: i16, flags: u16, fflags: u32) -> libc::kevent {
+    // A plain C struct; all zero is a valid value.
+    let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+    event.ident = ident;
+    event.filter = filter;
+    event.flags = flags;
+    event.fflags = fflags;
+    event
+}
+
+/// Block until process `pid` has exited (kqueue `NOTE_EXIT`); at once when
+/// there is no such process. No time limit: launchd ends the job it was
+/// told to unload (SIGTERM, then SIGKILL after its exit timeout).
+fn wait_exit(pid: i32) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let queue = kqueue()?;
+    let change = event(
+        pid as usize,
+        libc::EVFILT_PROC,
+        libc::EV_ADD | libc::EV_ONESHOT,
+        libc::NOTE_EXIT,
+    );
+    loop {
+        let mut happened = event(0, 0, 0, 0);
+        // `change` and `happened` outlive the call.
+        let count = unsafe {
+            libc::kevent(
+                queue.as_raw_fd(),
+                &change,
+                1,
+                &mut happened,
+                1,
+                std::ptr::null(),
+            )
+        };
+        if count < 0 {
+            let error = std::io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::ESRCH) => return Ok(()),
+                _ => bail!("wait for process {pid}: {error}"),
+            }
+        }
+        if happened.flags & libc::EV_ERROR != 0 && happened.data != 0 {
+            ensure!(
+                happened.data == libc::ESRCH as isize,
+                "wait for process {pid}: {}",
+                std::io::Error::from_raw_os_error(happened.data as i32)
+            );
+        }
+        return Ok(());
+    }
+}
+
+/// After a failed start: when another process (a host started by hand,
+/// such as `teleport host --set-password`) holds the identity's account
+/// database, the end of its hold, so the host can start then.
+pub fn released(
+    identity: &Path,
+    _missing: Option<super::Missing>,
+    _arguments: &[String],
+) -> Option<tokio::task::JoinHandle<()>> {
+    if !crate::portable_identity::database_busy(identity) {
+        return None;
+    }
+    let identity = identity.to_owned();
+    Some(tokio::task::spawn_blocking(move || {
+        if let Err(error) = crate::portable_identity::wait_database_free(&identity) {
+            tracing::warn!("cannot wait for the account database: {error:#}");
+        }
+    }))
+}
+
+/// The agent's wake-up for `needs_setup`: the identity directory changed.
+pub struct SetupWatch(Option<crate::path_watch::PathWatch>);
+impl SetupWatch {
+    pub fn new(identity: &Path) -> Self {
+        Self(
+            crate::path_watch::PathWatch::new(identity)
+                .inspect_err(|error| {
+                    tracing::warn!("cannot watch {}: {error:#}", identity.display())
+                })
+                .ok(),
+        )
+    }
+    /// Never returns when nothing can be watched.
+    pub async fn changed(&mut self) {
+        if let Some(watch) = &mut self.0 {
+            match watch.changed().await {
+                Ok(()) => return,
+                Err(error) => {
+                    tracing::warn!("stopped watching for setup: {error:#}");
+                    self.0 = None;
+                }
+            }
+        }
+        std::future::pending().await
     }
 }
 
@@ -566,13 +741,25 @@ fn install(user: Option<String>, dry_run: bool) -> Result<()> {
     if !Path::new(CONFIG).exists() {
         steps.write(CONFIG, DEFAULT_CONFIG)?;
     }
-    steps.write(DAEMON_PLIST, &daemon_plist(executable))?;
-    steps.write(AGENT_PLIST, &agent_plist(executable))?;
+    let (daemon_job, agent_job) = (daemon_plist(executable), agent_plist(executable));
+    let same = |path: &str, job: &str| std::fs::read_to_string(path).is_ok_and(|old| old == job);
+    let (daemon_same, agent_same) = (
+        same(DAEMON_PLIST, &daemon_job),
+        same(AGENT_PLIST, &agent_job),
+    );
+    if !daemon_same {
+        steps.write(DAEMON_PLIST, &daemon_job)?;
+    }
+    if !agent_same {
+        steps.write(AGENT_PLIST, &agent_job)?;
+    }
     let session = format!("gui/{uid}");
-    steps.load("system", DAEMON_LABEL, DAEMON_PLIST)?;
+    steps.load("system", DAEMON_LABEL, DAEMON_PLIST, daemon_same)?;
     // Without a desktop session (not logged in) the agent starts at login.
     let agent = (dry_run || succeeds("launchctl", &["print", &session]))
-        && steps.load(&session, AGENT_LABEL, AGENT_PLIST).is_ok();
+        && steps
+            .load(&session, AGENT_LABEL, AGENT_PLIST, agent_same)
+            .is_ok();
     if dry_run {
         return Ok(());
     }
@@ -581,14 +768,95 @@ fn install(user: Option<String>, dry_run: bool) -> Result<()> {
         println!("The agent starts when {user} next logs in to the desktop.");
     }
     println!(
-        "Next, as {user}:\n  \
-         teleport host --identity-dir \"$HOME/Library/Application Support/Teleport/host\" --set-password NAME\n    \
-         (once: this Mac's Teleport account; stop it with Ctrl-C afterwards)\n  \
-         teleport host-admin config listen 0.0.0.0:4443    (it starts at 127.0.0.1:4443)\n  \
-         teleport host-admin service status\n\
+        "Next, as {user}: open Teleport → Settings → This Mac. Create this Mac's \
+         Teleport account and choose who may connect (it starts with this Mac only).\n\
          macOS asks once to let Teleport record the screen (System Settings → Privacy & Security)."
     );
     Ok(())
+}
+
+/// The launchd jobs as installed (`None`: not there or unreadable), for
+/// the app to compare with itself. Both files are world-readable.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaunchdJobs {
+    pub daemon: Option<String>,
+    pub agent: Option<String>,
+}
+
+pub fn launchd_jobs() -> LaunchdJobs {
+    LaunchdJobs {
+        daemon: std::fs::read_to_string(DAEMON_PLIST).ok(),
+        agent: std::fs::read_to_string(AGENT_PLIST).ok(),
+    }
+}
+
+impl LaunchdJobs {
+    /// The jobs this program would install from `executable`.
+    #[cfg(test)]
+    pub fn for_executable(executable: &str) -> Self {
+        Self {
+            daemon: Some(daemon_plist(executable)),
+            agent: Some(agent_plist(executable)),
+        }
+    }
+}
+
+/// The program a job runs: the first of its `ProgramArguments`, as the
+/// installer writes them.
+pub fn job_program(plist: &str) -> Option<String> {
+    let after = &plist[plist.find("<key>ProgramArguments</key>")?..];
+    let start = after.find("<string>")? + "<string>".len();
+    let end = start + after[start..].find("</string>")?;
+    Some(
+        after[start..end]
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&"),
+    )
+}
+
+/// The command that installs the service for `user` with `executable`, run
+/// as root (the launcher has macOS ask for an administrator's password).
+/// Both go in as arguments: nothing is parsed by a shell.
+fn install_script(executable: &str, user: &str) -> Vec<String> {
+    [
+        "-e",
+        "on run argv",
+        "-e",
+        "do shell script (quoted form of item 1 of argv) & \" daemon install --user \" & (quoted form of item 2 of argv) with prompt \"Teleport wants to install its sharing service.\" with administrator privileges",
+        "-e",
+        "end run",
+        executable,
+        user,
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+/// Install the service from the app: `teleport daemon install --user ME`
+/// as root, after macOS's administrator dialog. Blocks until it is done.
+pub fn install_from_app() -> Result<String> {
+    let executable = std::fs::canonicalize(crate::self_exe()?)?;
+    let executable = executable
+        .to_str()
+        .context("the program's path is not UTF-8")?
+        .to_owned();
+    ensure!(
+        !executable.starts_with("/Users/"),
+        "Teleport runs from {executable}, inside a home folder, where the service cannot run it. Move Teleport.app to /Applications and open it from there."
+    );
+    let user = super::username(unsafe { libc::getuid() }).context("who is this?")?;
+    let output = Command::new("/usr/bin/osascript")
+        .args(install_script(&executable, &user))
+        .output()
+        .context("run osascript")?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned());
+    }
+    let error = String::from_utf8_lossy(&output.stderr);
+    // -128: the user clicked Cancel.
+    ensure!(!error.contains("-128"), "Cancelled. Nothing was installed.");
+    bail!("The install failed: {}", error.trim())
 }
 
 fn uninstall(dry_run: bool) -> Result<()> {
@@ -675,6 +943,103 @@ mod tests {
         let agent = agent_plist("/Applications/Teleport.app/Contents/MacOS/teleport");
         assert!(agent.contains("<string>agent</string><string>--user-log</string>"));
         assert!(agent.contains("<key>LimitLoadToSessionType</key><string>Aqua</string>"));
+    }
+
+    #[test]
+    fn the_app_installs_with_arguments_not_a_shell_line() {
+        let script = install_script("/Applications/Tele'port.app/Contents/MacOS/teleport", "e j");
+        // The paths stay separate arguments; the script quotes them itself.
+        assert_eq!(
+            script[6],
+            "/Applications/Tele'port.app/Contents/MacOS/teleport"
+        );
+        assert_eq!(script[7], "e j");
+        assert!(script[3].contains("quoted form of item 1 of argv"));
+        assert!(script[3].contains("quoted form of item 2 of argv"));
+        assert!(script[3].ends_with("with administrator privileges"));
+    }
+
+    #[test]
+    fn launchd_jobs_are_restarted_or_replaced_not_polled() {
+        assert_eq!(job_plan(false, true), JobPlan::Load);
+        assert_eq!(job_plan(false, false), JobPlan::Load);
+        assert_eq!(job_plan(true, true), JobPlan::Restart);
+        assert_eq!(job_plan(true, false), JobPlan::Replace);
+        let print = "system/dev.teleport.daemon = {\n\tactive count = 1\n\tstate = running\n\tpid = 4242\n\tlast exit code = 0\n}";
+        assert_eq!(job_pid(print), Some(4242));
+        assert_eq!(job_pid("\tstate = not running\n"), None);
+        assert_eq!(job_pid("\tpid = 0\n"), None);
+    }
+
+    /// The installer waits for the old job's process to exit: the exit
+    /// itself wakes it, and a process that is gone already does not wait.
+    #[test]
+    fn waiting_for_a_process_ends_with_its_exit() {
+        use std::io::Write;
+        let mut child = Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let mut input = child.stdin.take().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let result = wait_exit(pid);
+            sender.send(()).unwrap();
+            result
+        });
+        // cat is still running: the waiter has not returned.
+        input.write_all(b"x").unwrap();
+        assert!(receiver.try_recv().is_err());
+        drop(input);
+        // EOF ends cat; its exit (not a reap) wakes the waiter.
+        receiver.recv().unwrap();
+        waiter.join().unwrap().unwrap();
+        child.wait().unwrap();
+        // Reaped: no such process any more.
+        wait_exit(pid).unwrap();
+        // Exited but not reaped yet (a zombie): no wait either.
+        let child = Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id() as i32;
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // Waits for the exit and leaves the process to be reaped below.
+        let status = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(status, 0);
+        wait_exit(pid).unwrap();
+        let mut child = child;
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn a_job_names_the_program_it_runs() {
+        let jobs = LaunchdJobs::for_executable("/Applications/A & B.app/Contents/MacOS/teleport");
+        for plist in [jobs.daemon.unwrap(), jobs.agent.unwrap()] {
+            assert_eq!(
+                job_program(&plist).as_deref(),
+                Some("/Applications/A & B.app/Contents/MacOS/teleport")
+            );
+        }
+        assert_eq!(job_program("<plist></plist>"), None);
+    }
+
+    #[test]
+    fn a_host_without_an_account_waits_for_setup() {
+        let root = tempfile::tempdir().unwrap();
+        let identity = root.path().join("host");
+        assert!(needs_setup(&identity).is_some());
+        crate::portable_identity::save_account(&identity, "studio", "a strong passphrase here")
+            .unwrap();
+        assert!(needs_setup(&identity).is_none());
+        // A database the host cannot read is the host's to report.
+        std::fs::write(identity.join("access.json"), b"not json").unwrap();
+        assert!(needs_setup(&identity).is_none());
     }
 
     #[test]

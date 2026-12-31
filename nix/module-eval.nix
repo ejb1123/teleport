@@ -79,6 +79,18 @@ let
   daemonConfig = builtins.fromJSON (
     builtins.unsafeDiscardStringContext daemon.environment.etc."teleport/host.json".text
   );
+  # Prometheus metrics in both modes.
+  metricsUser = evaluate {
+    mode = "user";
+    prometheus = {
+      enable = true;
+      port = 14490;
+    };
+  };
+  metricsSystem = evaluate { prometheus.enable = true; };
+  metricsConfig = builtins.fromJSON (
+    builtins.unsafeDiscardStringContext metricsSystem.environment.etc."teleport/host.json".text
+  );
   hostCommand = config: config.systemd.user.services.teleport-desktop.serviceConfig.ExecStart;
   settings = {
     sddmConf = unattended.environment.etc."sddm.conf.d/00-nixos.conf".source.text;
@@ -224,6 +236,15 @@ let
       ]
     ))
     (expect "mode = \"user\" has no daemon" (!(plain.systemd.services ? teleportd)))
+    (expect "Prometheus metrics are off by default" (
+      !(has "--prometheus" plainHost) && !(daemonConfig.settings ? prometheus)
+    ))
+    (expect "Prometheus metrics reach the host on loopback" (
+      has "--prometheus=127.0.0.1:14490" (hostCommand metricsUser)
+      && metricsConfig.settings.prometheus == "127.0.0.1:14480"
+      && failed metricsUser == [ ]
+      && failed metricsSystem == [ ]
+    ))
   ];
   passed = lib.all (check: check) checks;
 in

@@ -457,10 +457,21 @@ directory (default `dist/`). The script:
    libfido2 and every `/nix/store` dylib they load (recursively, by
    `otool -L`) into `Contents/MacOS`, `Contents/PlugIns` (no subdirectory: `codesign`
    takes any directory there for a bundle) and `Contents/Frameworks`, rewrites their install names and rpaths to
-   `@rpath`/`@loader_path`/`@executable_path` and fails if any `/nix/store`
-   reference remains. The binary finds its plugins, font and libfido2 from
-   its own location (`app_bundle_environment` in `src/main.rs`), so the
-   executable is the Mach-O binary itself, not a wrapper script;
+   `@rpath`/`@loader_path`/`@executable_path`. Two different store libraries
+   with the same file name (nixpkgs' Darwin `libiconv.2.dylib` and GNU
+   libiconv's, for example) each get a copy, the later one renamed
+   `NAME-HASH.N.dylib`, and each dependent loads the one it was linked
+   against. Libraries opened by a `/nix/store` path compiled in as a string
+   (the soup plugins' libsoup, libffi's trampolines) are bundled too and
+   the string is pointed at `@rpath`. The binary finds its plugins, font and libfido2 from
+   its own location (`app_bundle_environment` in `src/main.rs`, which also
+   ignores `GST_PLUGIN_PATH` and `GIO_EXTRA_MODULES`), so the
+   executable is the Mach-O binary itself, not a wrapper script. The build
+   then checks every Mach-O file in the bundle and fails if a load command,
+   install name, rpath or library path string still names `/nix/store`, a
+   bundled dependency is missing, or a symbol imported from a bundled
+   library is not exported by it (`dyld_info -imports` against
+   `dyld_info -exports`);
 2. writes `Info.plist` from `packaging/Info.plist` (version from
    `Cargo.toml`, build number from the commit count, `LSMinimumSystemVersion`
    from the binary), `Teleport.icns` from `packaging/icons` and the UI font;
@@ -474,10 +485,10 @@ directory (default `dist/`). The script:
    zip, `stapler staple` and `spctl --assess`; then the zip, and with `--dmg`
    a signed, notarised and stapled disk image.
 
-The script is checked with `shellcheck` but **has not run on a Mac**: no
-macOS machine was available. Expect to fix details on the first run
-(install-name collisions between dylibs of the same name from different
-store paths, plugins that need extra entitlements).
+The script has run on an Apple silicon Mac (ad-hoc signed, with Nix
+installed, and the result run with a cleared environment: no plugin fails
+to load and nothing is loaded from `/nix/store`). That run did not cover an
+Intel build or Developer ID signing and notarisation.
 
 `nix build` alone still produces `result/Applications/Teleport.app`, a
 **Nix-dependent launcher** (a wrapper script around the store binary) for
@@ -671,6 +682,17 @@ The release workflow's jobs:
 | `flatpak` | `flatpak-github-actions:freedesktop-26.08` | `Teleport-VERSION-x86_64.flatpak`; doctor and loopback session inside the sandbox |
 | `macos` | macos-15 (arm64), macos-15-intel (x86_64) | `Teleport-VERSION-ARCH.dmg` and `.zip` (`tools/macos-app.sh --dmg`); the bundled binary's `--version` and doctor without Nix on PATH |
 | `release` | ubuntu-24.04 | `SHA256SUMS`, notes, the GitHub Release; the `homebrew-tap-update` artifact, pushed to the Homebrew tap |
+
+**Build cache.** The flake builds the Cargo dependencies as their own
+derivation with crane (`cargoArtifacts` in `flake.nix`), so a source change
+recompiles only Teleport itself. CI (`.github/workflows/ci.yml`) keeps the
+store paths cache.nixos.org does not serve (those dependencies, the patched
+PipeWire and FFmpeg, vendored crates) in one GitHub Actions cache entry per
+runner OS (`.github/actions/nix`, `.github/actions/nix-cache-save`), saved
+when `flake.nix`, `flake.lock`, `nix/`, `Cargo.toml` or `Cargo.lock` change;
+the branch's older entry is then deleted. The release jobs restore the one
+`main` saved. The Intel macOS build has no such cache, as CI does not run on
+Intel.
 
 `linux-test` covers: .deb on Ubuntu 22.04 and 24.04 and Debian 12 and 13;
 .rpm on Fedora (latest), openSUSE Tumbleweed, Leap 15.6 and Leap 16.0; the

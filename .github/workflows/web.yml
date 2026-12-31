@@ -1,7 +1,8 @@
 name: Browser client
 on:
+  # Branches run here through their pull request (once per push).
   push:
-    branches: ['**']
+    branches: [main]
   pull_request:
   workflow_dispatch:
 

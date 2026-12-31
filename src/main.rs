@@ -10,6 +10,8 @@ mod client;
 mod clipboard;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod congestion;
+mod connection;
+mod connection_card;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod daemon;
 mod direct_dial;
@@ -53,10 +55,13 @@ mod mac_scroll;
 mod media;
 mod metrics;
 mod natpmp;
+mod net_watch;
 mod overlay;
 mod p2p;
 mod pacing;
 mod pairing;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod path_watch;
 #[cfg(target_os = "linux")]
 mod pen;
 #[cfg(any(windows, target_os = "macos", all(test, target_os = "linux")))]
@@ -65,12 +70,16 @@ mod presence;
 #[cfg(target_os = "linux")]
 mod privacy;
 mod profiles;
+mod prometheus;
 mod protocol;
 #[cfg(target_os = "linux")]
 mod pw_cursor;
 mod redeem;
+mod refusal;
 mod relay;
 mod relay_enroll;
+#[cfg(target_os = "macos")]
+mod screen_blank;
 mod scroll;
 mod security_key;
 #[cfg(target_os = "linux")]
@@ -263,6 +272,14 @@ enum Command {
         #[arg(long, default_value_t = 45)]
         timeout_secs: u64,
     },
+    /// Internal: blanks the Mac's displays for a privacy-mode session until
+    /// the host closes stdin or stops sending heartbeats.
+    #[cfg(target_os = "macos")]
+    #[command(hide = true)]
+    ScreenBlank {
+        #[arg(long, default_value_t = 10)]
+        timeout_secs: u64,
+    },
     /// Wake a sleeping desktop with Wake-on-LAN: a magic packet on this
     /// network, and through a saved wake relay on the desktop's network.
     Wake(wake::Options),
@@ -320,8 +337,27 @@ fn app_bundle_environment() {
             unsafe { std::env::set_var(name, value) };
         }
     };
-    // Only bundled plugins: Homebrew's or another GStreamer's would not load.
+    // Only bundled plugins: Homebrew's or another GStreamer's would not load,
+    // and one from /nix/store (a Nix shell's GST_PLUGIN_PATH) would load a
+    // second GLib next to the bundled one.
     set("GST_PLUGIN_SYSTEM_PATH_1_0", plugins.into(), true);
+    // GIO loads modules from a directory compiled into libgio, a /nix/store
+    // path, plus GIO_EXTRA_MODULES; modules linked against another GLib must
+    // not load into the bundle. None are bundled; point GIO at a directory
+    // in the bundle that does not exist instead.
+    set(
+        "GIO_MODULE_DIR",
+        contents.join("Frameworks/gio-modules").into(),
+        true,
+    );
+    for name in [
+        "GST_PLUGIN_PATH_1_0",
+        "GST_PLUGIN_PATH",
+        "GIO_EXTRA_MODULES",
+    ] {
+        // SAFETY: called first thing in main, before any other thread.
+        unsafe { std::env::remove_var(name) };
+    }
     set(
         "GST_PLUGIN_SCANNER_1_0",
         contents.join("MacOS/gst-plugin-scanner").into(),
@@ -398,6 +434,11 @@ fn main() -> Result<()> {
     {
         // Safety: before starting any workers or initializing GStreamer.
         unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+    }
+    // The screen blanking helper needs only CoreGraphics.
+    #[cfg(target_os = "macos")]
+    if let Some(Command::ScreenBlank { timeout_secs }) = &cli.command {
+        return screen_blank::helper(std::time::Duration::from_secs(*timeout_secs));
     }
     // The privacy-mode restore paths must work with nothing but the
     // compositor; they never touch media.
@@ -600,6 +641,9 @@ fn run(command: Option<Command>) -> Result<()> {
             | Command::PrivacyGuard { .. }
             | Command::LockSession { .. },
         ) => Ok(()),
+        // Handled before media initialisation.
+        #[cfg(target_os = "macos")]
+        Some(Command::ScreenBlank { .. }) => Ok(()),
         // Handled before media initialisation.
         Some(Command::Wake(_) | Command::WakeListen(_) | Command::Suspend(_)) => Ok(()),
         #[cfg(target_os = "linux")]

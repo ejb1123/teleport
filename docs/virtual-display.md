@@ -1,4 +1,4 @@
-# Virtual displays and privacy mode (Linux)
+# Virtual displays and privacy mode (Linux, macOS)
 
 Teleport's answer to Parsec's virtual display driver (parsec-comparison G17,
 section 1.20): virtual monitors for headless hosts and as extra screens, and a
@@ -160,6 +160,77 @@ The state file is written atomically with mode 0600, refused if it is a
 symlink or not the user's, and deleted only after a restore that left no
 saved monitor off.
 
+## macOS: privacy mode as a black screen
+
+The Mac host (`teleport host`, also run by the macOS host service) has
+privacy mode too, without virtual displays: while the session lasts, every
+display of the Mac shows black and the stream still shows the real desktop.
+People near the Mac see a black screen, pointer included.
+
+| Where | Option | Effect |
+| --- | --- | --- |
+| Host | `teleport host --privacy-mode off` (default) / `request` / `always` | Blank the displays for sessions that ask, or for every session. |
+| Host service | `teleport host-admin config privacy_mode request`, or **Privacy mode** in the service's settings | The same, for the host the service runs. |
+| Client | `--privacy`, launcher **Host screen: private** | Ask for it, as with Linux hosts. |
+
+The Mac host has one viewer, who leads the stream, so that viewer may ask;
+the host's setting decides whether it is allowed. A client that asks a host
+that does not allow it gets a notice saying so ("Host screen stays visible:
+this host does not allow privacy mode …"), and one that gets it is told
+"Privacy mode on". With `always`, a session whose displays cannot be blanked
+is refused instead of streamed.
+
+**How.** The displays' gamma tables are set to zero
+(`CGSetDisplayTransferByFormula`). The gamma table applies on the way to the
+panel, after the framebuffer, so screen capture is unaffected: on macOS 26
+(Apple silicon) both `screencapture` (ScreenCaptureKit) and the host's
+AVFoundation capture recorded the normal desktop while the panel was black.
+A full-screen black window would not work: capture would record it. The
+local keyboard and mouse still work (out of scope); the Mac's screen lock
+and sleep settings are unchanged. Other apps that set gamma (f.lux and
+similar) lose their setting for the session; ColorSync's is restored after.
+
+**Restore.** The WindowServer ties a gamma change to the process that made
+it and undoes it when that process exits, however it exits (checked with
+SIGKILL); another process cannot undo it. So a helper process,
+`teleport screen-blank`, owns the blanking for one session:
+
+- the session's end closes the helper's stdin and waits for it to exit, so
+  the displays are back before the host serves the next session;
+- the helper restores and exits when stdin closes (the host exited or was
+  killed; the pipe closing wakes it at once), on SIGTERM, SIGINT or SIGHUP
+  (taken with `sigwait`), and when the host's once-a-second heartbeats stop
+  for 10 s. That deadline is the only timed wait: a hung host closes
+  nothing and sends nothing, so silence is the only evidence of a hang;
+- a cancelled session (the host stopped with SIGTERM, or the viewer leaving
+  while the helper starts) kills the helper and waits for its exit;
+- the host waits for the helper's first answer or its exit, whichever comes
+  first (an exit closes its stdout), with no timeout;
+- if the helper itself dies, the WindowServer restores the displays.
+
+Nothing is left on disk, so there is no `privacy-restore` step on macOS.
+
+**Displays.** Every online display is blanked, not only the shared main
+display, since windows can be moved to any of them. The helper sleeps on its
+run loop and re-blanks any display whose gamma is no longer black on each
+event that may have reset it:
+
+| Event | Source |
+| --- | --- |
+| Display plugged in or out, mode change, display wake | `CGDisplayRegisterReconfigurationCallback` |
+| System wake | `IORegisterForSystemPower` (`kIOMessageSystemHasPoweredOn`; sleep is acknowledged at once, never delayed) |
+| Screen lock and unlock | distributed `com.apple.screenIsLocked` / `screenIsUnlocked` |
+| Screensaver start and stop | distributed `com.apple.screensaver.didstart` / `didstop` |
+| Night Shift, True Tone, display profile changes | distributed `com.apple.ColorSync.DisplayProfileNotification` / `DeviceProfilesNotification` |
+| Another app writing gamma, or **quitting after it did** (the WindowServer then restores ColorSync's tables system-wide) | none exists; caught on the next host heartbeat (at most 1 s) |
+
+The last row was measured: a test program that reset the gamma was
+re-blanked at its next heartbeat, and again within a heartbeat of its exit
+undoing everything; when it also posted the ColorSync notification it was
+re-blanked at once. So another app touching gamma can show the screen for up
+to a second. A display that takes no gamma table (some DisplayLink and
+AirPlay targets) cannot be blanked; the host logs it.
+
 ## Tests
 
 - Unit (`cargo test`): source planning and fallback decisions
@@ -168,6 +239,15 @@ saved monitor off.
   every privacy exit path against a fake `kscreen-doctor` (normal end,
   dropped session, crashed host with `privacy-restore`, guard on EOF, guard
   on missing heartbeats, guard idle while heartbeats arrive).
+- Unit, macOS (`screen_blank::tests`): who may start it, every display
+  blanked and refusals counted, re-blanking on refresh events and
+  heartbeats but never on a deadline wake-up, each way out restoring exactly
+  once (host exited, signal, heartbeat deadline on an injected clock,
+  dropped), the host waiting for the helper to exit before a session's end
+  returns, and a helper exiting without an answer failing the start; all
+  against a fake display backend and stand-in helper processes, with no
+  sleeps or timeouts. `client::tests` covers the client sending its request to a Mac
+  host and the refusal notices.
 - Integration (`cargo test --test virtual_display -- --ignored
   --test-threads=1`): each test starts its own headless KDE desktop with
   `tests/support/nested-kwin.sh` (KWin `--virtual`, private D-Bus, PipeWire,

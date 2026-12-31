@@ -25,6 +25,7 @@ let
         cc -O2 -Wall -Wextra -Werror ${cfg.package}/share/teleport/teleport-pam.c -o $out/libexec/teleport-pam -lpam
       '';
   system = cfg.mode == "system";
+  prometheusAddress = "127.0.0.1:${toString cfg.prometheus.port}";
   # Host options without a setting in Settings: passed as they are.
   fixedArgs =
     lib.optional (!cfg.sessions.kickGuestsWithOwner) "--keep-guests-without-owner"
@@ -52,7 +53,8 @@ let
       guest_approval_timeout = cfg.sessions.guestApprovalTimeout;
       microphone = cfg.microphone;
     }
-    // lib.optionalAttrs (cfg.audioSource != null) { audio_source = cfg.audioSource; };
+    // lib.optionalAttrs (cfg.audioSource != null) { audio_source = cfg.audioSource; }
+    // lib.optionalAttrs cfg.prometheus.enable { prometheus = prometheusAddress; };
     extra_args = fixedArgs;
   };
 in
@@ -191,6 +193,29 @@ in
           firmware must also allow waking from the card (often "Wake on
           LAN", "Power On By PCI-E" or "ErP" off) and the card needs
           standby power; Wi-Fi rarely works. See docs/wake-and-unattended.md.
+        '';
+      };
+    };
+    prometheus = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Serve the host's Prometheus metrics at
+          http://127.0.0.1:PORT/metrics (PORT: `port`), for this computer only (the
+          host binds loopback and refuses requests naming another host).
+          Passed as `--prometheus`; with mode = "system" it is the
+          `prometheus` setting, which Settings can also change. See
+          docs/metrics.md.
+        '';
+      };
+      port = lib.mkOption {
+        type = lib.types.port;
+        default = 14480;
+        description = ''
+          Port of the metrics page on 127.0.0.1. 14480 is not on the
+          Prometheus default port allocations list; change it if another
+          program uses it.
         '';
       };
     };
@@ -334,9 +359,10 @@ in
               "--guest-idle-minutes"
               "--bandwidth-cap"
               "--guest-approval-timeout"
+              "--prometheus"
             ]
           ) cfg.extraArgs;
-        message = ''services.teleport-desktop.extraArgs must not repeat an option that mode = "system" manages as a setting (use audioSource, listen, sessions.*, virtualDisplay, privacyMode, microphone, or set mode = "user").'';
+        message = ''services.teleport-desktop.extraArgs must not repeat an option that mode = "system" manages as a setting (use audioSource, listen, sessions.*, virtualDisplay, privacyMode, microphone, prometheus.*, or set mode = "user").'';
       }
       {
         assertion = cfg.users != [ ];
@@ -493,7 +519,16 @@ in
     systemd.user.services.teleport-desktop = {
       description = "Teleport remote desktop host (graphical session)";
       wantedBy = [ "graphical-session.target" ];
-      after = [ "graphical-session.target" ];
+      # After what the host captures through (PipeWire's socket, pulled in;
+      # the portal, ordered only: it starts on demand), so the common login
+      # does not fail. A host that still finds one missing says which, and
+      # the agent starts it when it appears.
+      after = [
+        "graphical-session.target"
+        "pipewire.socket"
+        "xdg-desktop-portal.service"
+      ];
+      wants = [ "pipewire.socket" ];
       partOf = [ "graphical-session.target" ];
       unitConfig.ConditionUser = map (user: "|${user}") cfg.users;
       # ethtool reads the Wake-on-LAN setting, loginctl and systemctl lock,
@@ -513,7 +548,7 @@ in
           else
             "${cfg.package}/bin/teleport host --listen ${lib.escapeShellArg cfg.listen} --identity-dir %h/.local/state/teleport/host --restore-token %h/.local/state/teleport/host/portal-restore.json --virtual-display ${cfg.virtualDisplay} --privacy-mode ${cfg.privacyMode} --max-sessions ${toString cfg.sessions.max} --guest-idle-minutes ${toString cfg.sessions.guestIdleMinutes} --bandwidth-cap ${toString cfg.sessions.bandwidthCapKbps} --guest-approval-timeout ${toString cfg.sessions.guestApprovalTimeout} ${lib.optionalString cfg.microphone "--microphone"} ${
               lib.optionalString (cfg.audioSource != null) "--audio-source ${lib.escapeShellArg cfg.audioSource}"
-            } ${lib.escapeShellArgs fixedArgs}";
+            } ${lib.optionalString cfg.prometheus.enable "--prometheus=${prometheusAddress}"} ${lib.escapeShellArgs fixedArgs}";
         # However the host stopped (crash, kill, logout), turn monitors left
         # off by privacy mode back on. "-": nothing to do is not a failure.
         ExecStopPost =

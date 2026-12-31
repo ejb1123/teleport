@@ -499,9 +499,16 @@ pub struct Desktop {
     #[serde(default)]
     pub privacy_mode: bool,
     /// Privacy mode is on: the host's physical monitors are off and the
-    /// session streams a virtual output.
+    /// session streams a virtual output (Linux), or its displays are black
+    /// and the session streams them as usual (macOS).
     #[serde(default)]
     pub privacy_active: bool,
+    /// The host sends `Update::SessionEnded` once the client declares
+    /// `ClientFeatures::session_end`. Linux hosts read `ClientFeatures`
+    /// anyway (`keyframe_requests`); this tells a client that hosts which
+    /// read it for little else (macOS, Windows) want it too.
+    #[serde(default)]
+    pub session_end: bool,
     /// Host shares the desktop between several sessions (docs/guests.md):
     /// it sends `Update::Access` (and, to owners, `Update::GuestRequest`)
     /// once the client declares `ClientFeatures::guests`, and accepts
@@ -951,7 +958,112 @@ pub enum Update {
     GuestRequestClosed {
         id: u64,
     },
+    /// The host ended this session on purpose and closes the connection
+    /// right after, so the client does not reconnect against its will.
+    /// `text` is the host's own explanation, shown as is. Only sent after
+    /// the client declared `ClientFeatures::session_end`.
+    SessionEnded {
+        reason: EndReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
 }
+
+/// Why a host ended a session ([`Update::SessionEnded`]).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EndReason {
+    /// Someone at the host disconnected it.
+    ByHost,
+    /// No input for the host's idle limit.
+    Idle,
+    /// The host's owner left and guests leave with them.
+    OwnerLeft,
+    /// This client cannot take part as it is (shared stream format, codec).
+    Unsupported,
+    /// The host stopped sharing: it shut down, or its sharing service was
+    /// turned off or restarted.
+    HostStopping,
+    /// The host's Teleport account changed: password sign-ins made before
+    /// no longer work.
+    AccountChanged,
+    /// This device's access was revoked on the host.
+    Revoked,
+    /// A reason newer than this client.
+    #[serde(other)]
+    Other,
+}
+
+/// Why a host turned a connection away before the desktop began. Hosts
+/// say so in place of the desktop metadata (see [`Refused`]), so a client
+/// tells a sign-in that stopped working from a dropped connection.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Refusal {
+    /// The credential is not (or no longer) valid here.
+    AuthRejected,
+    /// The sign-in was valid once and has expired.
+    Expired,
+    /// A single-use sign-in or ticket that was already used.
+    SingleUseSpent,
+    /// A guest the host's owner declined, or did not approve in time.
+    NotApproved,
+    /// The host has no room for another session right now.
+    Full,
+    /// The host cannot serve what this connection asks for.
+    Unsupported,
+    /// A reason newer than this client.
+    #[serde(other)]
+    Other,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::AuthRejected => "the host did not accept the sign-in",
+            Self::Expired => "the sign-in expired",
+            Self::SingleUseSpent => "the single-use sign-in was already used",
+            Self::NotApproved => "the host did not approve this device",
+            Self::Full => "the host has no room for another session",
+            Self::Unsupported => "the host cannot serve this request",
+            Self::Other => "the host refused the connection",
+        })
+    }
+}
+
+/// A host's typed refusal, written where the desktop metadata would be (the
+/// `desktop` track of the `desktop` broadcast) just before it closes the
+/// connection. Clients that predate it fail to read it as a [`Desktop`]
+/// (it lacks the required fields) and fail as they did on a bare close.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    pub refused: Refusal,
+    /// The host's own words, shown as is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+impl Refused {
+    pub fn new(refused: Refusal, text: Option<&str>) -> Self {
+        Self {
+            refused,
+            text: text.map(|text| text.chars().take(MAX_END_TEXT).collect()),
+        }
+    }
+
+    /// The refusal in desktop metadata, if that is what it is.
+    pub fn parse(metadata: &[u8]) -> Option<Self> {
+        let refused: Self = serde_json::from_slice(metadata).ok()?;
+        refused
+            .text
+            .as_ref()
+            .is_none_or(|text| text.len() <= MAX_END_TEXT && !text.chars().any(char::is_control))
+            .then_some(refused)
+    }
+}
+
+/// Longest [`Update::SessionEnded`] text.
+pub const MAX_END_TEXT: usize = 300;
 
 /// Bytes of one DualSense adaptive-trigger effect.
 pub const TRIGGER_EFFECT_LEN: usize = 11;
@@ -1008,6 +1120,12 @@ impl Update {
                 "invalid guest request"
             ),
             Self::Access { access } => ensure!(access.others < 1024, "invalid access update"),
+            Self::SessionEnded {
+                text: Some(text), ..
+            } => ensure!(
+                text.len() <= MAX_END_TEXT && !text.chars().any(char::is_control),
+                "invalid session end"
+            ),
             _ => (),
         }
         Ok(())
@@ -1247,9 +1365,10 @@ pub enum Event {
         /// `Desktop::frame_timing`; older hosts ignore the field.
         #[serde(default)]
         frame_timing: bool,
-        /// Turn the host's physical monitors off while this session lasts
-        /// (privacy mode). Only sent when `Desktop::privacy_mode`; older hosts
-        /// ignore the field.
+        /// Turn the host's physical monitors off (black on macOS) while this
+        /// session lasts (privacy mode). Only sent when `Desktop::privacy_mode`;
+        /// older hosts ignore the field. macOS hosts take this message only
+        /// for privacy mode (they advertise no `keyframe_requests`).
         #[serde(default)]
         privacy: bool,
         /// Add a virtual monitor sized to this client's display, streamed as
@@ -1276,6 +1395,10 @@ pub enum Event {
         /// clients from one (docs/guests.md). Older hosts ignore the field.
         #[serde(default)]
         video_formats: bool,
+        /// The client reads `Update::SessionEnded`. Older hosts ignore the
+        /// field; older clients never declare it.
+        #[serde(default)]
+        session_end: bool,
     },
     /// "Secure attention" (the client's Ctrl+Alt+End, Teleport's
     /// Ctrl+Alt+Del): lock the host session, or show the lock screen's
@@ -2237,6 +2360,7 @@ mod tests {
                 microphone: true,
                 guests: true,
                 video_formats: true,
+                session_end: true,
             },
         ] {
             assert!(!strict.is_lossy(), "{strict:?} must never be dropped");
@@ -2402,6 +2526,7 @@ mod tests {
                 microphone: false,
                 guests: false,
                 video_formats: false,
+                session_end: false,
             }
         ));
         let primary: Event = serde_json::from_str(r#"{"type":"request_keyframe"}"#).unwrap();
@@ -2837,6 +2962,102 @@ mod tests {
         ));
         assert!(features.validate().is_ok() && !features.is_lossy());
         assert_ne!(MICROPHONE_TRACK, POINTER_TRACK);
+    }
+
+    #[test]
+    fn session_end_is_typed_bounded_and_negotiated() {
+        let ended = Update::SessionEnded {
+            reason: EndReason::Idle,
+            text: Some("Disconnected after 30 minutes without input".into()),
+        };
+        let wire = serde_json::to_string(&ended).unwrap();
+        let back: Update = serde_json::from_str(&wire).unwrap();
+        assert!(back.validate().is_ok());
+        assert!(matches!(
+            back,
+            Update::SessionEnded {
+                reason: EndReason::Idle,
+                ..
+            }
+        ));
+        // A reason from a newer host still ends the session.
+        let newer: Update =
+            serde_json::from_str(r#"{"type":"session_ended","reason":"maintenance"}"#).unwrap();
+        assert!(matches!(
+            newer,
+            Update::SessionEnded {
+                reason: EndReason::Other,
+                text: None
+            }
+        ));
+        let long = Update::SessionEnded {
+            reason: EndReason::ByHost,
+            text: Some("x".repeat(MAX_END_TEXT + 1)),
+        };
+        assert!(long.validate().is_err());
+        // Older clients never declare it; older hosts ignore it.
+        let features: Event =
+            serde_json::from_str(r#"{"type":"client_features","keyframe_requests":true}"#).unwrap();
+        assert!(matches!(
+            features,
+            Event::ClientFeatures {
+                session_end: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn refusals_are_typed_and_never_read_as_a_desktop() {
+        for refusal in [
+            Refusal::AuthRejected,
+            Refusal::Expired,
+            Refusal::SingleUseSpent,
+            Refusal::NotApproved,
+            Refusal::Full,
+            Refusal::Unsupported,
+        ] {
+            let refused = Refused::new(refusal, Some("Ask the host"));
+            let wire = serde_json::to_vec(&refused).unwrap();
+            assert_eq!(Refused::parse(&wire), Some(refused));
+            // What a client that predates refusals does with it: fail, as on
+            // a bare close.
+            assert!(serde_json::from_slice::<Desktop>(&wire).is_err());
+        }
+        let desktop = serde_json::to_vec(&Desktop::default()).unwrap();
+        assert_eq!(Refused::parse(&desktop), None);
+        // A newer reason is still a refusal.
+        assert_eq!(
+            Refused::parse(br#"{"refused":"maintenance"}"#),
+            Some(Refused {
+                refused: Refusal::Other,
+                text: None
+            })
+        );
+        let long = format!(
+            r#"{{"refused":"full","text":"{}"}}"#,
+            "x".repeat(MAX_END_TEXT + 1)
+        );
+        assert_eq!(Refused::parse(long.as_bytes()), None);
+        assert_eq!(
+            Refused::new(Refusal::Full, Some(&"y".repeat(MAX_END_TEXT + 5)))
+                .text
+                .map(|text| text.len()),
+            Some(MAX_END_TEXT)
+        );
+        // Older hosts advertise nothing: clients only declare session_end
+        // where it is read.
+        let mut older = serde_json::to_value(Desktop {
+            session_end: true,
+            ..Default::default()
+        })
+        .unwrap();
+        older.as_object_mut().unwrap().remove("session_end");
+        assert!(
+            !serde_json::from_value::<Desktop>(older)
+                .unwrap()
+                .session_end
+        );
     }
 
     #[test]

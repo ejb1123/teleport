@@ -156,6 +156,7 @@ impl LatencyStats {
         let (offset, _) = clock.offset()?;
         let presented_us = clock_us(presented);
         let stages = latency.stages(presented_us, offset);
+        crate::prometheus::client::presented(stages.decode_present, stages.total);
         self.recent.push_back(stages);
         while self.recent.len() > RECENT_FRAMES {
             self.recent.pop_front();
@@ -316,6 +317,9 @@ impl StreamStats {
             .fetch_add(bytes as u64, Ordering::Relaxed);
         self.received_frames.fetch_add(1, Ordering::Relaxed);
         let now = Instant::now();
+        if let Some(host) = host {
+            crate::prometheus::client::frame_timing(clock_us(now), host.sent_us);
+        }
         let mut pending = self.pending.lock().unwrap();
         let pts = (now
             .duration_since(self.origin)
@@ -452,6 +456,7 @@ impl StreamStats {
             }
         }
         if matched.is_some() {
+            crate::prometheus::client::decoded(timings.total_us);
             let mut sums = self.timing_sums.lock().unwrap();
             sums.0.total_us += timings.total_us;
             sums.0.queue_us += timings.queue_us;

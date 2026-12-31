@@ -81,13 +81,19 @@ pub const KEYS: &[Key] = &[
         label: "Privacy mode",
         kind: Kind::Choice(&["off", "request", "always"]),
     },
+    Key {
+        name: "prometheus",
+        flag: "--prometheus",
+        label: "Prometheus metrics (this computer only)",
+        kind: Kind::Metrics,
+    },
 ];
 
 /// The authorization a host request needs. `owner`: the caller is the user
 /// whose desktop the host shares.
 pub fn host_action(request: &Request, owner: bool) -> Action {
     match request {
-        Request::Status | Request::Sessions => Action::Status,
+        Request::Status | Request::Sessions | Request::WaitChange { .. } => Action::Status,
         Request::OpenPairing
         | Request::SetPassword { .. }
         | Request::DisablePassword
@@ -120,6 +126,12 @@ pub fn clear_password(request: &mut Request) {
 
 /// Pass a request to the host that the agent runs.
 pub fn host_call(identity: &Path, request: &Request) -> Result<serde_json::Value> {
+    // Through the service a wait for a change is a plain status: the agent
+    // does not hold requests open (the host's own user follows its socket).
+    let request = match request {
+        Request::WaitChange { .. } => &Request::Status,
+        request => request,
+    };
     Ok(serde_json::to_value(crate::host_admin::call(
         identity, request,
     )?)?)
@@ -140,6 +152,39 @@ pub fn host_arguments(args: &[String], identity: &Path) -> Vec<OsString> {
         identity.join("portal-restore.json").into(),
     ]);
     command
+}
+
+/// Why the host cannot start yet, if it cannot. The Linux host needs no
+/// setup: it starts with its pairing code and adds the account later.
+pub fn needs_setup(_identity: &Path) -> Option<&'static str> {
+    None
+}
+
+/// What a failed start waits for besides a change: the part of the desktop
+/// session the host said was missing (at login), for a host started with
+/// `arguments` in this agent's environment. Other failures: nothing.
+pub fn released(
+    _identity: &Path,
+    missing: Option<super::Missing>,
+    arguments: &[String],
+) -> Option<tokio::task::JoinHandle<()>> {
+    let missing = missing?;
+    Some(tokio::spawn(super::dependency::available(
+        missing,
+        super::dependency::Session::from_env(),
+        arguments.to_vec(),
+    )))
+}
+
+/// The agent's wake-up for `needs_setup`, which never holds on Linux.
+pub struct SetupWatch;
+impl SetupWatch {
+    pub fn new(_identity: &Path) -> Self {
+        Self
+    }
+    pub async fn changed(&mut self) {
+        std::future::pending().await
+    }
 }
 
 /// Whether this user runs a session host of their own, reachable without

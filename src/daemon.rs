@@ -12,13 +12,20 @@
 //! identity in that user's home, so that user can still reach it directly.
 //! The daemon's checks protect it from every other local user, and from
 //! changes made by accident.
+mod dependency;
 #[cfg_attr(target_os = "linux", path = "daemon/linux.rs")]
 #[cfg_attr(target_os = "macos", path = "daemon/macos.rs")]
 mod platform;
 use anyhow::{Context, Result, ensure};
 use clap::Args;
+pub use dependency::Missing;
+#[cfg(target_os = "linux")]
+pub use dependency::missing as missing_dependency;
 #[cfg(target_os = "macos")]
-pub use platform::{AdminOptions, ServiceCommand, admin_command, service_command};
+pub use platform::{
+    AdminOptions, LaunchdJobs, ServiceCommand, admin_command, default_identity, install_from_app,
+    job_program, launchd_jobs, service_command,
+};
 use platform::{KEYS, Request};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -111,19 +118,32 @@ pub enum Call {
     Host(Request),
     State,
     SetAccepting(bool),
+    /// `SetAccepting(false)` for a change of this computer's Teleport
+    /// account (macOS): the host tells its sessions why they end, so their
+    /// clients ask to sign in again. Daemons from before it close the
+    /// connection unanswered; callers then send `SetAccepting(false)`.
+    StopForAccount,
     /// Override one setting locally; `None` returns it to the system's value.
     SetConfig {
         key: String,
         value: Option<Value>,
     },
+    /// Answer once the state's `generation` differs from this one: the
+    /// launcher follows the state without asking again and again.
+    WaitChange {
+        generation: u64,
+    },
+    /// The desktop user set up this computer (macOS: saved the account):
+    /// the agent looks again at once.
+    AccountReady,
 }
 impl Call {
     /// The authorization a call needs. `owner`: the caller is the user
     /// whose desktop the host shares.
     pub fn action(&self, owner: bool) -> Action {
         match self {
-            Self::State => Action::Status,
-            Self::SetAccepting(_) => Action::Service,
+            Self::State | Self::WaitChange { .. } | Self::AccountReady => Action::Status,
+            Self::SetAccepting(_) | Self::StopForAccount => Action::Service,
             Self::SetConfig { .. } => Action::Configure,
             Self::Host(request) => platform::host_action(request, owner),
         }
@@ -156,6 +176,25 @@ pub struct State {
     pub user: Option<String>,
     /// Whether that session's host process is running.
     pub host_running: bool,
+    /// The host waits for this computer to be set up (macOS: no Teleport
+    /// account yet) and is not started until it is.
+    #[serde(default)]
+    pub needs_setup: bool,
+    /// The host exited before it was ready (a failed start). It is started
+    /// again when something changes, or on `service start`.
+    #[serde(default)]
+    pub host_failed: bool,
+    /// A failed start because this part of the desktop session was not
+    /// there yet (at login); the host starts when it appears.
+    #[serde(default)]
+    pub host_missing: Option<Missing>,
+    /// Changes with every change of this state (`Call::WaitChange`).
+    #[serde(default)]
+    pub generation: u64,
+    /// The daemon's Teleport version. Daemons of 0.12 and earlier leave it
+    /// out: the app then knows the service is older than itself.
+    #[serde(default)]
+    pub version: Option<String>,
     /// Whether local changes to settings are allowed at all.
     pub local_overrides: bool,
     pub settings: Vec<Setting>,
@@ -165,7 +204,8 @@ pub struct State {
 pub struct Setting {
     pub key: String,
     pub label: String,
-    /// "address", "text", "number", "flag" or "choice".
+    /// "address", "text", "number", "flag", "choice" or "metrics" (on/off
+    /// or a loopback address: `crate::prometheus::setting`).
     pub kind: String,
     #[serde(default)]
     pub choices: Vec<String>,
@@ -182,8 +222,14 @@ enum Kind {
     Address,
     Text,
     Choice(&'static [&'static str]),
-    Number { min: u64, max: u64 },
+    Number {
+        min: u64,
+        max: u64,
+    },
     Flag,
+    /// Prometheus metrics: off, on, or a loopback address
+    /// (`crate::prometheus::setting`).
+    Metrics,
 }
 struct Key {
     name: &'static str,
@@ -231,6 +277,9 @@ fn validate(key: &str, value: &Value) -> Result<()> {
             );
         }
         Kind::Flag => ensure!(value.is_boolean(), "expected true or false"),
+        Kind::Metrics => {
+            crate::prometheus::setting(value)?;
+        }
     }
     Ok(())
 }
@@ -296,6 +345,12 @@ impl Config {
             match (&key.kind, self.value(key.name).0) {
                 (Kind::Flag, Value::Bool(true)) => args.push(key.flag.into()),
                 (Kind::Flag, _) => {}
+                (Kind::Metrics, value) => {
+                    // One argument: the flag's value is optional.
+                    if let Ok(Some(address)) = crate::prometheus::setting(&value) {
+                        args.push(format!("{}={address}", key.flag));
+                    }
+                }
                 (_, Value::String(text)) if !text.is_empty() => {
                     args.extend([key.flag.into(), text]);
                 }
@@ -315,6 +370,7 @@ impl Config {
                     Kind::Text => ("text", vec![]),
                     Kind::Number { .. } => ("number", vec![]),
                     Kind::Flag => ("flag", vec![]),
+                    Kind::Metrics => ("metrics", vec![]),
                     Kind::Choice(choices) => {
                         ("choice", choices.iter().map(|c| (*c).to_owned()).collect())
                     }
@@ -387,11 +443,18 @@ enum ToAgent {
     Configure {
         accepting: bool,
         args: Vec<String>,
+        /// The host stops for an account change (`Call::StopForAccount`).
+        /// Agents from before it ignore the field and stop it plainly.
+        #[serde(default)]
+        account_changed: bool,
     },
     /// This user's session may not run the host; do not try again.
     Refused {
         reason: String,
     },
+    /// Look again whether the host can start (`Call::AccountReady`). Sent
+    /// only to agents that report `needs_setup` or `failed`, which know it.
+    Recheck,
     Admin {
         id: u64,
         request: Request,
@@ -402,6 +465,15 @@ enum ToAgent {
 enum FromAgent {
     Host {
         running: bool,
+        /// Not started: this computer is not set up yet.
+        #[serde(default)]
+        needs_setup: bool,
+        /// Exited before it was ready; waits for a change.
+        #[serde(default)]
+        failed: bool,
+        /// What the failed start waits for.
+        #[serde(default)]
+        missing: Option<Missing>,
     },
     Admin {
         id: u64,
@@ -419,6 +491,9 @@ struct AgentLink {
     generation: u64,
     sender: mpsc::Sender<Zeroizing<Vec<u8>>>,
     running: bool,
+    needs_setup: bool,
+    failed: bool,
+    missing: Option<Missing>,
     waiting: HashMap<u64, oneshot::Sender<Result<Value, String>>>,
 }
 
@@ -428,26 +503,42 @@ struct Daemon {
     config: Config,
     agent: Option<AgentLink>,
     next: u64,
+    /// The state's generation; bumped by `changed`.
+    changes: tokio::sync::watch::Sender<u64>,
 }
 impl Daemon {
+    /// The state changed: wake `Call::WaitChange`.
+    fn changed(&self) {
+        self.changes.send_modify(|generation| *generation += 1);
+    }
     fn state(&self) -> State {
         State {
             accepting: self.config.local.accepting,
             user: self.agent.as_ref().map(|a| a.user.clone()),
             host_running: self.agent.as_ref().is_some_and(|a| a.running),
+            needs_setup: self.agent.as_ref().is_some_and(|a| a.needs_setup),
+            host_failed: self.agent.as_ref().is_some_and(|a| a.failed),
+            host_missing: self.agent.as_ref().and_then(|a| a.missing),
+            generation: *self.changes.borrow(),
+            version: Some(env!("CARGO_PKG_VERSION").into()),
             local_overrides: self.config.local_overrides(),
             settings: self.config.settings(),
         }
     }
-    fn configure(&self) -> Result<Zeroizing<Vec<u8>>> {
+    fn configure(&self, account_changed: bool) -> Result<Zeroizing<Vec<u8>>> {
         Ok(Zeroizing::new(serde_json::to_vec(&ToAgent::Configure {
             accepting: self.config.local.accepting,
             args: self.config.args(),
+            account_changed,
         })?))
     }
     /// Tell the connected agent about a change.
     async fn push(&self) {
-        if let (Some(agent), Ok(message)) = (&self.agent, self.configure()) {
+        self.push_for(false).await;
+    }
+    /// [`Self::push`]; `account_changed`: a stop is for an account change.
+    async fn push_for(&self, account_changed: bool) {
+        if let (Some(agent), Ok(message)) = (&self.agent, self.configure(account_changed)) {
             let _ = agent.sender.send(message).await;
         }
     }
@@ -594,10 +685,25 @@ async fn admin(daemon: Arc<Mutex<Daemon>>, mut stream: UnixStream) -> Result<()>
     };
     let action = call.action(owner);
     match authorized(private, credentials.pid(), credentials.uid(), token, action).await {
-        Ok(true) => match handle(&daemon, &mut call).await {
-            Ok(handled) => reply = handled,
-            Err(error) => reply.error = Some(format!("{error:#}")),
-        },
+        Ok(true) => {
+            let handled = async {
+                if matches!(call, Call::WaitChange { .. }) {
+                    // Nobody to answer once the caller has gone (it sends
+                    // nothing more, so readable means closed).
+                    tokio::select! {
+                        handled = handle(&daemon, &mut call) => Some(handled),
+                        _ = stream.readable() => None,
+                    }
+                } else {
+                    Some(handle(&daemon, &mut call).await)
+                }
+            };
+            match handled.await {
+                Some(Ok(handled)) => reply = handled,
+                Some(Err(error)) => reply.error = Some(format!("{error:#}")),
+                None => return Ok(()),
+            }
+        }
         Ok(false) => {
             reply.denied = true;
             reply.error = Some("Not authorized. No change was made.".into());
@@ -612,11 +718,34 @@ async fn handle(daemon: &Arc<Mutex<Daemon>>, call: &mut Call) -> Result<Reply> {
     let mut reply = Reply::default();
     match call {
         Call::State => {}
+        Call::WaitChange { generation } => {
+            let mut changes = daemon.lock().await.changes.subscribe();
+            let generation = *generation;
+            changes
+                .wait_for(|now| *now != generation)
+                .await
+                .context("the daemon is stopping")?;
+        }
+        Call::AccountReady => {
+            let daemon = daemon.lock().await;
+            if let Some(agent) = daemon.agent.as_ref().filter(|a| a.needs_setup || a.failed) {
+                let message = Zeroizing::new(serde_json::to_vec(&ToAgent::Recheck)?);
+                let _ = agent.sender.send(message).await;
+            }
+        }
         Call::SetAccepting(accepting) => {
             let mut daemon = daemon.lock().await;
             daemon.config.local.accepting = *accepting;
             save_local(&daemon.local_path, &daemon.config.local)?;
             daemon.push().await;
+            daemon.changed();
+        }
+        Call::StopForAccount => {
+            let mut daemon = daemon.lock().await;
+            daemon.config.local.accepting = false;
+            save_local(&daemon.local_path, &daemon.config.local)?;
+            daemon.push_for(true).await;
+            daemon.changed();
         }
         Call::SetConfig { key, value } => {
             let mut daemon = daemon.lock().await;
@@ -640,6 +769,7 @@ async fn handle(daemon: &Arc<Mutex<Daemon>>, call: &mut Call) -> Result<Reply> {
             }
             save_local(&daemon.local_path, &daemon.config.local)?;
             daemon.push().await;
+            daemon.changed();
         }
         Call::Host(request) => {
             let (receiver, sender, message) = {
@@ -708,15 +838,19 @@ async fn agent_link(daemon: Arc<Mutex<Daemon>>, stream: UnixStream) -> Result<()
             daemon.agent.as_ref().is_none_or(|a| a.uid == uid),
             "another user's desktop already runs the host"
         );
-        sender.send(daemon.configure()?).await.ok();
+        sender.send(daemon.configure(false)?).await.ok();
         daemon.agent = Some(AgentLink {
             uid,
             user: user.clone(),
             generation,
             sender,
             running: false,
+            needs_setup: false,
+            failed: false,
+            missing: None,
             waiting: HashMap::new(),
         });
+        daemon.changed();
     }
     tracing::info!(user, "desktop session agent connected");
     let write = async {
@@ -729,12 +863,21 @@ async fn agent_link(daemon: Arc<Mutex<Daemon>>, stream: UnixStream) -> Result<()
         loop {
             let frame = read_frame(&mut reader).await?;
             match serde_json::from_slice(&frame)? {
-                FromAgent::Host { running } => {
+                FromAgent::Host {
+                    running,
+                    needs_setup,
+                    failed,
+                    missing,
+                } => {
                     let mut daemon = daemon.lock().await;
                     if let Some(agent) =
                         daemon.agent.as_mut().filter(|a| a.generation == generation)
                     {
                         agent.running = running;
+                        agent.needs_setup = needs_setup;
+                        agent.failed = failed;
+                        agent.missing = missing;
+                        daemon.changed();
                     }
                 }
                 FromAgent::Admin {
@@ -768,6 +911,7 @@ async fn agent_link(daemon: Arc<Mutex<Daemon>>, stream: UnixStream) -> Result<()
         .is_some_and(|a| a.generation == generation)
     {
         daemon.agent = None;
+        daemon.changed();
         tracing::info!(user, "desktop session agent disconnected");
     }
     result
@@ -810,6 +954,7 @@ pub async fn run(options: Options) -> Result<()> {
         local_path,
         agent: None,
         next: 0,
+        changes: tokio::sync::watch::channel(0).0,
     }));
     tracing::info!(
         runtime = %options.runtime_dir.display(),
@@ -845,20 +990,91 @@ pub async fn run(options: Options) -> Result<()> {
 
 // ------------------------------------------------------------------- agent
 
+/// The agent passes the host the writing end of a pipe in this variable;
+/// the host writes one byte to it once it accepts connections
+/// (`signal_ready`).
+const READY_FD: &str = "TELEPORT_READY_FD";
+
+/// For the host: tell the agent that started it that it is ready. Nothing
+/// when no agent started it.
+pub fn signal_ready() {
+    signal(b'r');
+}
+
+/// In the host, before it exits with a failed start: the part of the
+/// desktop session that was missing. The agent waits for it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn signal_missing(missing: Missing) {
+    signal(missing.byte());
+}
+
+/// Write the one byte the agent waits for (ready, or why not).
+fn signal(byte: u8) {
+    use std::os::fd::FromRawFd;
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let Some(fd) = std::env::var(READY_FD)
+            .ok()
+            .and_then(|value| value.parse::<std::os::fd::RawFd>().ok())
+        else {
+            return;
+        };
+        // Only a pipe is ours to write to and close.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut stat) } != 0
+            || stat.st_mode & libc::S_IFMT != libc::S_IFIFO
+        {
+            return;
+        }
+        // The agent's pipe, inherited for this; closed after the byte.
+        let mut pipe = std::fs::File::from(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
+        let _ = std::io::Write::write_all(&mut pipe, &[byte]);
+    });
+}
+
+#[derive(Default)]
 struct Host {
     child: Option<tokio::process::Child>,
     args: Vec<String>,
     accepting: bool,
-    /// When a crashed host may be started again.
-    retry: Option<tokio::time::Instant>,
+    /// Not started: this computer is not set up yet (`platform::needs_setup`).
+    needs_setup: bool,
+    /// The running host said it is ready.
+    ready: bool,
+    /// Where it says so.
+    ready_pipe: Option<tokio::net::unix::pipe::Receiver>,
+    /// The host exited before it was ready (or could not be started). It is
+    /// started again when something changes, not on a timer: a start that
+    /// failed fails the same way until then.
+    failed: bool,
+    /// After a failed start, the end of another process's hold on the
+    /// identity (`platform::released`).
+    released: Option<tokio::task::JoinHandle<()>>,
+    /// The failed start's reason: a part of the session not there yet.
+    missing: Option<Missing>,
 }
+
+/// The signal that stops the host for an account change: the macOS host
+/// tells its sessions so (`direct_host`). Other hosts only know SIGTERM.
+const ACCOUNT_CHANGED: libc::c_int = if cfg!(target_os = "macos") {
+    libc::SIGUSR1
+} else {
+    libc::SIGTERM
+};
+
 impl Host {
     async fn stop(&mut self) {
+        self.stop_with(libc::SIGTERM).await;
+    }
+    /// Stop the host with `signal` (SIGTERM, or [`ACCOUNT_CHANGED`]).
+    async fn stop_with(&mut self, signal: libc::c_int) {
         if let Some(mut child) = self.child.take() {
             if let Some(pid) = child.id() {
-                // The host ends its sessions and restores monitors on SIGTERM.
-                unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+                // The host ends its sessions and restores monitors on it.
+                unsafe { libc::kill(pid as i32, signal) };
             }
+            // A host that does not exit within this is hung: no signal
+            // tells that apart from a slow exit.
             if tokio::time::timeout(Duration::from_secs(10), child.wait())
                 .await
                 .is_err()
@@ -866,16 +1082,133 @@ impl Host {
                 let _ = child.kill().await;
             }
         }
+        self.ready_pipe = None;
+        self.ready = false;
     }
     fn start(&mut self, identity: &Path) -> Result<()> {
+        use std::os::fd::{AsRawFd, OwnedFd};
+        let (reader, writer) = std::io::pipe().context("create the ready pipe")?;
+        let writer = OwnedFd::from(writer);
+        // Only the host inherits the writing end: this agent starts no
+        // other programs.
+        let flags = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETFD) };
+        ensure!(
+            flags >= 0
+                && unsafe {
+                    libc::fcntl(writer.as_raw_fd(), libc::F_SETFD, flags & !libc::FD_CLOEXEC)
+                } == 0,
+            "prepare the ready pipe"
+        );
         let child = tokio::process::Command::new(crate::self_exe()?)
             .args(platform::host_arguments(&self.args, identity))
+            .env(READY_FD, writer.as_raw_fd().to_string())
             .kill_on_drop(true)
             .spawn()
             .context("start the host")?;
+        drop(writer);
+        self.ready_pipe = Some(tokio::net::unix::pipe::Receiver::from_owned_fd(
+            OwnedFd::from(reader),
+        )?);
         self.child = Some(child);
-        self.retry = None;
+        self.ready = false;
+        self.failed = false;
+        self.released = None;
+        self.missing = None;
         Ok(())
+    }
+    /// Start the host, unless this computer is not set up for it yet: then
+    /// say so once. It is tried again when the setup changes (`SetupWatch`,
+    /// `ToAgent::Recheck`) or the daemon configures it again.
+    fn launch(&mut self, identity: &Path) {
+        if let Some(hint) = platform::needs_setup(identity) {
+            if !self.needs_setup {
+                tracing::warn!("not starting the host: {hint}");
+                self.needs_setup = true;
+            }
+            return;
+        }
+        if std::mem::take(&mut self.needs_setup) {
+            tracing::info!("this computer is set up now; starting the host");
+        }
+        if let Err(error) = self.start(identity) {
+            tracing::error!("{error:#}");
+            self.fail(identity);
+        }
+    }
+    /// The start failed: wait for a change, or for the identity to be free.
+    fn fail(&mut self, identity: &Path) {
+        self.failed = true;
+        if self.released.is_none() {
+            self.released = platform::released(identity, self.missing, &self.args);
+        }
+    }
+    /// Read the ready byte, if it is there. `direct`: ask the pipe itself,
+    /// not tokio's record of its readiness (which only a wait updates): for
+    /// a byte written just before the exit, when nothing waited for it.
+    fn take_ready(&mut self, direct: bool) {
+        use std::os::fd::AsRawFd;
+        let Some(pipe) = &self.ready_pipe else {
+            return;
+        };
+        let mut byte = [0u8];
+        let read = if direct {
+            // A non-blocking pipe this agent owns; `byte` outlives the call.
+            let count = unsafe { libc::read(pipe.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
+            if count < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(count as usize)
+            }
+        } else {
+            pipe.try_read(&mut byte)
+        };
+        match read {
+            Ok(1) if byte[0] == b'r' => {
+                self.ready = true;
+                self.ready_pipe = None;
+            }
+            Ok(1) => {
+                self.missing = Missing::from_byte(byte[0]);
+                self.ready_pipe = None;
+            }
+            // Closed without a byte, or broken: nothing more to learn.
+            Ok(_) => self.ready_pipe = None,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => self.ready_pipe = None,
+        }
+    }
+    /// The host exited. Whether to start it again now: yes when it had been
+    /// ready (it ran, and may run again); after a failed start, no.
+    fn exited(&mut self, identity: &Path) -> bool {
+        self.child = None;
+        // It may have said so just before it exited.
+        self.take_ready(true);
+        self.ready_pipe = None;
+        let ran = std::mem::take(&mut self.ready);
+        if !self.accepting {
+            return false;
+        }
+        if let (false, Some(missing)) = (ran, self.missing) {
+            tracing::warn!(
+                "the host exited before it was ready: {} is not there yet; it starts when it is",
+                missing.label()
+            );
+            self.fail(identity);
+        } else if !ran {
+            tracing::warn!(
+                "the host exited before it was ready; it starts again when its settings or this computer's setup change, or on service start"
+            );
+            self.fail(identity);
+        }
+        ran
+    }
+    fn report(&self) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&FromAgent::Host {
+            running: self.child.is_some(),
+            needs_setup: self.needs_setup,
+            failed: self.failed,
+            missing: self.missing.filter(|_| self.failed),
+        })?)
     }
 }
 
@@ -901,19 +1234,16 @@ pub async fn agent(options: AgentOptions) -> Result<()> {
         None => platform::default_identity()?,
     };
     let socket = options.runtime_dir.join("agent.sock");
-    let mut host = Host {
-        child: None,
-        args: Vec::new(),
-        accepting: false,
-        retry: None,
-    };
+    let mut host = Host::default();
+    // Armed before the first look at the setup, so no change is missed.
+    let mut setup = platform::SetupWatch::new(&identity);
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
         let link = async {
             let stream = UnixStream::connect(&socket)
                 .await
                 .with_context(|| format!("connect to {}", socket.display()))?;
-            serve_daemon(stream, &identity, &mut host).await
+            serve_daemon(stream, &identity, &mut host, &mut setup).await
         };
         tokio::select! {
             result = link => {
@@ -928,6 +1258,9 @@ pub async fn agent(options: AgentOptions) -> Result<()> {
             _ = terminate.recv() => break,
             _ = tokio::signal::ctrl_c() => break,
         }
+        // No signal tells when the daemon will take this agent: it may be
+        // starting, or another desktop's agent may hold the place until it
+        // leaves. So ask again after a while.
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(3)) => {}
             _ = terminate.recv() => break,
@@ -937,21 +1270,34 @@ pub async fn agent(options: AgentOptions) -> Result<()> {
     Ok(())
 }
 
-async fn serve_daemon(stream: UnixStream, identity: &Path, host: &mut Host) -> Result<()> {
+async fn serve_daemon(
+    stream: UnixStream,
+    identity: &Path,
+    host: &mut Host,
+    setup: &mut platform::SetupWatch,
+) -> Result<()> {
     let (mut reader, mut writer) = stream.into_split();
     let (sender, mut outgoing) = mpsc::channel::<Vec<u8>>(16);
-    let report = |running: bool| serde_json::to_vec(&FromAgent::Host { running });
-    sender.send(report(host.child.is_some())?).await.ok();
+    sender.send(host.report()?).await.ok();
     loop {
+        let waiting = host.accepting && host.child.is_none() && (host.needs_setup || host.failed);
+        let released = async {
+            match host.released.as_mut() {
+                Some(handle) => {
+                    let _ = handle.await;
+                }
+                None => std::future::pending().await,
+            }
+        };
         let exited = async {
             match host.child.as_mut() {
                 Some(child) => child.wait().await,
                 None => std::future::pending().await,
             }
         };
-        let retry = async {
-            match host.retry {
-                Some(when) => tokio::time::sleep_until(when).await,
+        let ready = async {
+            match host.ready_pipe.as_ref() {
+                Some(pipe) => pipe.readable().await,
                 None => std::future::pending().await,
             }
         };
@@ -960,21 +1306,30 @@ async fn serve_daemon(stream: UnixStream, identity: &Path, host: &mut Host) -> R
                 let frame = frame?;
                 match serde_json::from_slice(&frame)? {
                     ToAgent::Refused { reason } => return Err(Refused(reason).into()),
-                    ToAgent::Configure { accepting, args } => {
+                    ToAgent::Configure { accepting, args, account_changed } => {
                         let restart = args != host.args;
                         host.accepting = accepting;
                         host.args = args;
                         if !accepting || restart {
-                            host.stop().await;
+                            host.stop_with(if account_changed { ACCOUNT_CHANGED } else { libc::SIGTERM }).await;
                         }
-                        if accepting
-                            && host.child.is_none()
-                            && let Err(error) = host.start(identity)
-                        {
-                            tracing::error!("{error:#}");
-                            host.retry = Some(tokio::time::Instant::now() + Duration::from_secs(10));
+                        if !accepting {
+                            host.needs_setup = false;
+                            host.failed = false;
+                            host.released = None;
+                            host.missing = None;
                         }
-                        sender.send(report(host.child.is_some())?).await.ok();
+                        // Also a failed host: this is a change, or a start.
+                        if accepting && host.child.is_none() {
+                            host.launch(identity);
+                        }
+                        sender.send(host.report()?).await.ok();
+                    }
+                    ToAgent::Recheck => {
+                        if host.accepting && host.child.is_none() {
+                            host.launch(identity);
+                            sender.send(host.report()?).await.ok();
+                        }
                     }
                     ToAgent::Admin { id, mut request } => {
                         let directory = identity.to_owned();
@@ -1005,22 +1360,32 @@ async fn serve_daemon(stream: UnixStream, identity: &Path, host: &mut Host) -> R
                     write_frame(&mut writer, &message).await?;
                 }
             }
+            _ = ready => {
+                host.take_ready(false);
+                if host.ready {
+                    tracing::info!("the host is ready");
+                }
+            }
             status = exited => {
                 tracing::warn!("the host exited: {status:?}");
-                host.child = None;
-                if host.accepting {
-                    host.retry = Some(tokio::time::Instant::now() + Duration::from_secs(10));
+                if host.exited(identity) {
+                    host.launch(identity);
                 }
-                sender.send(report(false)?).await.ok();
+                sender.send(host.report()?).await.ok();
             }
-            _ = retry => {
-                host.retry = None;
-                if host.accepting && host.child.is_none() {
-                    if let Err(error) = host.start(identity) {
-                        tracing::error!("{error:#}");
-                        host.retry = Some(tokio::time::Instant::now() + Duration::from_secs(10));
-                    }
-                    sender.send(report(host.child.is_some())?).await.ok();
+            () = released => {
+                host.released = None;
+                if waiting {
+                    tracing::info!("what the host waited for is there; starting it");
+                    host.launch(identity);
+                    sender.send(host.report()?).await.ok();
+                }
+            }
+            () = setup.changed(), if waiting => {
+                let before = (host.needs_setup, host.failed);
+                host.launch(identity);
+                if before != (host.needs_setup, host.failed) || host.child.is_some() {
+                    sender.send(host.report()?).await.ok();
                 }
             }
         }
@@ -1031,10 +1396,15 @@ async fn serve_daemon(stream: UnixStream, identity: &Path, host: &mut Host) -> R
 
 /// The daemon's runtime directory, when a daemon serves this computer.
 pub fn directory() -> Option<PathBuf> {
-    let directory = std::env::var_os("TELEPORT_DAEMON_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| RUNTIME_DIR.into());
+    let directory = runtime_dir();
     directory.join("admin.sock").exists().then_some(directory)
+}
+
+/// Where the daemon's sockets are, or would be.
+pub fn runtime_dir() -> PathBuf {
+    std::env::var_os("TELEPORT_DAEMON_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| RUNTIME_DIR.into())
 }
 
 /// The daemon to manage this computer's host through, or `None` when host
@@ -1087,8 +1457,21 @@ pub fn call(directory: &Path, call: &Call) -> Result<Reply> {
     call_value(directory, call)
 }
 
+/// Block until the daemon's state differs from `generation`, then return
+/// it: the daemon answers when it changes. No time limit: an idle daemon
+/// answers nothing, and one that stops closes the connection.
+pub fn wait_change(directory: &Path, generation: u64) -> Result<Reply> {
+    exchange(directory, &Call::WaitChange { generation }, None)
+}
+
 /// `call` for a request built by reference (see `host_admin::send`).
 pub fn call_value(directory: &Path, call: &impl Serialize) -> Result<Reply> {
+    // A daemon that has not answered by then (a password prompt may stay
+    // open for `PROMPT`) is hung: nothing else would tell.
+    exchange(directory, call, Some(PROMPT + Duration::from_secs(30)))
+}
+
+fn exchange(directory: &Path, call: &impl Serialize, wait: Option<Duration>) -> Result<Reply> {
     use std::io::{Read, Write};
     use std::os::unix::fs::PermissionsExt;
     // Only the directory's owner (root, the daemon's user, or this user in
@@ -1100,7 +1483,7 @@ pub fn call_value(directory: &Path, call: &impl Serialize) -> Result<Reply> {
     );
     let mut stream = std::os::unix::net::UnixStream::connect(directory.join("admin.sock"))
         .context("the teleport daemon is not running")?;
-    stream.set_read_timeout(Some(PROMPT + Duration::from_secs(30)))?;
+    stream.set_read_timeout(wait)?;
     stream.set_write_timeout(Some(Duration::from_secs(15)))?;
     let data = Zeroizing::new(serde_json::to_vec(call)?);
     ensure!(data.len() <= 8192, "request too large");
@@ -1122,6 +1505,293 @@ pub fn call_value(directory: &Path, call: &impl Serialize) -> Result<Reply> {
         anyhow::bail!("{error}");
     }
     Ok(reply)
+}
+
+#[cfg(test)]
+mod agent_tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    #[test]
+    fn a_host_that_ran_is_started_again_a_failed_start_waits() {
+        let mut host = Host {
+            accepting: true,
+            ready: true,
+            ..Host::default()
+        };
+        assert!(
+            host.exited(Path::new("/nonexistent")),
+            "it had been ready: start it again"
+        );
+        assert!(!host.failed);
+        assert!(
+            !host.exited(Path::new("/nonexistent")),
+            "exited before it was ready"
+        );
+        assert!(host.failed);
+        let mut host = Host::default();
+        assert!(!host.exited(Path::new("/nonexistent")), "not accepting");
+        assert!(!host.failed);
+    }
+
+    #[tokio::test]
+    async fn the_host_says_it_is_ready_through_its_pipe() {
+        use std::io::Write;
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let mut host = Host {
+            accepting: true,
+            ready_pipe: Some(
+                tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into()).unwrap(),
+            ),
+            ..Host::default()
+        };
+        host.take_ready(false);
+        assert!(!host.ready && host.ready_pipe.is_some());
+        writer.write_all(b"r").unwrap();
+        host.ready_pipe.as_ref().unwrap().readable().await.unwrap();
+        host.take_ready(false);
+        assert!(host.ready && host.ready_pipe.is_none());
+        // A byte written just before the exit still counts.
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"r").unwrap();
+        drop(writer);
+        host.ready = false;
+        host.ready_pipe =
+            Some(tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into()).unwrap());
+        // `exited` reads without waiting; the byte is in the pipe already.
+        assert!(host.exited(Path::new("/nonexistent")));
+        // Closed without a byte: a failed start.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(writer);
+        host.ready_pipe =
+            Some(tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into()).unwrap());
+        assert!(!host.exited(Path::new("/nonexistent")));
+        assert!(host.failed && host.missing.is_none());
+    }
+
+    /// At login the host may start before the desktop session is complete:
+    /// it says which part was missing, and the agent waits for that part
+    /// (here a socket appearing), then starts it, with no human and no timer.
+    #[tokio::test]
+    async fn a_host_missing_part_of_the_session_says_which() {
+        use std::io::Write;
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(&[Missing::PipeWire.byte()]).unwrap();
+        drop(writer);
+        let mut host = Host {
+            accepting: true,
+            ready_pipe: Some(
+                tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into()).unwrap(),
+            ),
+            ..Host::default()
+        };
+        assert!(!host.exited(Path::new("/nonexistent")));
+        assert!(host.failed && host.missing == Some(Missing::PipeWire) && !host.ready);
+        let report: FromAgent = serde_json::from_slice(&host.report().unwrap()).unwrap();
+        assert!(matches!(
+            report,
+            FromAgent::Host {
+                failed: true,
+                missing: Some(Missing::PipeWire),
+                ..
+            }
+        ));
+        // A failure with a reason the agent can wait on (Linux) has a wake-up;
+        // the Mac's hosts never send one.
+        #[cfg(target_os = "linux")]
+        assert!(host.released.is_some());
+        // Stopping sharing forgets it.
+        host.missing = None;
+        host.failed = false;
+        let report: FromAgent = serde_json::from_slice(&host.report().unwrap()).unwrap();
+        assert!(matches!(report, FromAgent::Host { missing: None, .. }));
+    }
+
+    /// The Mac host without an account is not started (it would exit at
+    /// once, again and again): the agent reports "needs setup" and waits
+    /// for the identity directory to change or the daemon to say so.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_host_waiting_for_setup_is_not_started() {
+        let root = tempfile::tempdir().unwrap();
+        let identity = root.path().join("host");
+        let mut host = Host {
+            accepting: true,
+            ..Host::default()
+        };
+        host.launch(&identity);
+        assert!(host.child.is_none() && host.needs_setup && !host.failed);
+        let report: FromAgent = serde_json::from_slice(&host.report().unwrap()).unwrap();
+        assert!(matches!(
+            report,
+            FromAgent::Host {
+                running: false,
+                needs_setup: true,
+                failed: false,
+                missing: None,
+            }
+        ));
+        host.launch(&identity);
+        assert!(host.child.is_none() && host.needs_setup);
+    }
+
+    fn test_daemon(needs_setup: bool) -> (Arc<Mutex<Daemon>>, mpsc::Receiver<Zeroizing<Vec<u8>>>) {
+        let (sender, receiver) = mpsc::channel(4);
+        let daemon = Daemon {
+            private: true,
+            local_path: PathBuf::new(),
+            config: Config {
+                system: SystemConfig::default(),
+                local: Local::default(),
+            },
+            agent: Some(AgentLink {
+                uid: 501,
+                user: "ej".into(),
+                generation: 1,
+                sender,
+                running: false,
+                needs_setup,
+                failed: false,
+                missing: None,
+                waiting: HashMap::new(),
+            }),
+            next: 0,
+            changes: tokio::sync::watch::channel(0).0,
+        };
+        (Arc::new(Mutex::new(daemon)), receiver)
+    }
+
+    #[tokio::test]
+    async fn the_daemon_shows_a_host_waiting_for_setup() {
+        let (daemon, _receiver) = test_daemon(true);
+        let state = daemon.lock().await.state();
+        assert!(state.needs_setup && !state.host_running && !state.host_failed);
+        // Older agents and daemons leave the new fields out.
+        let old: FromAgent = serde_json::from_str(r#"{"Host":{"running":true}}"#).unwrap();
+        assert!(matches!(
+            old,
+            FromAgent::Host {
+                running: true,
+                needs_setup: false,
+                failed: false,
+                missing: None,
+            }
+        ));
+        let mut json = serde_json::to_value(&state).unwrap();
+        for key in [
+            "needs_setup",
+            "host_failed",
+            "host_missing",
+            "generation",
+            "version",
+        ] {
+            json.as_object_mut().unwrap().remove(key);
+        }
+        let old: State = serde_json::from_value(json).unwrap();
+        assert!(!old.needs_setup && old.generation == 0 && old.version.is_none());
+        assert_eq!(state.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+        daemon.lock().await.agent = None;
+        assert!(!daemon.lock().await.state().needs_setup);
+    }
+
+    /// `WaitChange` answers on the next change, not before, and not on a
+    /// timer.
+    #[tokio::test]
+    async fn waiting_for_a_change_ends_with_the_change() {
+        let (daemon, _receiver) = test_daemon(false);
+        let mut call = Call::WaitChange { generation: 0 };
+        let mut waiting = std::pin::pin!(handle(&daemon, &mut call));
+        assert!((&mut waiting).now_or_never().is_none());
+        daemon.lock().await.changed();
+        let reply = waiting.await.unwrap();
+        assert_eq!(reply.state.unwrap().generation, 1);
+        // An old generation answers at once.
+        let mut call = Call::WaitChange { generation: 0 };
+        assert!(handle(&daemon, &mut call).now_or_never().is_some());
+    }
+
+    #[tokio::test]
+    async fn account_ready_wakes_only_an_agent_waiting_for_setup() {
+        let (daemon, mut receiver) = test_daemon(true);
+        handle(&daemon, &mut Call::AccountReady).await.unwrap();
+        let message = receiver.try_recv().unwrap();
+        assert!(matches!(
+            serde_json::from_slice(&message).unwrap(),
+            ToAgent::Recheck
+        ));
+        let (daemon, mut receiver) = test_daemon(false);
+        handle(&daemon, &mut Call::AccountReady).await.unwrap();
+        assert!(
+            receiver.try_recv().is_err(),
+            "an older agent would not know it"
+        );
+        assert_eq!(Call::AccountReady.action(false), Action::Status);
+        assert_eq!(
+            Call::WaitChange { generation: 0 }.action(false),
+            Action::Status
+        );
+    }
+}
+
+#[cfg(test)]
+mod prometheus_tests {
+    use super::*;
+
+    /// Configurations from before the setting still load (it is off), and
+    /// the setting reaches the host as `--prometheus ADDRESS`, loopback only.
+    #[test]
+    fn the_prometheus_setting_round_trips() {
+        let old_system: SystemConfig =
+            serde_json::from_str(r#"{"settings": {"listen": "127.0.0.1:4443"}}"#).unwrap();
+        let old_local: Local =
+            serde_json::from_str(r#"{"accepting": true, "overrides": {}}"#).unwrap();
+        let config = Config {
+            system: old_system,
+            local: old_local,
+        };
+        assert!(!config.args().iter().any(|a| a.starts_with("--prometheus")));
+        let shown = config.settings();
+        let row = shown.iter().find(|s| s.key == "prometheus").unwrap();
+        assert_eq!((row.kind.as_str(), &row.value), ("metrics", &Value::Null));
+        for (value, args) in [
+            (serde_json::json!(true), Some("127.0.0.1:14480")),
+            (serde_json::json!("on"), Some("127.0.0.1:14480")),
+            (serde_json::json!("[::1]:9999"), Some("[::1]:9999")),
+            (serde_json::json!("off"), None),
+            (serde_json::json!(false), None),
+        ] {
+            validate("prometheus", &value).unwrap();
+            let mut local = Local::default();
+            local.overrides.insert("prometheus".into(), value.clone());
+            let saved: Local =
+                serde_json::from_slice(&serde_json::to_vec(&local).unwrap()).unwrap();
+            let config = Config {
+                system: SystemConfig::default(),
+                local: saved,
+            };
+            let given = config
+                .args()
+                .into_iter()
+                .find_map(|a| a.strip_prefix("--prometheus=").map(str::to_owned));
+            assert_eq!(given.as_deref(), args, "{value}");
+        }
+        for value in ["0.0.0.0:14480", "192.168.1.2:14480", "--input"] {
+            assert!(
+                validate("prometheus", &serde_json::json!(value)).is_err(),
+                "{value}"
+            );
+        }
+        // host-admin config prometheus on|off|ADDRESS
+        for text in ["on", "off", "127.0.0.1:14490", "true"] {
+            let Call::SetConfig {
+                value: Some(value), ..
+            } = config_call(Some("prometheus"), Some(text), false).unwrap()
+            else {
+                panic!("{text}");
+            };
+            validate("prometheus", &value).unwrap();
+        }
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1197,11 +1867,43 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_for_an_account_change_reaches_the_agent_and_older_ones_read_it() {
+        let message = serde_json::to_vec(&ToAgent::Configure {
+            accepting: false,
+            args: Vec::new(),
+            account_changed: true,
+        })
+        .unwrap();
+        assert!(matches!(
+            serde_json::from_slice(&message).unwrap(),
+            ToAgent::Configure {
+                accepting: false,
+                account_changed: true,
+                ..
+            }
+        ));
+        // From a daemon that predates it: a plain stop.
+        let older = br#"{"Configure":{"accepting":false,"args":[]}}"#;
+        assert!(matches!(
+            serde_json::from_slice(older).unwrap(),
+            ToAgent::Configure {
+                account_changed: false,
+                ..
+            }
+        ));
+        assert_ne!(ACCOUNT_CHANGED, libc::SIGKILL);
+        #[cfg(target_os = "macos")]
+        assert_eq!(ACCOUNT_CHANGED, libc::SIGUSR1);
+    }
+
+    #[test]
     fn each_request_needs_the_right_authorization() {
         let host = |request| Call::Host(request);
         assert_eq!(Call::State.action(false), Action::Status);
         assert_eq!(host(Request::Status).action(false), Action::Status);
         assert_eq!(Call::SetAccepting(false).action(true), Action::Service);
+        assert_eq!(Call::StopForAccount.action(true), Action::Service);
+        assert_eq!(Call::StopForAccount.action(false), Action::Service);
         assert_eq!(
             Call::SetConfig {
                 key: "listen".into(),

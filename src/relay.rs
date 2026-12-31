@@ -87,6 +87,8 @@ pub struct Options {
     /// by name, as Cloudflare's relay does.
     #[arg(long, hide = true)]
     pub no_namespace_discovery: bool,
+    #[command(flatten)]
+    pub prometheus: crate::prometheus::RelayOption,
 }
 
 /// Start the relay's STUN responder (see `crate::stun`). A port already in
@@ -164,8 +166,15 @@ pub async fn serve(options: Options) -> Result<()> {
     println!("RELAY ADDRESS {}", server.local_addr()?);
     println!("RELAY FINGERPRINT {fingerprint}");
     start_stun(&options).await?;
+    crate::prometheus::start_logged(
+        crate::prometheus::Role::Relay,
+        options.prometheus.prometheus.as_deref(),
+        0,
+        None,
+    );
     let origin = moq_net::Origin::random().produce();
     while let Some(request) = server.accept().await {
+        crate::prometheus::relay::connection();
         let namespace = request.path().trim_matches('/').to_owned();
         let presented = url::form_urlencoded::parse(request.query().unwrap_or_default().as_bytes())
             .find(|(name, _)| name == "key")
@@ -177,6 +186,7 @@ pub async fn serve(options: Options) -> Result<()> {
         });
         if !admitted {
             let path = request.path().to_owned();
+            crate::prometheus::relay::rejected("key");
             let _ = request.close(403).await;
             tracing::warn!(
                 path,
@@ -186,6 +196,7 @@ pub async fn serve(options: Options) -> Result<()> {
             continue;
         }
         if !valid_namespace(&namespace) {
+            crate::prometheus::relay::rejected("namespace");
             let _ = request.close(404).await;
             continue;
         }
@@ -210,6 +221,7 @@ pub async fn serve(options: Options) -> Result<()> {
                 .await
             {
                 Ok(session) => {
+                    let _tracked = crate::prometheus::relay::track(&session);
                     let error = match resolver {
                         Some(resolver) => tokio::select! {
                             error = session.closed() => error,
