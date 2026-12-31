@@ -450,8 +450,12 @@ fn one_time_code_saves_trust_and_connects_without_file_transfer() {
             .unwrap(),
     );
     let (address, mut host_output) = support::host_ready(&mut host.0);
-    let code = host_output.expect("a pairing code", |line| line.starts_with("Pairing code: "));
-    let code = code["Pairing code: ".len()..]
+    // The code is printed before the host's address line.
+    let printed = host_output.text();
+    let code = printed
+        .lines()
+        .find_map(|line| line.strip_prefix("Pairing code: "))
+        .expect("host did not display a code")
         .split_whitespace()
         .next()
         .unwrap()

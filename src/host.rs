@@ -618,9 +618,6 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
         crate::identity::write_new(path, &serde_json::to_vec_pretty(&pairing)?)?;
     }
     tracing::info!(address = %server.local_addr()?, "Host ready. UDP port must be reachable.");
-    // For scripts and tests: the bound address (a `--listen` port 0 picks a
-    // free port), once the pairing file is written.
-    println!("HOST ADDRESS {}", server.local_addr()?);
     crate::events::emit(
         "ready",
         serde_json::json!({
@@ -689,6 +686,10 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
             println!("Relay pairing link: {link} (same code; enter it in `teleport pair --relay`)");
         }
     }
+    // For scripts and tests: the bound address (a `--listen` port 0 picks a
+    // free port), once the pairing file is written, the admin socket is
+    // open and a pairing code (`--pair`) is printed.
+    println!("HOST ADDRESS {}", server.local_addr()?);
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
     let policy = crate::host_command::host::Policy::new(
@@ -1249,11 +1250,6 @@ async fn admit(
     member.needs_owner =
         guest && !approval && !member.role.preapproved && hub.policy.kick_guests_with_owner;
     if approval {
-        tracing::info!(session = member.id, guest = %member.role.name, "guest asks to join; waiting for approval");
-        crate::events::emit(
-            "approval_requested",
-            serde_json::json!({"session": member.id, "name": member.role.name}),
-        );
         // The guest leaving withdraws its request.
         let departure = member.departure();
         let gone = async move {
@@ -1267,6 +1263,14 @@ async fn admit(
             device.clone(),
             member.role.support,
             gone,
+            // Once the request is listed (admin socket, launcher).
+            || {
+                tracing::info!(session = member.id, guest = %member.role.name, "guest asks to join; waiting for approval");
+                crate::events::emit(
+                    "approval_requested",
+                    serde_json::json!({"session": member.id, "name": member.role.name}),
+                );
+            },
         )
         .await;
         use crate::guests::Approval;
@@ -1363,6 +1367,10 @@ async fn engine_run(
         Err(error) => format!("host session failed: {error:#}"),
     });
     hub.attach(None);
+    if result.is_ok() && carry.is_none() {
+        // After the hub forgot the sessions: they are gone from its list.
+        tracing::info!("last session left");
+    }
     EngineExit {
         capture,
         joins,
@@ -3023,7 +3031,6 @@ async fn run_session(
                 .await;
         }
         if members.sessions.is_empty() {
-            tracing::info!("last session left");
             return Ok(None);
         }
         // Do not open or keep capturing the system mixer solely for

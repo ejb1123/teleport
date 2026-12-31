@@ -554,7 +554,8 @@ impl Hub {
 }
 
 /// Wait for approval of guest session `id` (or deny on timeout, or when
-/// `gone` resolves: the guest disconnected while waiting).
+/// `gone` resolves: the guest disconnected while waiting). `requested` runs
+/// once the request is listed for the owner to answer.
 pub async fn await_approval(
     hub: &Hub,
     id: SessionId,
@@ -562,6 +563,7 @@ pub async fn await_approval(
     device: Option<String>,
     support: Option<crate::access::SupportPermissions>,
     gone: impl std::future::Future<Output = ()>,
+    requested: impl FnOnce(),
 ) -> Approval {
     let Some(receiver) = hub.request(id, name, device, support) else {
         tracing::warn!(
@@ -570,6 +572,8 @@ pub async fn await_approval(
         );
         return Approval::Busy;
     };
+    // The request is listed (`Hub::pending`) from here on.
+    requested();
     let outcome = tokio::select! {
         answer = tokio::time::timeout(hub.policy.approval_timeout, receiver) => match answer {
             Ok(Ok(true)) => Approval::Allowed,
@@ -873,7 +877,7 @@ mod tests {
         let waiting = {
             let hub = hub.clone();
             tokio::spawn(async move {
-                await_approval(&hub, id, "Guest", None, None, std::future::pending()).await
+                await_approval(&hub, id, "Guest", None, None, std::future::pending(), || ()).await
             })
         };
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -888,7 +892,7 @@ mod tests {
         let waiting = {
             let hub = hub.clone();
             tokio::spawn(async move {
-                await_approval(&hub, id, "Guest", None, None, std::future::pending()).await
+                await_approval(&hub, id, "Guest", None, None, std::future::pending(), || ()).await
             })
         };
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -897,7 +901,7 @@ mod tests {
         // Timed out: denied and withdrawn.
         let id = hub.next_id();
         assert_eq!(
-            await_approval(&hub, id, "Guest", None, None, std::future::pending()).await,
+            await_approval(&hub, id, "Guest", None, None, std::future::pending(), || ()).await,
             Approval::TimedOut
         );
         assert!(hub.approvals().is_empty());
@@ -905,7 +909,7 @@ mod tests {
         // The guest left while waiting.
         let id = hub.next_id();
         assert_eq!(
-            await_approval(&hub, id, "Guest", None, None, async {}).await,
+            await_approval(&hub, id, "Guest", None, None, async {}, || ()).await,
             Approval::Gone
         );
         assert!(hub.approvals().is_empty());
