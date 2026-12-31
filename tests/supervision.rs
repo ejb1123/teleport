@@ -2,21 +2,15 @@
 //! A supervisor's view of a host (docs/supervision.md): the events file
 //! and a host that exits when its session ends.
 
-use std::{
-    process::{Command, Stdio},
-    time::{Duration, Instant},
-};
+mod support;
+
+use std::process::{Command, Stdio};
 
 fn teleport() -> Command {
     Command::new(
         std::env::var_os("TELEPORT_TEST_BINARY")
             .unwrap_or_else(|| env!("CARGO_BIN_EXE_teleport").into()),
     )
-}
-
-fn free_udp() -> String {
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    socket.local_addr().unwrap().to_string()
 }
 
 fn events(path: &std::path::Path) -> Vec<serde_json::Value> {
@@ -31,31 +25,21 @@ fn events(path: &std::path::Path) -> Vec<serde_json::Value> {
 #[ignore = "requires local UDP sockets and GStreamer plugins"]
 fn events_follow_the_session_and_the_host_exits_after_it() {
     let temp = tempfile::tempdir().unwrap();
-    let address = free_udp();
     let events_file = temp.path().join("events.jsonl");
-    let log = std::fs::File::create(temp.path().join("host.log")).unwrap();
     let mut host = teleport()
         .args(["host", "--source", "test", "--encoder", "software"])
-        .args(["--listen", &address, "--width", "640"])
+        .args(["--listen", support::ANY_PORT, "--width", "640"])
         .args(["--export-legacy-pairing", "--identity-dir"])
         .arg(temp.path().join("identity"))
         .arg("--events-file")
         .arg(&events_file)
         .arg("--exit-after-session")
-        .stdout(log.try_clone().unwrap())
-        .stderr(log)
+        .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !events(&events_file).iter().any(|e| e["event"] == "ready") {
-        assert!(Instant::now() < deadline, "no ready event");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let ready = events(&events_file);
-    let pairing: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(temp.path().join("identity/pairing.json")).unwrap())
-            .unwrap();
-    assert_eq!(ready[0]["fingerprint"], pairing["fingerprint"]);
+    // The host writes its `ready` event just after this line; the events
+    // are checked once it has exited.
+    let (address, mut host_output) = support::host_ready(&mut host);
     // The host is still running before any session.
     assert!(host.try_wait().unwrap().is_none());
 
@@ -72,21 +56,17 @@ fn events_follow_the_session_and_the_host_exits_after_it() {
         String::from_utf8_lossy(&client.stdout)
     );
 
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let status = loop {
-        if let Some(status) = host.try_wait().unwrap() {
-            break status;
-        }
-        if Instant::now() > deadline {
-            let _ = host.kill();
-            panic!(
-                "host did not exit after its session:\n{}",
-                std::fs::read_to_string(temp.path().join("host.log")).unwrap_or_default()
-            );
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    // The host exits after its session (its stdout closes as it does).
+    let status = host.wait().unwrap();
+    host_output.finish();
     assert!(status.success(), "host exit status {status}");
+    let pairing: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(temp.path().join("identity/pairing.json")).unwrap())
+            .unwrap();
+    let ready = &events(&events_file)[0];
+    assert_eq!(ready["event"], "ready");
+    assert_eq!(ready["fingerprint"], pairing["fingerprint"]);
+    assert_eq!(ready["address"], address.as_str());
     let names: Vec<String> = events(&events_file)
         .iter()
         .map(|e| {

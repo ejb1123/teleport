@@ -78,10 +78,38 @@ pids=""
 cleanup() {{ for pid in $pids; do kill $pid 2>/dev/null || true; done; wait 2>/dev/null || true; }}
 trap cleanup EXIT
 trap 'exit 130' INT TERM
-# A network namespace is a sleeping process; nsenter joins it.
-namespace() {{ unshare -n sleep 600 >/dev/null 2>&1 & pids="$pids $!"; eval "$1=$!"; }}
+# A network namespace is a sleeping process; nsenter joins it. It says
+# `ready` (read through a fifo) once its namespace exists.
+namespace() {{
+    mkfifo "$DIR/ns-$1"
+    unshare -n sh -c 'echo ready; exec sleep 600' >"$DIR/ns-$1" 2>/dev/null &
+    pids="$pids $!"; eval "$1=$!"
+    read -r _ <"$DIR/ns-$1"
+}}
 namespace RELAY; namespace NATA; namespace HOST; namespace NATB; namespace CLIENT
-sleep 0.2
+# A process's output, written to the fifo $1: copied to the log $2, and for
+# each pattern in turn ($3...) its first line with it (or EOF if the process
+# ended first) is sent through the fifo $1.lines, which the script holds
+# open read-write so that sending never blocks. `next FD WHAT LOG` reads the
+# next such line into $LINE (blocking), failing with WHAT on EOF.
+follow() {{
+    out=$1; log=$2; shift 2
+    {{
+        for pattern in "$@"; do
+            found=EOF
+            while IFS= read -r line; do
+                printf '%s\n' "$line" >>"$log"
+                case $line in *"$pattern"*) found=$line; break;; esac
+            done
+            printf '%s\n' "$found" >"$out.lines"
+        done
+        cat >>"$log"
+    }} <"$out" &
+}}
+next() {{
+    IFS= read -r LINE <&"$1"
+    [ "$LINE" != EOF ] || {{ echo "$2" >&2; cat "$3" >&2; exit 90; }}
+}}
 at() {{ target=$1; shift; nsenter -t "$target" -n "$@"; }}
 # link NAME_HERE NS_HERE ADDR_HERE NAME_THERE NS_THERE ADDR_THERE DELAY
 link() {{
@@ -120,30 +148,30 @@ if [ {block} = 1 ]; then
 fi
 # Backgrounded directly (not through `at`): `$!` must be the teleport
 # process itself, which nsenter -n becomes, or cleanup misses it.
-nsenter -t $RELAY -n "$TELEPORT" relay --listen 0.0.0.0:4444 --key {key} >"$DIR/relay.log" 2>&1 &
+# (Fixed ports are safe here: each server has a network namespace of its own.)
+mkfifo "$DIR/relay.out" "$DIR/relay.out.lines"
+exec 5<>"$DIR/relay.out.lines"
+nsenter -t $RELAY -n "$TELEPORT" relay --listen 0.0.0.0:4444 --key {key} >"$DIR/relay.out" 2>&1 &
 pids="$pids $!"
-tries=0
-until grep -q "RELAY FINGERPRINT" "$DIR/relay.log"; do
-    tries=$((tries + 1)); [ $tries -lt 300 ] || {{ echo "relay not ready" >&2; exit 90; }}
-    sleep 0.05
-done
-FP=$(sed -n 's/^RELAY FINGERPRINT //p' "$DIR/relay.log")
+follow "$DIR/relay.out" "$DIR/relay.log" "RELAY FINGERPRINT"
+next 5 "relay not ready" "$DIR/relay.log"
+FP=${{LINE#RELAY FINGERPRINT }}
+mkfifo "$DIR/host.out" "$DIR/host.out.lines"
+exec 6<>"$DIR/host.out.lines"
 nsenter -t $HOST -n env TELEPORT_TEST_PATTERN=ball "$TELEPORT" host --source test --encoder software \
     --listen 0.0.0.0:4443 --width 640 --fps 30 --bitrate 2000 \
     --export-legacy-pairing --identity-dir "$DIR/identity" \
     --relay moqt://192.0.2.10:4444 --relay-fingerprint "$FP" --relay-key {key} {host_args} \
-    >"$DIR/host.log" 2>&1 &
+    >"$DIR/host.out" 2>&1 &
 pids="$pids $!"
-tries=0
-until grep -q "connected to relay" "$DIR/host.log"; do
-    tries=$((tries + 1)); [ $tries -lt 400 ] || {{ echo "host not on relay" >&2; cat "$DIR/host.log" >&2; exit 91; }}
-    sleep 0.05
-done
+follow "$DIR/host.out" "$DIR/host.log" "connected to relay" "last session left"
+next 6 "host not on relay" "$DIR/host.log"
 # The host's own address is private to NAT A: unreachable from the client.
 at $CLIENT "$TELEPORT" client 10.1.0.2:4443 --pairing-file "$DIR/identity/pairing.json" \
     --route auto --relay moqt://192.0.2.10:4444 --relay-fingerprint "$FP" --relay-key {key} \
     --headless-frames 150 --software-decoder --smoke-input-latency {client_args}
-sleep 0.3
+# The host has logged everything about the session once it has ended.
+next 6 "host did not end the session" "$DIR/host.log"
 "#,
         client_nat = scenario.client_nat,
         firewall = u8::from(!scenario.open_routers),

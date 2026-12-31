@@ -1,11 +1,12 @@
 #![cfg(target_os = "linux")]
 
+mod support;
+
 use serde_json::{Value, json};
 use std::{
-    io::{BufRead, Read, Write},
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -35,27 +36,22 @@ fn teleport() -> Command {
     }
     command
 }
-fn finish(process: &mut Process, timeout: Duration) -> (ExitStatus, String, String) {
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        if let Some(status) = process.0.try_wait().unwrap() {
-            break status;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "isolated access-test process did not exit within {timeout:?}"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    };
+/// Wait for `process` to exit, reading its stdout and stderr to the end
+/// (both at once, so that neither pipe can fill and stall it).
+fn finish(process: &mut Process) -> (ExitStatus, String, String) {
+    let stderr = process.0.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            pipe.read_to_string(&mut text).unwrap();
+            text
+        })
+    });
     let mut stdout = String::new();
-    let mut stderr = String::new();
     if let Some(mut pipe) = process.0.stdout.take() {
         pipe.read_to_string(&mut stdout).unwrap();
     }
-    if let Some(mut pipe) = process.0.stderr.take() {
-        pipe.read_to_string(&mut stderr).unwrap();
-    }
-    (status, stdout, stderr)
+    let stderr = stderr.map_or_else(String::new, |thread| thread.join().unwrap());
+    (process.0.wait().unwrap(), stdout, stderr)
 }
 fn admin(directory: &Path, request: Value) -> Value {
     let mut socket = std::os::unix::net::UnixStream::connect(directory.join("admin.sock")).unwrap();
@@ -97,7 +93,7 @@ fn enroll(directory: &Path, address: &str, config: &Path) -> PathBuf {
             .unwrap(),
     );
     writeln!(child.0.stdin.take().unwrap(), "{code}").unwrap();
-    let (status, stdout, stderr) = finish(&mut child, Duration::from_secs(15));
+    let (status, stdout, stderr) = finish(&mut child);
     assert!(status.success(), "test code enrollment failed: {stderr}");
     assert!(!stdout.contains(code), "client echoed enrollment code");
     let profiles: Value =
@@ -119,7 +115,7 @@ fn client(address: &str, credential: &Path, frames: &str) -> Process {
 }
 fn assert_connects(address: &str, credential: &Path) {
     let mut process = client(address, credential, "12");
-    let (status, stdout, stderr) = finish(&mut process, Duration::from_secs(20));
+    let (status, stdout, stderr) = finish(&mut process);
     assert!(
         status.success() && stdout.contains("SMOKE PASS"),
         "trusted test client failed: {stdout} {stderr}"
@@ -143,7 +139,7 @@ fn login_and_connect_by_address(address: &str, config: &Path, password: &str) {
             .unwrap(),
     );
     writeln!(login.0.stdin.take().unwrap(), "{password}").unwrap();
-    let (status, stdout, stderr) = finish(&mut login, Duration::from_secs(30));
+    let (status, stdout, stderr) = finish(&mut login);
     assert!(status.success(), "CLI login failed: {stdout} {stderr}");
     let profiles: Value =
         serde_json::from_slice(&std::fs::read(config.join("teleport/profiles.json")).unwrap())
@@ -166,23 +162,11 @@ fn login_and_connect_by_address(address: &str, config: &Path, password: &str) {
             .spawn()
             .unwrap(),
     );
-    let (status, stdout, stderr) = finish(&mut client, Duration::from_secs(20));
+    let (status, stdout, stderr) = finish(&mut client);
     assert!(
         status.success() && stdout.contains("SMOKE PASS"),
         "connection by saved address failed: {stdout} {stderr}"
     );
-}
-
-fn expect_log(receiver: &mpsc::Receiver<String>, message: &str) {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        let line = receiver
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .unwrap_or_else(|_| panic!("synthetic host did not report: {message}"));
-        if line.contains(message) {
-            return;
-        }
-    }
 }
 
 /// Exercises revocation through the actual persistent host and pinned QUIC
@@ -192,9 +176,6 @@ fn expect_log(receiver: &mpsc::Receiver<String>, message: &str) {
 fn managed_active_session_revokes_while_legacy_trust_survives() {
     let temporary = tempfile::tempdir_in("/tmp").unwrap();
     let directory = temporary.path().join("host");
-    let reservation = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let address = reservation.local_addr().unwrap().to_string();
-    drop(reservation);
     let mut host = Process(
         teleport()
             .args([
@@ -208,7 +189,7 @@ fn managed_active_session_revokes_while_legacy_trust_survives() {
                 "--fps",
                 "30",
                 "--listen",
-                &address,
+                support::ANY_PORT,
                 "--export-legacy-pairing",
                 "--identity-dir",
             ])
@@ -218,28 +199,8 @@ fn managed_active_session_revokes_while_legacy_trust_survives() {
             .spawn()
             .unwrap(),
     );
-    let (sender, receiver) = mpsc::channel();
-    let stdout = host.0.stdout.take().unwrap();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-        {
-            let _ = sender.send(line);
-        }
-    });
-    let ready_deadline = Instant::now() + Duration::from_secs(15);
-    while !directory.join("admin.sock").exists() {
-        assert!(
-            host.0.try_wait().unwrap().is_none(),
-            "synthetic test host exited"
-        );
-        assert!(
-            Instant::now() < ready_deadline,
-            "synthetic host did not become ready"
-        );
-        std::thread::sleep(Duration::from_millis(30));
-    }
+    // Its admin socket is open by then.
+    let (address, mut host_output) = support::host_ready(&mut host.0);
     let legacy = directory.join("pairing.json");
     let legacy_before = std::fs::read(&legacy).unwrap();
     let first = enroll(&directory, &address, &temporary.path().join("first-client"));
@@ -264,27 +225,22 @@ fn managed_active_session_revokes_while_legacy_trust_survives() {
         2
     );
     let mut active = client(&address, &first, "100000");
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        assert!(
-            active.0.try_wait().unwrap().is_none(),
-            "managed client failed before revocation"
-        );
-        let line = receiver
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .expect("host did not establish managed desktop session");
-        if line.contains("native client connected") {
-            break;
-        }
-    }
-    std::thread::sleep(Duration::from_millis(250));
+    let mut active_output = support::Output::follow(&mut active.0, "managed client");
+    host_output.expect("the managed desktop session", |line| {
+        line.contains("native client connected")
+    });
+    // The client's side of the session is up too.
+    active_output.expect("the managed desktop session", |line| {
+        line.contains("desktop connected")
+    });
     assert!(
         active.0.try_wait().unwrap().is_none(),
         "managed session failed before administrative revocation"
     );
     let revoked_at = Instant::now();
     admin(&directory, json!({"RevokeDevice": {"id": first_id}}));
-    let (status, stdout, stderr) = finish(&mut active, Duration::from_secs(4));
+    let (status, _, stderr) = finish(&mut active);
+    let stdout = active_output.finish();
     assert!(
         !status.success(),
         "revoked active session continued successfully"
@@ -294,7 +250,9 @@ fn managed_active_session_revokes_while_legacy_trust_survives() {
         !stdout.contains("SMOKE PASS") && !stderr.contains("timed out decoding"),
         "client exited from unrelated frame timeout"
     );
-    expect_log(&receiver, "device access revoked");
+    host_output.expect("device access revoked", |line| {
+        line.contains("device access revoked")
+    });
     assert_connects(&address, &second);
     assert_connects(&address, &legacy);
 
@@ -321,13 +279,17 @@ fn managed_active_session_revokes_while_legacy_trust_survives() {
             .is_empty()
     );
     for credential in [&first, &second] {
-        for _ in receiver.try_iter() {}
+        // Set aside what the host logged so far (an earlier attempt's
+        // rejections), as before.
+        host_output.text();
         let mut revoked = client(&address, credential, "12");
         assert!(
-            !finish(&mut revoked, Duration::from_secs(20)).0.success(),
+            !finish(&mut revoked).0.success(),
             "revoked credential reconnected"
         );
-        expect_log(&receiver, "rejected unauthorized client");
+        host_output.expect("rejected unauthorized client", |line| {
+            line.contains("rejected unauthorized client")
+        });
     }
     assert_connects(&address, &legacy);
     assert_eq!(

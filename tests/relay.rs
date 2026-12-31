@@ -2,8 +2,10 @@
 //! Real relay, host and client processes: the host is reachable only through
 //! `teleport relay`, and every session is end-to-end encrypted.
 
+mod support;
+
 use std::{
-    io::{BufRead, BufReader},
+    cell::RefCell,
     process::{Child, Command, Output, Stdio},
     time::{Duration, Instant},
 };
@@ -25,19 +27,16 @@ fn teleport() -> Command {
     )
 }
 
-fn free_udp() -> String {
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    socket.local_addr().unwrap().to_string()
-}
-
 struct Setup {
     _relay: Process,
-    _host: Process,
+    host: Process,
     relay_url: String,
     relay_fingerprint: String,
     temp: tempfile::TempDir,
     /// The host's direct address (UDP sessions, TCP code pairing).
     host_address: String,
+    host_output: RefCell<support::Output>,
+    relay_output: RefCell<support::Output>,
 }
 
 fn setup() -> Setup {
@@ -63,38 +62,24 @@ const PROVIDER: &[&str] = &["--version", "moq-transport-14", "--no-namespace-dis
 
 fn setup_relay(relay_args: &[&str], host_args: &[&str]) -> Setup {
     let temp = tempfile::tempdir().unwrap();
-    let relay_address = free_udp();
     let mut relay = Process(
         teleport()
-            .args(["relay", "--listen", &relay_address, "--key", RELAY_KEY])
+            .args(["relay", "--listen", support::ANY_PORT, "--key", RELAY_KEY])
             .args(relay_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .unwrap(),
     );
-    let mut lines = BufReader::new(relay.0.stdout.take().unwrap()).lines();
-    let relay_fingerprint = lines
-        .by_ref()
-        .map_while(Result::ok)
-        .find_map(|line| line.strip_prefix("RELAY FINGERPRINT ").map(str::to_owned))
-        .expect("relay did not print its fingerprint");
-    // Keep draining: a relay blocked on a full stdout pipe stops forwarding.
-    let relay_log = temp.path().join("relay.log");
-    std::thread::spawn(move || {
-        use std::io::Write;
-        let mut file = std::fs::File::create(relay_log).unwrap();
-        for line in lines.map_while(Result::ok) {
-            let _ = writeln!(file, "{line}");
-        }
-    });
-    let relay_url = format!("moqt://{relay_address}");
-    let host_address = free_udp();
-    let log = std::fs::File::create(temp.path().join("host.log")).unwrap();
-    let host = Process(
+    // Its output keeps draining: a relay blocked on a full stdout pipe
+    // stops forwarding.
+    let relay_ready = support::relay_ready(&mut relay.0);
+    let relay_url = format!("moqt://{}", relay_ready.address);
+    let relay_fingerprint = relay_ready.fingerprint;
+    let mut host = Process(
         teleport()
             .args(["host", "--source", "test", "--encoder", "software"])
-            .args(["--listen", &host_address, "--width", "640"])
+            .args(["--listen", support::ANY_PORT, "--width", "640"])
             // Peer-to-peer stays on loopback, where it has no usable
             // candidate: signalling runs, then sessions use the relay.
             // tests/p2p.rs covers hole punching between NATed networks.
@@ -109,26 +94,22 @@ fn setup_relay(relay_args: &[&str], host_args: &[&str]) -> Setup {
                 "--relay-fingerprint",
                 &relay_fingerprint,
             ])
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !std::fs::read_to_string(temp.path().join("host.log"))
-        .unwrap_or_default()
-        .contains("connected to relay")
-    {
-        assert!(Instant::now() < deadline, "host did not connect to relay");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let (host_address, mut host_output) = support::host_ready(&mut host.0);
+    // In any order with the relay pairing lines of a `--pair` host.
+    host_output.expect_all(&["connected to relay"]);
     Setup {
         _relay: relay,
-        _host: host,
+        host,
         relay_url,
         relay_fingerprint,
         temp,
         host_address,
+        host_output: RefCell::new(host_output),
+        relay_output: RefCell::new(relay_ready.output),
     }
 }
 
@@ -176,9 +157,7 @@ fn relayed_session_streams_video_and_input_end_to_end() {
         output.status.success() && stdout.contains("SMOKE PASS"),
         "relayed session failed: {stdout}{}\nhost log:\n{}",
         String::from_utf8_lossy(&output.stderr),
-        std::fs::read_to_string(setup.temp.path().join("host.log")).unwrap_or_default()
-            + "\nrelay log:\n"
-            + &std::fs::read_to_string(setup.temp.path().join("relay.log")).unwrap_or_default()
+        host_log(&setup) + "\nrelay log:\n" + &setup.relay_output.borrow_mut().text()
     );
     assert!(stdout.contains("end-to-end encrypted relay session established"));
     // Probe replies prove the client→host input path works through the bridge.
@@ -208,11 +187,10 @@ fn relayed_host_ignores_unknown_credentials() {
     .unwrap();
     let output = client(&setup, &forged, &setup.relay_fingerprint);
     assert!(!output.status.success(), "forged credential was accepted");
-    let log = std::fs::read_to_string(setup.temp.path().join("host.log")).unwrap();
-    assert!(
-        log.contains("rejected unauthorized relayed client"),
-        "{log}"
-    );
+    setup
+        .host_output
+        .borrow_mut()
+        .expect_all(&["rejected unauthorized relayed client"]);
 }
 
 #[test]
@@ -312,8 +290,6 @@ fn enroll(setup: &Setup) -> std::path::PathBuf {
 
 /// Run a client that the host must refuse, until the host logs `needle`.
 fn refused(setup: &Setup, pairing: &std::path::Path, needle: &str) {
-    let log_path = setup.temp.path().join("host.log");
-    let before = std::fs::read_to_string(&log_path).unwrap_or_default().len();
     let mut child = Process(
         teleport()
             .args(["client", "127.0.0.1:9", "--pairing-file"])
@@ -333,26 +309,13 @@ fn refused(setup: &Setup, pairing: &std::path::Path, needle: &str) {
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(25);
-    loop {
-        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
-        if log[before..].contains(needle) {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "host never logged {needle:?}:\n{}",
-            &log[before..]
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    std::thread::sleep(Duration::from_millis(500));
+    // Each call's needle is new: none was logged before this client.
+    setup
+        .host_output
+        .borrow_mut()
+        .expect(needle, |line| line.contains(needle));
     let _ = child.0.kill();
-    let mut stdout = String::new();
-    if let Some(mut pipe) = child.0.stdout.take() {
-        use std::io::Read;
-        let _ = pipe.read_to_string(&mut stdout);
-    }
+    let stdout = support::Output::follow(&mut child.0, "refused client").finish();
     assert!(
         !stdout.contains("SMOKE PASS"),
         "refused client streamed anyway"
@@ -381,7 +344,7 @@ fn relay_requires_device_keys_when_asked() {
         output.status.success() && stdout.contains("SMOKE PASS"),
         "keyed relayed session failed: {stdout}{}\nhost log:\n{}",
         String::from_utf8_lossy(&output.stderr),
-        std::fs::read_to_string(setup.temp.path().join("host.log")).unwrap_or_default()
+        host_log(&setup)
     );
     // The same credential without its device key, which is all the host's
     // records allow: the handshake is answered but never accepted.
@@ -404,22 +367,27 @@ fn relay_requires_device_keys_when_asked() {
     );
 }
 
+/// The host's output so far, for failure messages.
 fn host_log(setup: &Setup) -> String {
-    std::fs::read_to_string(setup.temp.path().join("host.log")).unwrap_or_default()
+    setup.host_output.borrow_mut().text()
+}
+
+/// Wait for a host line containing every one of `needles`, counting lines
+/// it has already printed.
+fn wait_line(output: &mut support::Output, needles: &[&str]) {
+    let matches = |line: &str| needles.iter().all(|needle| line.contains(needle));
+    if !output.text().lines().any(matches) {
+        output.expect(&format!("{needles:?}"), matches);
+    }
 }
 
 /// The pairing link a host started with `--relay --pair` prints.
 fn relay_pairing_link(setup: &Setup) -> String {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !host_log(setup).contains("relay pairing open") {
-        assert!(
-            Instant::now() < deadline,
-            "host did not open relay pairing:\n{}",
-            host_log(setup)
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    host_log(setup)
+    // The link is printed before the pairing opens.
+    setup
+        .host_output
+        .borrow_mut()
+        .expect_all(&["relay pairing open"])
         .lines()
         .find_map(|line| line.strip_prefix("Relay pairing link: "))
         .and_then(|rest| rest.split_whitespace().next())
@@ -591,7 +559,7 @@ fn auto_route_and_presence(relay: &[&str]) {
         output.status.success() && stdout.contains("SMOKE PASS"),
         "auto route failed: {stdout}{}\nhost log:\n{}",
         String::from_utf8_lossy(&output.stderr),
-        std::fs::read_to_string(setup.temp.path().join("host.log")).unwrap_or_default()
+        host_log(&setup)
     );
     assert!(
         stdout.contains("direct path unavailable; trying the relay"),
@@ -627,8 +595,8 @@ fn auto_route_and_presence(relay: &[&str]) {
 
     // Stop the host: the relay notices the lost connection and the host is
     // reported offline.
-    setup._host.0.kill().unwrap();
-    setup._host.0.wait().unwrap();
+    setup.host.0.kill().unwrap();
+    setup.host.0.wait().unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let state = presence(&setup, &fingerprint);
@@ -708,20 +676,7 @@ fn guest_joins_without_namespace_discovery() {
 
 fn guest_joins(relay: &[&str]) {
     let setup = setup_relay(relay, &[]);
-    let wait_log = |needles: &[&str]| {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !host_log(&setup)
-            .lines()
-            .any(|line| needles.iter().all(|needle| line.contains(needle)))
-        {
-            assert!(
-                Instant::now() < deadline,
-                "host did not log {needles:?}:\n{}",
-                host_log(&setup)
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    };
+    let wait_log = |needles: &[&str]| wait_line(&mut setup.host_output.borrow_mut(), needles);
     let invite = admin(
         &setup,
         serde_json::json!({ "CreateInvite": {
@@ -764,29 +719,16 @@ fn guest_joins(relay: &[&str]) {
     let guest_log = setup.temp.path().join("guest.log");
     let mut guest_client =
         relayed_client(&setup, &guest, "60", &["--smoke-guest-input"], &guest_log);
+    // The host lists the request before it logs it.
     wait_log(&["guest asks to join", "Remote"]);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let id = loop {
-        if let Some(id) =
-            admin(&setup, serde_json::json!("Sessions"))["approvals"][0]["id"].as_u64()
-        {
-            break id;
-        }
-        assert!(Instant::now() < deadline, "no guest waiting");
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    let id = admin(&setup, serde_json::json!("Sessions"))["approvals"][0]["id"]
+        .as_u64()
+        .expect("no guest waiting");
     admin(
         &setup,
         serde_json::json!({ "AnswerGuest": { "id": id, "allow": true } }),
     );
-    let deadline = Instant::now() + Duration::from_secs(90);
-    let status = loop {
-        if let Some(status) = guest_client.0.try_wait().unwrap() {
-            break status;
-        }
-        assert!(Instant::now() < deadline, "guest did not finish");
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    let status = guest_client.0.wait().unwrap();
     let log = std::fs::read_to_string(&guest_log).unwrap();
     assert!(
         status.success() && log.contains("SMOKE PASS"),
@@ -824,32 +766,22 @@ fn cloudflare_relay_pairs_streams_and_reports_presence() {
         .unwrap_or_else(|_| "https://draft-14.cloudflare.mediaoverquic.com/".into());
     // A fresh identity is a fresh namespace on the shared relay.
     let temp = tempfile::tempdir().unwrap();
-    let host_log = temp.path().join("host.log");
-    let log = std::fs::File::create(&host_log).unwrap();
     let mut host = Process(
         teleport()
             .args(["host", "--source", "test", "--encoder", "software"])
-            .args(["--listen", &free_udp(), "--width", "640", "--pair"])
+            .args(["--listen", support::ANY_PORT, "--width", "640", "--pair"])
             .arg("--identity-dir")
             .arg(temp.path().join("identity"))
             .args(["--relay", &url])
             .env_remove("TELEPORT_RELAY_KEY")
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    let read_log = || std::fs::read_to_string(&host_log).unwrap_or_default();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !read_log().contains("relay pairing open") {
-        assert!(
-            Instant::now() < deadline,
-            "no relay pairing:\n{}",
-            read_log()
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let link = read_log()
+    let (_, mut host_output) = support::host_ready(&mut host.0);
+    // The link is printed before the pairing opens.
+    let link = host_output
+        .expect_all(&["relay pairing open"])
         .lines()
         .find_map(|line| line.strip_prefix("Relay pairing link: "))
         .and_then(|rest| rest.split_whitespace().next())
@@ -872,9 +804,8 @@ fn cloudflare_relay_pairs_streams_and_reports_presence() {
     let output = pair.wait_with_output().unwrap();
     assert!(
         output.status.success(),
-        "pairing through Cloudflare failed: {}\nhost log:\n{}",
+        "pairing through Cloudflare failed: {}",
         String::from_utf8_lossy(&output.stderr),
-        read_log()
     );
     let profiles: serde_json::Value =
         serde_json::from_slice(&std::fs::read(config.join("teleport/profiles.json")).unwrap())
@@ -891,9 +822,8 @@ fn cloudflare_relay_pairs_streams_and_reports_presence() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains("SMOKE PASS"),
-        "session through Cloudflare failed: {stdout}{}\nhost log:\n{}",
+        "session through Cloudflare failed: {stdout}{}",
         String::from_utf8_lossy(&output.stderr),
-        read_log()
     );
     assert!(stdout.contains("end-to-end encrypted relay session established"));
     assert!(
@@ -999,13 +929,12 @@ fn relay_serves_and_reloads_a_certificate_from_files() {
     let (cert_b, key_b, pin_b) = pem_identity();
     std::fs::write(&cert, &cert_a).unwrap();
     std::fs::write(&key, &key_a).unwrap();
-    let address = free_udp();
     let mut relay = Process(
         teleport()
             .args([
                 "relay",
                 "--listen",
-                &address,
+                support::ANY_PORT,
                 "--key",
                 RELAY_KEY,
                 "--stun-listen",
@@ -1020,13 +949,9 @@ fn relay_serves_and_reloads_a_certificate_from_files() {
             .spawn()
             .unwrap(),
     );
-    let printed = BufReader::new(relay.0.stdout.take().unwrap())
-        .lines()
-        .map_while(Result::ok)
-        .find_map(|line| line.strip_prefix("RELAY FINGERPRINT ").map(str::to_owned))
-        .expect("relay did not print its fingerprint");
-    assert_eq!(printed, pin_a);
-    let url = format!("moqt://{address}");
+    let ready = support::relay_ready(&mut relay.0);
+    assert_eq!(ready.fingerprint, pin_a);
+    let url = format!("moqt://{}", ready.address);
     assert_eq!(pinned_verdict(&url, &pin_a), "OFFLINE");
     assert_eq!(pinned_verdict(&url, &pin_b), "UNKNOWN");
 
@@ -1148,8 +1073,10 @@ fn issuer_signed_ticket_opens_one_relayed_session() {
         host_log(&setup)
     );
     assert!(stdout.contains("end-to-end encrypted relay session established"));
-    let log = host_log(&setup);
-    assert!(log.contains("session ticket redeemed"), "{log}");
+    let log = setup
+        .host_output
+        .borrow_mut()
+        .expect_all(&["session ticket redeemed"]);
     assert!(!log.contains("waiting for approval"), "{log}");
 
     // The credential was for one session: it is spent.
@@ -1370,13 +1297,12 @@ fn a_ticket_in_the_handshake_opens_one_relayed_session() {
         String::from_utf8_lossy(&output.stderr),
         host_log(&setup)
     );
-    assert!(host_log(&setup).contains("session ticket redeemed"));
+    setup
+        .host_output
+        .borrow_mut()
+        .expect_all(&["session ticket redeemed"]);
     // The relay never saw the ticket: hellos carry only a flag.
-    assert!(
-        !std::fs::read_to_string(setup.temp.path().join("relay.log"))
-            .unwrap_or_default()
-            .contains(&ticket)
-    );
+    assert!(!setup.relay_output.borrow_mut().text().contains(&ticket));
 
     let refused = |output: Output| !String::from_utf8_lossy(&output.stdout).contains("SMOKE PASS");
     // Replayed.

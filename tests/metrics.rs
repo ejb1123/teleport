@@ -3,21 +3,15 @@
 //! metrics"): a headless client against a test host writes one file that
 //! `teleport metrics` lists, shows and exports.
 
-use std::{
-    process::{Command, Stdio},
-    time::{Duration, Instant},
-};
+mod support;
+
+use std::process::{Command, Stdio};
 
 fn teleport() -> Command {
     Command::new(
         std::env::var_os("TELEPORT_TEST_BINARY")
             .unwrap_or_else(|| env!("CARGO_BIN_EXE_teleport").into()),
     )
-}
-
-fn free_udp() -> String {
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    socket.local_addr().unwrap().to_string()
 }
 
 fn read_records(path: &std::path::Path) -> Vec<serde_json::Value> {
@@ -32,24 +26,18 @@ fn read_records(path: &std::path::Path) -> Vec<serde_json::Value> {
 #[ignore = "requires local UDP sockets and GStreamer plugins"]
 fn a_recorded_session_is_listed_shown_and_exported() {
     let temp = tempfile::tempdir().unwrap();
-    let address = free_udp();
     let metrics_dir = temp.path().join("metrics");
-    let log = std::fs::File::create(temp.path().join("host.log")).unwrap();
     let mut host = teleport()
         .args(["host", "--source", "test", "--encoder", "software"])
-        .args(["--listen", &address, "--width", "640"])
+        .args(["--listen", support::ANY_PORT, "--width", "640"])
         .args(["--export-legacy-pairing", "--identity-dir"])
         .arg(temp.path().join("identity"))
-        .stdout(log.try_clone().unwrap())
-        .stderr(log)
+        .stdout(Stdio::piped())
         .spawn()
         .unwrap();
+    // The pairing file is written by then.
+    let (address, _host_output) = support::host_ready(&mut host);
     let pairing = temp.path().join("identity/pairing.json");
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !pairing.exists() {
-        assert!(Instant::now() < deadline, "host wrote no pairing file");
-        std::thread::sleep(Duration::from_millis(50));
-    }
 
     // Enough frames for a few once-a-second samples at any test rate.
     let frames = 150;

@@ -4,8 +4,11 @@
 //! guest may inject, keyboard/mouse control, kick, revocation and invite
 //! limits. The relayed guest is in tests/relay.rs.
 
+mod support;
+
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
@@ -27,39 +30,37 @@ fn teleport() -> Command {
     )
 }
 
-fn free_udp() -> String {
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    socket.local_addr().unwrap().to_string()
-}
-
-/// A headless client whose output goes to a file.
+/// A headless client, its stdout followed as it is written.
 struct Client {
     process: Process,
-    log: PathBuf,
+    output: support::Output,
+    /// Its stderr (where an error it exits with goes), read to the end.
+    stderr: Option<std::thread::JoinHandle<String>>,
 }
 
 impl Client {
-    fn log(&self) -> String {
-        std::fs::read_to_string(&self.log).unwrap_or_default()
+    /// Its output so far, for failure messages.
+    fn log(&mut self) -> String {
+        self.output.text()
     }
 
     fn running(&mut self) -> bool {
         self.process.0.try_wait().unwrap().is_none()
     }
 
-    fn wait(&mut self, timeout: Duration) -> (ExitStatus, String) {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if let Some(status) = self.process.0.try_wait().unwrap() {
-                return (status, self.log());
-            }
-            assert!(
-                Instant::now() < deadline,
-                "client did not exit within {timeout:?}:\n{}",
-                self.log()
-            );
-            std::thread::sleep(Duration::from_millis(50));
+    /// Wait for the client to exit: its status, stdout and stderr.
+    fn wait(&mut self) -> (ExitStatus, String) {
+        let status = self.process.0.wait().unwrap();
+        let mut log = self.output.finish();
+        if let Some(stderr) = self.stderr.take() {
+            log.push_str(&stderr.join().unwrap());
         }
+        (status, log)
+    }
+
+    /// Wait until the client logs `text`.
+    fn wait_log(&mut self, text: &str) {
+        self.output.expect(text, |line| line.contains(text));
     }
 }
 
@@ -68,46 +69,49 @@ struct Host {
     temp: tempfile::TempDir,
     directory: PathBuf,
     address: String,
+    output: RefCell<support::Output>,
 }
 
 impl Host {
     fn start(args: &[&str]) -> Self {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let directory = temp.path().join("host");
-        let address = free_udp();
-        let log = std::fs::File::create(temp.path().join("host.log")).unwrap();
         let mut process = Process(
             teleport()
                 .args(["host", "--source", "test", "--encoder", "software"])
-                .args(["--width", "320", "--fps", "30", "--listen", &address])
+                .args([
+                    "--width",
+                    "320",
+                    "--fps",
+                    "30",
+                    "--listen",
+                    support::ANY_PORT,
+                ])
                 .args(args)
                 .arg("--identity-dir")
                 .arg(&directory)
                 .env("RUST_LOG", "teleport=info")
-                .stdout(log.try_clone().unwrap())
-                .stderr(log)
+                .stdout(Stdio::piped())
                 .spawn()
                 .unwrap(),
         );
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !directory.join("admin.sock").exists() {
-            assert!(process.0.try_wait().unwrap().is_none(), "test host exited");
-            assert!(Instant::now() < deadline, "test host did not start");
-            std::thread::sleep(Duration::from_millis(30));
-        }
+        // Its admin socket is open by then.
+        let (address, output) = support::host_ready(&mut process.0);
         Self {
             _process: process,
             temp,
             directory,
             address,
+            output: RefCell::new(output),
         }
     }
 
+    /// The host's output so far (not a synchronisation point).
     fn log(&self) -> String {
-        std::fs::read_to_string(self.temp.path().join("host.log")).unwrap_or_default()
+        self.output.borrow_mut().text()
     }
 
-    /// Lines of the host log containing every one of `needles`.
+    /// Lines of the host's output so far containing every one of `needles`.
     fn count(&self, needles: &[&str]) -> usize {
         self.log()
             .lines()
@@ -115,21 +119,21 @@ impl Host {
             .count()
     }
 
-    /// Wait until the host log has more than `seen` lines with `needles`.
-    fn wait_more(&self, needles: &[&str], seen: usize, timeout: Duration) {
-        let deadline = Instant::now() + timeout;
-        while self.count(needles) <= seen {
-            assert!(
-                Instant::now() < deadline,
-                "host did not log {needles:?}:\n{}",
-                self.log()
-            );
-            std::thread::sleep(Duration::from_millis(50));
+    /// Wait until the host has logged more than `seen` lines with `needles`.
+    fn wait_more(&self, needles: &[&str], seen: usize) {
+        let matches = |line: &str| needles.iter().all(|needle| line.contains(needle));
+        let mut output = self.output.borrow_mut();
+        // `text` takes in every line received so far; `expect` reads on
+        // from there.
+        let mut count = output.text().lines().filter(|line| matches(line)).count();
+        while count <= seen {
+            output.expect(&format!("{needles:?}"), matches);
+            count += 1;
         }
     }
 
     fn wait_log(&self, needles: &[&str]) {
-        self.wait_more(needles, 0, Duration::from_secs(30));
+        self.wait_more(needles, 0);
     }
 
     fn admin_result(&self, request: Value) -> Value {
@@ -229,21 +233,19 @@ impl Host {
             .unwrap()
     }
 
-    /// The oldest guest waiting for approval.
-    fn waiting(&self) -> u64 {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            let response = self.admin(json!("Sessions"));
-            if let Some(id) = response["approvals"][0]["id"].as_u64() {
-                return id;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "no guest waiting:\n{}",
-                self.log()
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
+    /// The request of guest `name`, waiting for approval: the host lists
+    /// it before it logs it.
+    fn waiting(&self, name: &str) -> u64 {
+        self.wait_log(&["guest asks to join", name]);
+        let sessions = self.admin(json!("Sessions"));
+        sessions["approvals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|approval| approval["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is not waiting: {sessions}"))["id"]
+            .as_u64()
+            .unwrap()
     }
 
     fn client(&self, credential: &Path, frames: &str, args: &[&str]) -> Client {
@@ -257,21 +259,13 @@ impl Host {
         args: &[&str],
         env: &[(&str, &str)],
     ) -> Client {
-        let log = self.temp.path().join(format!(
-            "client-{}.log",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let file = std::fs::File::create(&log).unwrap();
         // The configuration `pair` saved the credential in (its profile).
         let config = credential
             .ancestors()
             .find(|path| path.parent() == Some(self.temp.path()))
             .unwrap_or(self.temp.path())
             .to_owned();
-        let process = Process(
+        let mut process = Process(
             teleport()
                 .args(["client", &self.address, "--pairing-file"])
                 .arg(credential)
@@ -280,17 +274,28 @@ impl Host {
                 .args(args)
                 .envs(env.iter().copied())
                 .env("RUST_LOG", "teleport=info")
-                .stdout(file.try_clone().unwrap())
-                .stderr(file)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
                 .spawn()
                 .unwrap(),
         );
-        Client { process, log }
+        let output = support::Output::follow(&mut process.0, "client");
+        let mut pipe = process.0.stderr.take().unwrap();
+        let stderr = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = pipe.read_to_string(&mut text);
+            text
+        });
+        Client {
+            process,
+            output,
+            stderr: Some(stderr),
+        }
     }
 }
 
 fn passed(client: &mut Client) -> String {
-    let (status, log) = client.wait(Duration::from_secs(90));
+    let (status, log) = client.wait();
     assert!(
         status.success() && log.contains("SMOKE PASS"),
         "client failed: {log}"
@@ -318,8 +323,7 @@ fn owner_and_gamepad_guest_share_one_desktop() {
     let mut owner_client = host.client(&owner, "450", &[]);
     host.wait_log(&["session started the desktop"]);
     let mut guest_client = host.client(&guest, "90", &["--smoke-guest-input"]);
-    host.wait_log(&["guest asks to join", "Couch"]);
-    let id = host.waiting();
+    let id = host.waiting("Couch");
     host.admin(json!({ "AnswerGuest": { "id": id, "allow": true } }));
     host.wait_log(&["session joined the shared desktop", "Couch"]);
     // Video fans out: the guest decodes its frames from the shared encoder.
@@ -337,11 +341,13 @@ fn owner_and_gamepad_guest_share_one_desktop() {
         "has not allowed you keyboard and mouse",
     ]);
     host.wait_log(&["gamepad connected", "pad=4"]);
-    assert_eq!(host.count(&["gamepad connected", "pad=0"]), 0);
-    assert_eq!(host.count(&["took keyboard and mouse control", "Couch"]), 0);
     // The owner's session went on throughout.
     assert!(owner_client.running(), "{}", owner_client.log());
     passed(&mut owner_client);
+    // Everything both sessions did is logged by the end of the last one.
+    host.wait_log(&["last session left"]);
+    assert_eq!(host.count(&["gamepad connected", "pad=0"]), 0);
+    assert_eq!(host.count(&["took keyboard and mouse control", "Couch"]), 0);
 }
 
 #[test]
@@ -376,11 +382,7 @@ fn control_is_taken_back_and_guests_are_kicked_or_revoked() {
     ]);
     let taken = host.count(&["took keyboard and mouse control", "name=Keys"]);
     host.admin(json!("ReleaseControl"));
-    host.wait_more(
-        &["took keyboard and mouse control", "name=Keys"],
-        taken,
-        Duration::from_secs(20),
-    );
+    host.wait_more(&["took keyboard and mouse control", "name=Keys"], taken);
     // An owner moving the mouse takes control back at once.
     let mut second_client = host.client(&second_owner, "3000", &["--smoke-guest-input"]);
     host.wait_log(&[
@@ -389,28 +391,20 @@ fn control_is_taken_back_and_guests_are_kicked_or_revoked() {
         "previous=Some(",
     ]);
     let refused = host.count(&["refused input from session", "Keys"]);
-    host.wait_more(
-        &["refused input from session", "Keys"],
-        refused,
-        Duration::from_secs(20),
-    );
+    host.wait_more(&["refused input from session", "Keys"], refused);
     // The guest was told (its client reads access updates).
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !keys_client.log().contains("control=\"the owner\"")
-        && !keys_client.log().contains("control=the owner")
-    {
-        assert!(Instant::now() < deadline, "{}", keys_client.log());
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    keys_client.output.expect("control by the owner", |line| {
+        line.contains("control=\"the owner\"") || line.contains("control=the owner")
+    });
     // Kick: the guest is disconnected, the owners stay.
     let id = host.session("Keys");
     host.admin(json!({ "Kick": { "id": id } }));
-    let (status, _) = keys_client.wait(Duration::from_secs(20));
+    let (status, _) = keys_client.wait();
     assert!(!status.success());
     host.wait_log(&["session left", "Keys", "disconnected by the host"]);
     // It cannot simply reconnect at once, even trusted.
     let mut back = host.client(&keys, "30", &[]);
-    let (status, _) = back.wait(Duration::from_secs(20));
+    let (status, _) = back.wait();
     assert!(!status.success());
     host.wait_log(&["guest refused for now", "Keys"]);
     // Revocation mid-session ends the guest's session at once.
@@ -418,7 +412,7 @@ fn control_is_taken_back_and_guests_are_kicked_or_revoked() {
     host.wait_log(&["session joined the shared desktop", "Viewer"]);
     let id = host.device("Viewer");
     host.admin(json!({ "RevokeDevice": { "id": id } }));
-    let (status, _) = viewer_client.wait(Duration::from_secs(20));
+    let (status, _) = viewer_client.wait();
     assert!(!status.success());
     host.wait_log(&["session left", "Viewer", "device access revoked"]);
     assert!(owner_client.running() && second_client.running());
@@ -430,7 +424,7 @@ fn control_is_taken_back_and_guests_are_kicked_or_revoked() {
     host.wait_log(&["session joined the shared desktop", "Late"]);
     drop(owner_client);
     drop(second_client);
-    let (status, _) = late_client.wait(Duration::from_secs(30));
+    let (status, _) = late_client.wait();
     assert!(!status.success());
     host.wait_log(&["session left", "Late", "the last owner left"]);
 }
@@ -448,20 +442,20 @@ fn guests_wait_for_approval_and_are_denied_on_timeout() {
     host.admin(json!({ "SetGuest": { "id": id, "permissions": null, "trusted": true } }));
     // Denied by the host (admin socket, as the settings window does).
     let mut denied = host.client(&friend, "30", &[]);
-    let id = host.waiting();
+    let id = host.waiting("Friend");
     host.admin(json!({ "AnswerGuest": { "id": id, "allow": false } }));
-    let (status, log) = denied.wait(Duration::from_secs(20));
+    let (status, log) = denied.wait();
     assert!(!status.success(), "{log}");
     host.wait_log(&["guest not admitted", "Friend"]);
     // A denied guest cannot ask again at once (no prompt flooding).
     let mut again = host.client(&friend, "30", &[]);
-    let (status, _) = again.wait(Duration::from_secs(20));
+    let (status, _) = again.wait();
     assert!(!status.success());
     host.wait_log(&["guest refused for now", "Friend"]);
     // Nobody answers: denied after the timeout.
     let started = Instant::now();
     let mut ignored = host.client(&quiet, "30", &[]);
-    let (status, log) = ignored.wait(Duration::from_secs(30));
+    let (status, log) = ignored.wait();
     assert!(!status.success(), "{log}");
     assert!(started.elapsed() >= Duration::from_secs(4));
     assert!(log.contains("waiting for the host"), "{log}");
@@ -474,8 +468,7 @@ fn guests_wait_for_approval_and_are_denied_on_timeout() {
     // Trusted guests still need approval while no owner is connected
     // (guests leave with the owner by default).
     let alone = host.client(&trusted, "3000", &[]);
-    host.wait_log(&["guest asks to join", "Trusted"]);
-    let id = host.waiting();
+    let id = host.waiting("Trusted");
     host.admin(json!({ "AnswerGuest": { "id": id, "allow": true } }));
     host.wait_log(&["session started the desktop", "Trusted"]);
     // No pairing code while a guest watches the screen.
@@ -489,13 +482,13 @@ fn guests_wait_for_approval_and_are_denied_on_timeout() {
     drop(alone);
     host.wait_log(&["last session left"]);
     // The owner's own client approves from its prompt (Ctrl+Alt+Y).
-    let owner_client = host.client(&owner, "900", &["--smoke-answer-guests", "allow"]);
+    let mut owner_client = host.client(&owner, "900", &["--smoke-answer-guests", "allow"]);
     host.wait_log(&["session started the desktop", "Code-paired"]);
     let mut approved = host.client(&invited, "60", &[]);
     passed(&mut approved);
     host.wait_log(&["guest request answered by an owner's client", "allow=true"]);
-    let log = owner_client.log();
-    assert!(log.contains("a guest asks to join"), "{log}");
+    // The owner's client was asked before it answered.
+    owner_client.wait_log("a guest asks to join");
     // Owners never wait.
     assert_eq!(host.count(&["guest asks to join", "Code-paired"]), 0);
 }
@@ -578,8 +571,9 @@ fn a_reconnect_replaces_its_own_session() {
         "session left",
         "replaced by a new connection with the same credential",
     ]);
+    host.wait_more(&["session started the desktop"], 1);
     assert_eq!(host.count(&["session started the desktop"]), 2);
-    let (status, _) = old.wait(Duration::from_secs(20));
+    let (status, _) = old.wait();
     assert!(!status.success());
 }
 
@@ -609,12 +603,13 @@ fn command(host: &Host, credential: &Path, args: &[&str]) -> (bool, String) {
 #[test]
 #[ignore = "requires local TCP/UDP sockets and GStreamer runtime plugins"]
 fn power_and_secure_attention_are_the_owners() {
-    let marker = tempfile::tempdir_in("/tmp").unwrap();
-    let suspended = marker.path().join("suspended");
+    // The fake suspend command prints to the host's stdout, which it
+    // inherits.
+    let suspended = "fake-suspend-command-ran";
     let host = Host::start(&[
         "--allow-suspend",
         "--suspend-command",
-        &format!("touch {}", suspended.display()),
+        &format!("echo {suspended}"),
         "--wake-relay",
     ]);
     let owner = host.owner("owner");
@@ -640,8 +635,8 @@ fn power_and_secure_attention_are_the_owners() {
         ],
     );
     assert!(!ok && log.contains("only the owner's devices"), "{log}");
-    std::thread::sleep(Duration::from_secs(3));
-    assert!(!suspended.exists(), "a guest suspended the host");
+    // The host logs each command before it replies.
+    host.wait_more(&["host command", "owner=false", "ok=false"], 1);
     assert_eq!(
         host.count(&["host command", "owner=false", "ok=false"]),
         2,
@@ -652,11 +647,23 @@ fn power_and_secure_attention_are_the_owners() {
     // The owner may (the fake suspend command runs).
     let (ok, log) = command(&host, &owner, &["suspend", &address, "--pairing-file"]);
     assert!(ok && log.contains("suspending in 2 s"), "{log}");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !suspended.exists() {
-        assert!(Instant::now() < deadline, "{}", host.log());
-        std::thread::sleep(Duration::from_millis(50));
+    // Its own line (the host's log line before it names the command too).
+    let ran = |line: &str| line.trim() == suspended;
+    {
+        let mut output = host.output.borrow_mut();
+        if !output.text().lines().any(ran) {
+            output.expect("the fake suspend command's output", ran);
+        }
     }
+    // A suspend the guests' requests had scheduled would have run (2 s
+    // after them) before the owner's.
+    assert_eq!(
+        host.count(&["suspending at the owner's request"]),
+        1,
+        "a guest suspended the host:\n{}",
+        host.log()
+    );
+    assert_eq!(host.log().lines().filter(|line| ran(line)).count(), 1);
     assert_eq!(host.count(&["host command", "owner=true", "ok=true"]), 1);
     // Secure attention: the guest (with keyboard and mouse) is refused
     // before anything happens; the owner's reaches the host (a test host
@@ -664,7 +671,7 @@ fn power_and_secure_attention_are_the_owners() {
     let mut owner_client = host.client(&owner, "150", &["--smoke-secure-attention"]);
     host.wait_log(&["session started the desktop"]);
     let mut guest_client = host.client(&guest, "90", &["--smoke-secure-attention"]);
-    let id = host.waiting();
+    let id = host.waiting("Mallory");
     host.admin(json!({ "AnswerGuest": { "id": id, "allow": true } }));
     host.wait_log(&[
         "refused input from session",
@@ -711,9 +718,10 @@ fn shared_audio_reaches_every_session_in_the_first_sessions_format() {
         log.contains("Desktop audio is shared with another session: playing PCM"),
         "{log}"
     );
-    // One audio capture for both.
-    assert_eq!(host.count(&["session desktop audio"]), 1);
     passed(&mut owner_client);
+    // One audio capture for both (all logged once both sessions ended).
+    host.wait_log(&["last session left"]);
+    assert_eq!(host.count(&["session desktop audio"]), 1);
 }
 
 /// The owner's `SelectCodec` decides 4:4:4 for everyone: a joiner that can
@@ -744,7 +752,7 @@ fn joiners_take_the_owners_4_4_4_stream_or_are_refused() {
         &[],
         &[("TELEPORT_VIDEO_BACKEND", "gstreamer")],
     );
-    let (status, log) = backend_client.wait(Duration::from_secs(60));
+    let (status, log) = backend_client.wait();
     assert!(!status.success(), "{log}");
     assert!(
         log.contains(
@@ -759,7 +767,7 @@ fn joiners_take_the_owners_4_4_4_stream_or_are_refused() {
         "Old",
         "client cannot decode the shared stream",
     ]);
-    let (status, log) = old.wait(Duration::from_secs(60));
+    let (status, log) = old.wait();
     assert!(!status.success(), "{log}");
     // A capable joiner shows the shared 4:4:4 stream, and says it did not
     // get the 10-bit it asked for.
@@ -771,19 +779,12 @@ fn joiners_take_the_owners_4_4_4_stream_or_are_refused() {
         "{log}"
     );
     assert!(log.contains("chroma_444=true"), "{log}");
-    // One encoder throughout, and the owner's session went on.
-    assert_eq!(host.count(&["session video codec"]), 1);
+    // The owner's session went on, and one encoder served throughout (all
+    // logged once the last session ended).
     assert!(owner_client.running(), "{}", owner_client.log());
     passed(&mut owner_client);
-}
-
-/// Waits until `client`'s log contains `text`.
-fn wait_client(client: &Client, text: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !client.log().contains(text) {
-        assert!(Instant::now() < deadline, "no {text:?}:\n{}", client.log());
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    host.wait_log(&["last session left"]);
+    assert_eq!(host.count(&["session video codec"]), 1);
 }
 
 /// One virtual microphone: an owner's by default, a guest's only with the
@@ -821,7 +822,7 @@ fn guests_send_a_microphone_only_when_allowed_and_one_at_a_time() {
     );
     assert_eq!(host.count(&[plays]), 0);
     // Granted: its microphone plays on the host.
-    let singer_client = host.client(&singer, "3000", &mic);
+    let mut singer_client = host.client(&singer, "3000", &mic);
     host.wait_log(&["session joined the shared desktop", "Singer"]);
     host.wait_log(&[plays]);
     let session = host.session("Singer");
@@ -832,23 +833,23 @@ fn guests_send_a_microphone_only_when_allowed_and_one_at_a_time() {
         host.log()
     );
     // Another guest's microphone is refused while it plays.
-    let duet_client = host.client(&duet, "3000", &mic);
-    wait_client(&duet_client, "only one at a time");
+    let mut duet_client = host.client(&duet, "3000", &mic);
+    duet_client.wait_log("only one at a time");
     // The owner takes the permission away: the guest's microphone stops.
     let id = host.device("Singer");
     host.admin(
         json!({ "SetGuest": { "id": id, "permissions": { "gamepad": true }, "trusted": null } }),
     );
     host.wait_log(&["client microphone stopped", "lost the permission"]);
-    wait_client(&singer_client, "no longer reaches the host");
+    singer_client.wait_log("no longer reaches the host");
     // A later guest gets the free microphone; an owner takes it from them.
-    let encore_client = host.client(&encore, "3000", &mic);
+    let mut encore_client = host.client(&encore, "3000", &mic);
     host.wait_log(&["session joined the shared desktop", "Encore"]);
-    host.wait_more(&[plays], 1, Duration::from_secs(30));
+    host.wait_more(&[plays], 1);
     let second = host.client(&second_owner, "3000", &mic);
     host.wait_log(&["client microphone stopped", "an owner took"]);
-    wait_client(&encore_client, "The host's owner took the microphone");
-    host.wait_more(&[plays], 2, Duration::from_secs(30));
+    encore_client.wait_log("The host's owner took the microphone");
+    host.wait_more(&[plays], 2);
     drop((
         owner_client,
         singer_client,
