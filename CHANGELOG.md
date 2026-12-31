@@ -1,6 +1,6 @@
 # Teleport release notes
 
-## Unreleased
+## 0.11.0
 
 - **The .deb, .rpm and Arch packages run the always-on host service.** Installing enables `teleportd` and, for members of the new `teleport` group, the session agent that runs the host: `sudo usermod -aG teleport "$USER"`, log in again, and set the listen address in **Settings → This computer → Configuration** (it starts at `127.0.0.1:4443`). `/etc/teleport/host.json` holds the system's settings. A host enabled with `systemctl --user enable teleport-desktop` keeps running as before. See docs/system-service.md.
 - `/etc/teleport/host.json` takes `"groups"` beside `"users"`: members of those groups may run the host.
