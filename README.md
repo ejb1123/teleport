@@ -145,7 +145,7 @@ sudo pacman -U ./teleport-desktop-bin-VERSION-1-x86_64.pkg.tar.zst
 chmod +x Teleport-VERSION-x86_64.AppImage && ./Teleport-VERSION-x86_64.AppImage
 # Linux client only, sandboxed
 flatpak install --user ./Teleport-VERSION-x86_64.flatpak
-# macOS 11+ (client): open Teleport-VERSION-arm64.dmg (Intel: -x86_64.dmg), or
+# macOS 14+ (client): open Teleport-VERSION-arm64.dmg (Intel: -x86_64.dmg), or
 brew install --cask ejb1123/teleport/teleport-desktop
 ```
 

@@ -19,7 +19,10 @@ cask "teleport-desktop" do
     strategy :github_latest
   end
 
-  depends_on macos: ">= :big_sur"
+  # The floor is the app's LSMinimumSystemVersion, which tools/macos-app.sh
+  # copies from the binary: 14.0 with the release runners' Homebrew libraries.
+  # Check a release's Info.plist before lowering it.
+  depends_on macos: :sonoma
 
   app "Teleport.app"
   binary "#{appdir}/Teleport.app/Contents/MacOS/teleport", target: "teleport-desktop"
