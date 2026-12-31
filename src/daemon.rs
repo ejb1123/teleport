@@ -12,14 +12,18 @@
 //! identity in that user's home, so that user can still reach it directly.
 //! The daemon's checks protect it from every other local user, and from
 //! changes made by accident.
+mod dependency;
 #[cfg_attr(target_os = "linux", path = "daemon/linux.rs")]
 #[cfg_attr(target_os = "macos", path = "daemon/macos.rs")]
 mod platform;
 use anyhow::{Context, Result, ensure};
 use clap::Args;
+pub use dependency::Missing;
+#[cfg(target_os = "linux")]
+pub use dependency::missing as missing_dependency;
 #[cfg(target_os = "macos")]
 pub use platform::{
-    AdminOptions, PathWatch, ServiceCommand, admin_command, default_identity, install_from_app,
+    AdminOptions, ServiceCommand, admin_command, default_identity, install_from_app,
     service_command,
 };
 use platform::{KEYS, Request};
@@ -175,6 +179,10 @@ pub struct State {
     /// again when something changes, or on `service start`.
     #[serde(default)]
     pub host_failed: bool,
+    /// A failed start because this part of the desktop session was not
+    /// there yet (at login); the host starts when it appears.
+    #[serde(default)]
+    pub host_missing: Option<Missing>,
     /// Changes with every change of this state (`Call::WaitChange`).
     #[serde(default)]
     pub generation: u64,
@@ -433,6 +441,9 @@ enum FromAgent {
         /// Exited before it was ready; waits for a change.
         #[serde(default)]
         failed: bool,
+        /// What the failed start waits for.
+        #[serde(default)]
+        missing: Option<Missing>,
     },
     Admin {
         id: u64,
@@ -452,6 +463,7 @@ struct AgentLink {
     running: bool,
     needs_setup: bool,
     failed: bool,
+    missing: Option<Missing>,
     waiting: HashMap<u64, oneshot::Sender<Result<Value, String>>>,
 }
 
@@ -476,6 +488,7 @@ impl Daemon {
             host_running: self.agent.as_ref().is_some_and(|a| a.running),
             needs_setup: self.agent.as_ref().is_some_and(|a| a.needs_setup),
             host_failed: self.agent.as_ref().is_some_and(|a| a.failed),
+            host_missing: self.agent.as_ref().and_then(|a| a.missing),
             generation: *self.changes.borrow(),
             local_overrides: self.config.local_overrides(),
             settings: self.config.settings(),
@@ -791,6 +804,7 @@ async fn agent_link(daemon: Arc<Mutex<Daemon>>, stream: UnixStream) -> Result<()
             running: false,
             needs_setup: false,
             failed: false,
+            missing: None,
             waiting: HashMap::new(),
         });
         daemon.changed();
@@ -810,6 +824,7 @@ async fn agent_link(daemon: Arc<Mutex<Daemon>>, stream: UnixStream) -> Result<()
                     running,
                     needs_setup,
                     failed,
+                    missing,
                 } => {
                     let mut daemon = daemon.lock().await;
                     if let Some(agent) =
@@ -818,6 +833,7 @@ async fn agent_link(daemon: Arc<Mutex<Daemon>>, stream: UnixStream) -> Result<()
                         agent.running = running;
                         agent.needs_setup = needs_setup;
                         agent.failed = failed;
+                        agent.missing = missing;
                         daemon.changed();
                     }
                 }
@@ -939,6 +955,18 @@ const READY_FD: &str = "TELEPORT_READY_FD";
 /// For the host: tell the agent that started it that it is ready. Nothing
 /// when no agent started it.
 pub fn signal_ready() {
+    signal(b'r');
+}
+
+/// In the host, before it exits with a failed start: the part of the
+/// desktop session that was missing. The agent waits for it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn signal_missing(missing: Missing) {
+    signal(missing.byte());
+}
+
+/// Write the one byte the agent waits for (ready, or why not).
+fn signal(byte: u8) {
     use std::os::fd::FromRawFd;
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -957,7 +985,7 @@ pub fn signal_ready() {
         }
         // The agent's pipe, inherited for this; closed after the byte.
         let mut pipe = std::fs::File::from(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
-        let _ = std::io::Write::write_all(&mut pipe, b"r");
+        let _ = std::io::Write::write_all(&mut pipe, &[byte]);
     });
 }
 
@@ -979,6 +1007,8 @@ struct Host {
     /// After a failed start, the end of another process's hold on the
     /// identity (`platform::released`).
     released: Option<tokio::task::JoinHandle<()>>,
+    /// The failed start's reason: a part of the session not there yet.
+    missing: Option<Missing>,
 }
 
 impl Host {
@@ -1028,6 +1058,7 @@ impl Host {
         self.ready = false;
         self.failed = false;
         self.released = None;
+        self.missing = None;
         Ok(())
     }
     /// Start the host, unless this computer is not set up for it yet: then
@@ -1053,7 +1084,7 @@ impl Host {
     fn fail(&mut self, identity: &Path) {
         self.failed = true;
         if self.released.is_none() {
-            self.released = platform::released(identity);
+            self.released = platform::released(identity, self.missing, &self.args);
         }
     }
     /// Read the ready byte, if it is there. `direct`: ask the pipe itself,
@@ -1077,8 +1108,12 @@ impl Host {
             pipe.try_read(&mut byte)
         };
         match read {
-            Ok(1) => {
+            Ok(1) if byte[0] == b'r' => {
                 self.ready = true;
+                self.ready_pipe = None;
+            }
+            Ok(1) => {
+                self.missing = Missing::from_byte(byte[0]);
                 self.ready_pipe = None;
             }
             // Closed without a byte, or broken: nothing more to learn.
@@ -1098,7 +1133,13 @@ impl Host {
         if !self.accepting {
             return false;
         }
-        if !ran {
+        if let (false, Some(missing)) = (ran, self.missing) {
+            tracing::warn!(
+                "the host exited before it was ready: {} is not there yet; it starts when it is",
+                missing.label()
+            );
+            self.fail(identity);
+        } else if !ran {
             tracing::warn!(
                 "the host exited before it was ready; it starts again when its settings or this computer's setup change, or on service start"
             );
@@ -1111,6 +1152,7 @@ impl Host {
             running: self.child.is_some(),
             needs_setup: self.needs_setup,
             failed: self.failed,
+            missing: self.missing.filter(|_| self.failed),
         })?)
     }
 }
@@ -1220,6 +1262,7 @@ async fn serve_daemon(
                             host.needs_setup = false;
                             host.failed = false;
                             host.released = None;
+                            host.missing = None;
                         }
                         // Also a failed host: this is a change, or a start.
                         if accepting && host.child.is_none() {
@@ -1278,7 +1321,7 @@ async fn serve_daemon(
             () = released => {
                 host.released = None;
                 if waiting {
-                    tracing::info!("the identity is free again; starting the host");
+                    tracing::info!("what the host waited for is there; starting it");
                     host.launch(identity);
                     sender.send(host.report()?).await.ok();
                 }
@@ -1362,7 +1405,6 @@ pub fn call(directory: &Path, call: &Call) -> Result<Reply> {
 /// Block until the daemon's state differs from `generation`, then return
 /// it: the daemon answers when it changes. No time limit: an idle daemon
 /// answers nothing, and one that stops closes the connection.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn wait_change(directory: &Path, generation: u64) -> Result<Reply> {
     exchange(directory, &Call::WaitChange { generation }, None)
 }
@@ -1469,7 +1511,45 @@ mod agent_tests {
         host.ready_pipe =
             Some(tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into()).unwrap());
         assert!(!host.exited(Path::new("/nonexistent")));
-        assert!(host.failed);
+        assert!(host.failed && host.missing.is_none());
+    }
+
+    /// At login the host may start before the desktop session is complete:
+    /// it says which part was missing, and the agent waits for that part
+    /// (here a socket appearing), then starts it, with no human and no timer.
+    #[tokio::test]
+    async fn a_host_missing_part_of_the_session_says_which() {
+        use std::io::Write;
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(&[Missing::PipeWire.byte()]).unwrap();
+        drop(writer);
+        let mut host = Host {
+            accepting: true,
+            ready_pipe: Some(
+                tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into()).unwrap(),
+            ),
+            ..Host::default()
+        };
+        assert!(!host.exited(Path::new("/nonexistent")));
+        assert!(host.failed && host.missing == Some(Missing::PipeWire) && !host.ready);
+        let report: FromAgent = serde_json::from_slice(&host.report().unwrap()).unwrap();
+        assert!(matches!(
+            report,
+            FromAgent::Host {
+                failed: true,
+                missing: Some(Missing::PipeWire),
+                ..
+            }
+        ));
+        // A failure with a reason the agent can wait on (Linux) has a wake-up;
+        // the Mac's hosts never send one.
+        #[cfg(target_os = "linux")]
+        assert!(host.released.is_some());
+        // Stopping sharing forgets it.
+        host.missing = None;
+        host.failed = false;
+        let report: FromAgent = serde_json::from_slice(&host.report().unwrap()).unwrap();
+        assert!(matches!(report, FromAgent::Host { missing: None, .. }));
     }
 
     /// The Mac host without an account is not started (it would exit at
@@ -1493,6 +1573,7 @@ mod agent_tests {
                 running: false,
                 needs_setup: true,
                 failed: false,
+                missing: None,
             }
         ));
         host.launch(&identity);
@@ -1516,6 +1597,7 @@ mod agent_tests {
                 running: false,
                 needs_setup,
                 failed: false,
+                missing: None,
                 waiting: HashMap::new(),
             }),
             next: 0,
@@ -1537,10 +1619,11 @@ mod agent_tests {
                 running: true,
                 needs_setup: false,
                 failed: false,
+                missing: None,
             }
         ));
         let mut json = serde_json::to_value(&state).unwrap();
-        for key in ["needs_setup", "host_failed", "generation"] {
+        for key in ["needs_setup", "host_failed", "host_missing", "generation"] {
             json.as_object_mut().unwrap().remove(key);
         }
         let old: State = serde_json::from_value(json).unwrap();

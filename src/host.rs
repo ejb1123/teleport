@@ -442,14 +442,27 @@ pub async fn run(mut options: Options) -> Result<()> {
         crate::session_lock::warn_unless_preauthorized().await;
     }
     crate::kms::set_device(options.kms_device.clone());
-    let mut capture = Capture::open_host(
+    let capture = Capture::open_host(
         &options.source,
         options.restore_token.as_deref(),
         options.monitor,
         !options.embedded_cursor,
         options.virtual_display,
     )
-    .await?;
+    .await;
+    let mut capture = match capture {
+        Ok(capture) => capture,
+        Err(error) => {
+            // At login the session may not be complete yet: tell the agent
+            // what was missing, so it starts this host again when it is
+            // there instead of waiting for someone.
+            if let Some(missing) = crate::daemon::missing_dependency(&options.source).await {
+                tracing::warn!("{} is not there yet", missing.label());
+                crate::daemon::signal_missing(missing);
+            }
+            return Err(error);
+        }
+    };
     // No monitor now: a virtual display only while a client is connected.
     capture.release_fallback().await;
     if options.privacy_mode != PrivacyMode::Off {

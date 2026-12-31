@@ -493,7 +493,16 @@ in
     systemd.user.services.teleport-desktop = {
       description = "Teleport remote desktop host (graphical session)";
       wantedBy = [ "graphical-session.target" ];
-      after = [ "graphical-session.target" ];
+      # After what the host captures through (PipeWire's socket, pulled in;
+      # the portal, ordered only: it starts on demand), so the common login
+      # does not fail. A host that still finds one missing says which, and
+      # the agent starts it when it appears.
+      after = [
+        "graphical-session.target"
+        "pipewire.socket"
+        "xdg-desktop-portal.service"
+      ];
+      wants = [ "pipewire.socket" ];
       partOf = [ "graphical-session.target" ];
       unitConfig.ConditionUser = map (user: "|${user}") cfg.users;
       # ethtool reads the Wake-on-LAN setting, loginctl and systemctl lock,

@@ -383,6 +383,9 @@ pub const KICKED_FOR: Duration = Duration::from_secs(60);
 pub struct Hub {
     pub policy: Policy,
     state: Mutex<State>,
+    /// Counts changes the host's settings window shows (sessions, guests
+    /// waiting, and the admin socket's own changes): `Request::WaitChange`.
+    changes: tokio::sync::watch::Sender<u64>,
 }
 
 impl Hub {
@@ -390,7 +393,26 @@ impl Hub {
         Arc::new(Self {
             policy,
             state: Mutex::default(),
+            // From 1: a wait for generation 0 answers at once.
+            changes: tokio::sync::watch::Sender::new(1),
         })
+    }
+
+    /// Something the settings window shows changed.
+    pub fn changed(&self) {
+        self.changes.send_modify(|generation| *generation += 1);
+    }
+
+    /// The current change count.
+    pub fn generation(&self) -> u64 {
+        *self.changes.borrow()
+    }
+
+    /// Wait until the change count is no longer `generation`.
+    pub async fn wait_change(&self, generation: u64) {
+        let mut changes = self.changes.subscribe();
+        // The sender lives as long as `self`.
+        let _ = changes.wait_for(|now| *now != generation).await;
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -448,6 +470,7 @@ impl Hub {
             },
         );
         Self::notify(&state, Command::Approvals);
+        self.changed();
         Some(receiver)
     }
 
@@ -496,6 +519,7 @@ impl Hub {
             let _ = answer.send(allow);
         }
         Self::notify(&state, Command::Approvals);
+        self.changed();
         Ok(())
     }
 
@@ -504,6 +528,7 @@ impl Hub {
         let mut state = self.lock();
         if state.approvals.remove(&id).is_some() {
             Self::notify(&state, Command::Approvals);
+            self.changed();
         }
     }
 
@@ -524,15 +549,40 @@ impl Hub {
     }
 
     /// The engine publishes its session list.
+    /// A change counts when more than the running times differ (they
+    /// change every time it publishes).
     pub fn set_sessions(&self, sessions: Vec<SessionSummary>) {
-        self.lock().sessions = sessions;
+        let mut state = self.lock();
+        let key = |session: &SessionSummary| {
+            (
+                session.id,
+                session.name.clone(),
+                session.device.clone(),
+                session.role,
+                session.permissions,
+                session.control,
+                session.transport.clone(),
+                session.support,
+            )
+        };
+        let same = state.sessions.len() == sessions.len()
+            && state
+                .sessions
+                .iter()
+                .zip(&sessions)
+                .all(|(a, b)| key(a) == key(b));
+        state.sessions = sessions;
+        if !same {
+            self.changed();
+        }
     }
 
     /// The engine starts (`Some`) or stops (`None`) taking commands.
     pub fn attach(&self, engine: Option<mpsc::UnboundedSender<Command>>) {
         let mut state = self.lock();
-        if engine.is_none() {
+        if engine.is_none() && !state.sessions.is_empty() {
             state.sessions.clear();
+            self.changed();
         }
         state.engine = engine;
     }
@@ -640,6 +690,45 @@ pub async fn lock_session() -> Result<()> {
 mod tests {
     use super::*;
     use crate::protocol::{Event, Permissions, Role};
+
+    /// The settings window hears of what it shows (sessions, guests
+    /// waiting), not of running times that change on every publish.
+    #[tokio::test]
+    async fn the_settings_window_hears_of_changes_not_running_times() {
+        use futures_util::FutureExt;
+        let hub = Hub::new(Policy::default());
+        let session = |connected_s| SessionSummary {
+            support: None,
+            id: 1,
+            name: "Laptop".into(),
+            device: None,
+            role: Role::Owner,
+            permissions: Permissions::GUEST_DEFAULT,
+            control: false,
+            transport: "direct".into(),
+            connected_s,
+            idle_s: 0,
+        };
+        let start = hub.generation();
+        // Generation 0 is never current: a first wait answers at once.
+        assert!(hub.wait_change(0).now_or_never().is_some());
+        hub.set_sessions(vec![session(0)]);
+        let one = hub.generation();
+        assert_ne!(one, start);
+        hub.set_sessions(vec![session(5)]);
+        assert_eq!(hub.generation(), one);
+        let mut waiting = std::pin::pin!(hub.wait_change(one));
+        assert!((&mut waiting).now_or_never().is_none());
+        let answer = hub.request(2, "Helper", None, None).unwrap();
+        waiting.await;
+        let two = hub.generation();
+        hub.answer(2, true).unwrap();
+        assert!(answer.await.unwrap());
+        assert_ne!(hub.generation(), two);
+        let three = hub.generation();
+        hub.attach(None);
+        assert_ne!(hub.generation(), three);
+    }
 
     fn key() -> Event {
         Event::Key {

@@ -21,6 +21,78 @@ pub(in crate::launcher) enum HostSection {
     Configuration,
 }
 
+/// A follower's report: something the settings show changed.
+enum Follow {
+    /// The host's status changed; `live`: its change stream is connected
+    /// (off: the host stopped, is starting, or is older than the stream).
+    Host { live: bool },
+    /// The system service's state changed, or it came or went.
+    Daemon,
+}
+
+/// Follow this user's host: its admin socket's change stream while it
+/// runs, its identity directory (the socket appearing) while it does not.
+/// Ends when the window is gone.
+fn follow_host(directory: &std::path::Path, send: impl Fn(Follow) -> bool) {
+    let mut generation = 0;
+    loop {
+        // Armed before the look, so a socket that appears after it wakes it.
+        let watch = crate::path_watch::PathWatch::new(directory).ok();
+        match crate::host_admin::wait_change(directory, generation) {
+            Ok(response) => {
+                generation = response.generation;
+                if !send(Follow::Host { live: true }) {
+                    return;
+                }
+            }
+            Err(_) => {
+                // Stopped, or an older host: it answers again (or is
+                // replaced) when its socket is made again.
+                generation = 0;
+                if !send(Follow::Host { live: false })
+                    || watch.is_none_or(|mut watch| watch.wait().is_err())
+                {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Follow the system service: its changes while it runs (`WaitChange`),
+/// its runtime directory while it does not.
+fn follow_daemon(send: impl Fn(Follow) -> bool) {
+    let mut installed = None;
+    loop {
+        let watch = crate::path_watch::PathWatch::new(&crate::daemon::runtime_dir()).ok();
+        let directory = crate::daemon::directory();
+        if installed != Some(directory.is_some()) {
+            installed = Some(directory.is_some());
+            if !send(Follow::Daemon) {
+                return;
+            }
+        }
+        if let Some(directory) = directory {
+            // From an impossible generation: the first answer is at once.
+            let mut generation = u64::MAX;
+            while let Some(state) = crate::daemon::wait_change(&directory, generation)
+                .ok()
+                .and_then(|reply| reply.state)
+            {
+                if generation != u64::MAX && !send(Follow::Daemon) {
+                    return;
+                }
+                generation = state.generation;
+            }
+            installed = None;
+            continue;
+        }
+        if watch.is_none_or(|mut watch| watch.wait().is_err()) {
+            return;
+        }
+    }
+}
+
 pub(in crate::launcher) struct HostSettings {
     directory: Result<PathBuf, String>,
     support: SupportPermissions,
@@ -29,18 +101,35 @@ pub(in crate::launcher) struct HostSettings {
     key_path: String,
     account_edited: bool,
     status: Option<Response>,
-    status_checked: Instant,
+    /// When the status arrived: for the countdowns shown (approvals).
+    received: Instant,
     message: String,
     service_state: String,
     pairing_code: Option<(Zeroizing<String>, Instant)>,
     relay_pairing: Option<Zeroizing<String>>,
     selected: Option<String>,
-    confirm: Option<(usize, Instant)>,
+    /// The control waiting for its second click. No time limit: it ends
+    /// with another click, a changed selection or leaving the page.
+    confirm: Option<usize>,
     chosen: Option<Chosen>,
     invite_link: Option<(Zeroizing<String>, Instant)>,
-    last_service_check: Option<Instant>,
-    last_refresh: Option<Instant>,
     pending: Option<std::sync::mpsc::Receiver<Reply>>,
+    /// Reports from the threads that follow the host and the system
+    /// service (`follow_host`, `follow_daemon`); started once.
+    follows: Option<std::sync::mpsc::Receiver<Follow>>,
+    /// The window, to repaint when a reply or a report arrives.
+    ctx: Option<egui::Context>,
+    /// Off in tests: no threads, no sockets.
+    probe: bool,
+    /// The host's change stream is connected (`Request::WaitChange`).
+    live: bool,
+    /// Reports seen, and how many had been when the shown status was
+    /// asked for: equal when it is current.
+    seen: u64,
+    asked: u64,
+    shown: u64,
+    /// The next refresh also checks the user unit (direct hosts).
+    check_service: bool,
     /// The system service's state, when one serves this computer.
     daemon: Option<crate::daemon::State>,
     /// Setting values being typed, by key.
@@ -56,7 +145,7 @@ impl HostSettings {
             key_path: String::new(),
             account_edited: false,
             status: None,
-            status_checked: Instant::now(),
+            received: Instant::now(),
             message: "Checking the local host service…".into(),
             service_state: "unknown".into(),
             pairing_code: None,
@@ -65,9 +154,15 @@ impl HostSettings {
             confirm: None,
             chosen: None,
             invite_link: None,
-            last_service_check: None,
-            last_refresh: None,
             pending: None,
+            follows: None,
+            ctx: None,
+            probe: !cfg!(test),
+            live: false,
+            seen: 0,
+            asked: 0,
+            shown: 0,
+            check_service: true,
             daemon: None,
             edits: Default::default(),
         }
@@ -80,25 +175,72 @@ impl HostSettings {
         self.confirm = None;
     }
 
-    fn private(&self) -> bool {
-        host_ui::private_screen(self.status.as_ref(), self.status_checked.elapsed())
+    /// Whether the status on screen is the host's current one: its change
+    /// stream is connected and no change was reported since it was asked for.
+    fn current(&self) -> bool {
+        self.live && self.shown == self.seen
     }
 
-    /// Collect a finished request and keep the status fresh: every second
-    /// while the page is shown (guests waiting for approval), the service
-    /// state every five.
-    pub(in crate::launcher) fn poll(&mut self) {
-        if self
-            .confirm
-            .is_some_and(|(_, when)| when.elapsed() > Duration::from_secs(10))
-        {
-            self.confirm = None;
-            self.message = "Confirmation expired; no change made.".into();
+    fn private(&self) -> bool {
+        host_ui::private_screen(self.status.as_ref(), self.current())
+    }
+
+    /// Start following the host and the system service (once).
+    fn follow(&mut self, ctx: &egui::Context) {
+        self.ctx = Some(ctx.clone());
+        if self.follows.is_some() || !self.probe {
+            return;
         }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let send = |sender: std::sync::mpsc::Sender<Follow>, ctx: egui::Context| {
+            move |follow| {
+                let sent = sender.send(follow).is_ok();
+                ctx.request_repaint();
+                sent
+            }
+        };
+        if let Ok(directory) = self.directory.clone() {
+            let host = send(sender.clone(), ctx.clone());
+            std::thread::spawn(move || follow_host(&directory, host));
+        }
+        let daemon = send(sender, ctx.clone());
+        std::thread::spawn(move || follow_daemon(daemon));
+        self.follows = Some(receiver);
+    }
+
+    /// Take the followers' reports.
+    fn take_follows(&mut self) {
+        let Some(receiver) = &self.follows else {
+            return;
+        };
+        let follows: Vec<Follow> = receiver.try_iter().collect();
+        for follow in follows {
+            self.report(follow);
+        }
+    }
+
+    /// Something changed: the status on screen is not current until the
+    /// next refresh answers.
+    fn report(&mut self, follow: Follow) {
+        self.seen += 1;
+        if let Follow::Host { live } = follow
+            && live != self.live
+        {
+            self.live = live;
+            // The host came or went: the user unit's state too.
+            self.check_service = true;
+        }
+    }
+
+    /// Collect a finished request, and refresh after each reported change
+    /// (no timer: `follow_host` and `follow_daemon` say when).
+    pub(in crate::launcher) fn poll(&mut self) {
+        self.take_follows();
         if let Some(receiver) = &self.pending
             && let Ok(reply) = receiver.try_recv()
         {
             self.pending = None;
+            self.shown = self.asked;
             if let Some(state) = reply.service {
                 self.service_state = state;
             }
@@ -124,17 +266,18 @@ impl HostSettings {
                 }
             }
         }
-        if self.pending.is_none()
-            && self
-                .last_refresh
-                .is_none_or(|when| when.elapsed() >= Duration::from_secs(1))
-        {
+        if self.pending.is_none() && (self.asked != self.seen || self.status_due()) {
             self.send(None);
         }
     }
 
+    /// Nothing asked yet (the first look; tests set a status).
+    fn status_due(&self) -> bool {
+        self.status.is_none() && self.message.starts_with("Checking")
+    }
+
     fn apply(&mut self, mut response: Response, background: bool) {
-        let requested = self.last_refresh.unwrap_or_else(Instant::now);
+        let requested = Instant::now();
         if !self.account_edited {
             self.values[0] = response.username.clone().unwrap_or_default();
         }
@@ -161,6 +304,7 @@ impl HostSettings {
             self.pairing_code = None;
             self.relay_pairing = None;
         }
+        let invited = response.invite.is_some();
         if let Some(link) = response.invite.take() {
             self.invite_link = Some((Zeroizing::new(link), Instant::now()));
         }
@@ -170,10 +314,7 @@ impl HostSettings {
             } else {
                 "Host settings updated.".into()
             };
-            if self
-                .invite_link
-                .as_ref()
-                .is_some_and(|(_, when)| when.elapsed() < Duration::from_secs(1))
+            if invited
                 && response
                     .sessions
                     .iter()
@@ -194,28 +335,31 @@ impl HostSettings {
             self.chosen = None;
             self.confirm = None;
         }
-        self.status_checked = requested;
+        self.received = requested;
         self.status = Some(response);
     }
 
     fn send(&mut self, action: Option<Action>) {
+        self.asked = self.seen;
         let directory = match &self.directory {
             Ok(directory) => directory.clone(),
             Err(error) => {
                 self.message = error.clone();
-                self.last_refresh = Some(Instant::now());
                 return;
             }
         };
-        let check_service = action.is_some()
-            || self
-                .last_service_check
-                .is_none_or(|when| when.elapsed() >= Duration::from_secs(5));
-        if check_service {
-            self.last_service_check = Some(Instant::now());
-        }
-        self.last_refresh = Some(Instant::now());
-        self.pending = Some(host_ui::spawn(directory, action, check_service));
+        let check_service = action.is_some() || std::mem::take(&mut self.check_service);
+        let ctx = self.ctx.clone();
+        self.pending = Some(host_ui::spawn(
+            directory,
+            action,
+            check_service,
+            move || {
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint();
+                }
+            },
+        ));
     }
 
     /// A control was clicked: check it, ask for confirmation where it is
@@ -257,9 +401,9 @@ impl HostSettings {
             return;
         }
         if let Some(warning) = host_ui::confirmation(index, current)
-            && self.confirm.is_none_or(|(button, _)| button != index)
+            && self.confirm != Some(index)
         {
-            self.confirm = Some((index, Instant::now()));
+            self.confirm = Some(index);
             self.message = warning.into();
             return;
         }
@@ -395,7 +539,7 @@ impl HostSettings {
 
 /// One action button. Shows "Confirm" while it waits for a second click.
 fn action(ui: &mut Ui, host: &HostSettings, index: usize, label: &str, primary: bool) -> bool {
-    let confirming = host.confirm.is_some_and(|(i, _)| i == index);
+    let confirming = host.confirm == Some(index);
     let label = if confirming {
         "Click again to confirm"
     } else {
@@ -465,13 +609,19 @@ impl Launcher {
     /// Draw one Host section in `ui` (the settings content column).
     pub(super) fn host_section(&mut self, ui: &mut Ui, section: HostSection) {
         let host = &mut self.host;
+        host.follow(ui.ctx());
         host.poll();
         let width = ui.available_width();
         // Draw from the status, then apply the click: a click acts on the
         // status that was on screen.
         let status = host.status.take();
         let current = status.as_ref();
-        let private = host_ui::private_screen(current, host.status_checked.elapsed());
+        let private = host_ui::private_screen(current, host.current());
+        // Countdowns on screen (guests waiting, a Quick Support code) are
+        // clocks: they tick once a second while shown. Nothing waits on it.
+        if current.is_some_and(|s| !s.approvals.is_empty()) || host.pairing_code.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
         let mut pressed = None;
         let mut support_toggle = None;
         // Service state, always visible at the top of Host sections.
@@ -483,17 +633,34 @@ impl Launcher {
             let grey = Color32::from_gray(141);
             let (dot, label, stop) = match &daemon {
                 // System service: it is always there; this is about the host.
-                Some(state) if !state.accepting => (grey, "Not accepting connections", false),
-                Some(_) if current.is_some() => (green, "Host running", true),
-                // It waits for a change; Start tries again.
-                Some(state) if state.host_failed => (grey, "Host failed to start", false),
-                Some(state) if state.user.is_none() => {
-                    (amber, "Waiting for someone to log in to the desktop", true)
+                Some(state) if !state.accepting => {
+                    (grey, "Not accepting connections".to_owned(), false)
                 }
-                Some(_) => (amber, "Host starting", true),
-                None if current.is_some() => (green, "Host service running", true),
-                None if host.service_state == "active" => (amber, "Host service starting", true),
-                None => (grey, "Host service stopped", false),
+                Some(_) if current.is_some() => (green, "Host running".to_owned(), true),
+                // It waits for a change; Start tries again.
+                // At login: it waits for this, then starts by itself.
+                Some(state) if state.host_failed && state.host_missing.is_some() => (
+                    amber,
+                    format!(
+                        "Host waiting for {}",
+                        state.host_missing.map_or("", |missing| missing.label())
+                    ),
+                    true,
+                ),
+                Some(state) if state.host_failed => {
+                    (grey, "Host failed to start".to_owned(), false)
+                }
+                Some(state) if state.user.is_none() => (
+                    amber,
+                    "Waiting for someone to log in to the desktop".to_owned(),
+                    true,
+                ),
+                Some(_) => (amber, "Host starting".to_owned(), true),
+                None if current.is_some() => (green, "Host service running".to_owned(), true),
+                None if host.service_state == "active" => {
+                    (amber, "Host service starting".to_owned(), true)
+                }
+                None => (grey, "Host service stopped".to_owned(), false),
             };
             let (r, _) = ui.allocate_exact_size(vec2(10., 20.), Sense::hover());
             ui.painter().circle_filled(r.center(), 4.5, dot);
@@ -776,7 +943,11 @@ impl Launcher {
                         (
                             Chosen::Approval(a.id),
                             a.name.clone(),
-                            format!("Waiting for approval · {} s", a.remaining_s),
+                            format!(
+                                "Waiting for approval · {} s",
+                                a.remaining_s
+                                    .saturating_sub(host.received.elapsed().as_secs())
+                            ),
                         )
                     });
                     let sessions = status.sessions.iter().map(|s| {
@@ -1037,7 +1208,6 @@ impl HostSettings {
         use crate::protocol::{Permissions, Role};
         let mut host = Self::new();
         host.directory = Err("test".into());
-        host.last_refresh = Some(Instant::now() + Duration::from_secs(3600));
         host.service_state = "active".into();
         host.daemon = Some(crate::daemon::State {
             accepting: true,
@@ -1045,6 +1215,7 @@ impl HostSettings {
             host_running: true,
             needs_setup: false,
             host_failed: false,
+            host_missing: None,
             generation: 0,
             local_overrides: true,
             settings: serde_json::from_value(serde_json::json!([
@@ -1057,6 +1228,7 @@ impl HostSettings {
             .unwrap(),
         });
         host.message.clear();
+        host.live = true;
         host.values[0] = "ej".into();
         host.status = Some(Response {
             listen: "0.0.0.0:4443".into(),
@@ -1101,5 +1273,79 @@ impl HostSettings {
             ..Default::default()
         });
         host
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reply(status: Response) -> std::sync::mpsc::Receiver<Reply> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        sender
+            .send(Reply {
+                status: Ok(status),
+                service: None,
+                background: true,
+                daemon: None,
+                denied: false,
+            })
+            .unwrap();
+        receiver
+    }
+
+    /// Secrets show only while the status on screen is the host's current
+    /// one: its change stream is connected and every change it reported
+    /// has been asked for and answered. No age, no timer.
+    #[test]
+    fn the_status_is_current_until_the_host_reports_a_change() {
+        let mut host = HostSettings::sample();
+        let mut status = host.status.take().unwrap();
+        status.approvals.clear();
+        let fresh = serde_json::to_string(&status).unwrap();
+        host.status = Some(status);
+        assert!(host.private());
+        // A change (a guest knocking, say) not yet on screen.
+        host.report(Follow::Host { live: true });
+        assert!(!host.private());
+        // Its refresh answers: current again.
+        host.asked = host.seen;
+        host.pending = Some(reply(serde_json::from_str(&fresh).unwrap()));
+        host.poll();
+        assert!(host.pending.is_none() && host.private());
+        // The host stopped: nothing is current, and the next refresh also
+        // looks at the user unit.
+        host.check_service = false;
+        host.report(Follow::Host { live: false });
+        assert!(!host.private() && host.check_service);
+        // The service's changes count too.
+        host.report(Follow::Host { live: true });
+        host.asked = host.seen;
+        host.pending = Some(reply(serde_json::from_str(&fresh).unwrap()));
+        host.poll();
+        assert!(host.private());
+        host.report(Follow::Daemon);
+        assert!(!host.private());
+    }
+
+    #[test]
+    fn a_confirmation_waits_for_the_user_not_a_timer() {
+        let mut host = HostSettings::sample();
+        host.press(control::REVOKE_ALL);
+        assert_eq!(host.confirm, Some(control::REVOKE_ALL));
+        // Reports and refreshes do not end it.
+        host.report(Follow::Daemon);
+        host.poll();
+        assert_eq!(host.confirm, Some(control::REVOKE_ALL));
+        // Another risky control asks for its own second click.
+        host.press(control::STOP_SERVICE);
+        assert_eq!(host.confirm, Some(control::STOP_SERVICE));
+        // Leaving the page ends it.
+        host.clear_secrets();
+        assert_eq!(host.confirm, None);
+        // The second click runs it.
+        host.press(control::REVOKE_ALL);
+        host.press(control::REVOKE_ALL);
+        assert_eq!(host.confirm, None);
     }
 }

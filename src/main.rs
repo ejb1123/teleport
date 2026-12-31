@@ -56,6 +56,8 @@ mod overlay;
 mod p2p;
 mod pacing;
 mod pairing;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod path_watch;
 #[cfg(target_os = "linux")]
 mod pen;
 #[cfg(any(windows, target_os = "macos", all(test, target_os = "linux")))]

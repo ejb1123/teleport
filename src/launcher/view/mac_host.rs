@@ -119,7 +119,7 @@ fn account_event(identity: &Path) -> Event {
 fn follow_daemon(send: impl Fn(Event) -> bool) {
     loop {
         // Armed before the look, so nothing after it is missed.
-        let watch = crate::daemon::PathWatch::new(&crate::daemon::runtime_dir()).ok();
+        let watch = crate::path_watch::PathWatch::new(&crate::daemon::runtime_dir()).ok();
         let directory = crate::daemon::directory();
         let mut state = directory
             .as_deref()
@@ -152,7 +152,7 @@ fn follow_daemon(send: impl Fn(Event) -> bool) {
 /// or `teleport host --set-password` in Terminal).
 fn follow_account(identity: &Path, send: impl Fn(Event) -> bool) {
     loop {
-        let watch = crate::daemon::PathWatch::new(identity).ok();
+        let watch = crate::path_watch::PathWatch::new(identity).ok();
         if !send(account_event(identity)) {
             return;
         }
@@ -836,6 +836,7 @@ impl MacHost {
             host_running: false,
             needs_setup: true,
             host_failed: false,
+            host_missing: None,
             generation: 0,
             local_overrides: true,
             settings: serde_json::from_value(serde_json::json!([
