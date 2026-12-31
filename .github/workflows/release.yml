@@ -348,3 +348,10 @@ jobs:
             gh release create "$TAG" dist/* --verify-tag --title "Teleport $VERSION" \
               --notes-file notes.md "${prerelease[@]}"
           fi
+      # After the release: its assets are what the cask and formula download.
+      - name: Publish the Homebrew tap
+        if: needs.version.outputs.tag != ''
+        env:
+          TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: tools/homebrew-tap-publish.sh "$VERSION" homebrew-tap

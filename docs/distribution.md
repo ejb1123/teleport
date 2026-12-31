@@ -8,7 +8,7 @@
 | Fedora, openSUSE Tumbleweed/Leap | `teleport-VERSION-1.x86_64.rpm` | yes, as above | yes | no | `nix build .#rpm` |
 | Arch, CachyOS, Manjaro, EndeavourOS | `teleport-desktop-bin-VERSION-1-x86_64.pkg.tar.zst`, AUR `teleport-desktop-bin` | yes, as above | yes | no | `packaging/arch/PKGBUILD` |
 | Linux, sandboxed | `Teleport-VERSION-x86_64.flatpak` (`dev.teleport.Teleport`) | **no** (see below) | yes | no | `packaging/flatpak/` |
-| macOS 11+ | `Teleport-VERSION-{arm64,x86_64}.{dmg,zip}`, Homebrew cask `teleport-desktop` | no | yes | no | `tools/macos-app.sh` |
+| macOS 14+ | `Teleport-VERSION-{arm64,x86_64}.{dmg,zip}`, Homebrew cask `teleport-desktop` | no | yes | no | `tools/macos-app.sh` |
 | NixOS / Nix | flake package and NixOS module | yes | yes | yes | `nix build` |
 
 Everything in the first seven rows is attached to each GitHub release with
@@ -41,7 +41,7 @@ yet (see "Release artifacts").
 | Arch, CachyOS (Manjaro, EndeavourOS) | `sudo pacman -U ./teleport-desktop-bin-VERSION-1-x86_64.pkg.tar.zst`, or an AUR helper: `yay -S teleport-desktop-bin` | as above, the package built with makepkg in `archlinux:latest` |
 | Any glibc Linux | AppImage (below), or `tar -xzf teleport-VERSION-x86_64-linux.tar.gz` and run `teleport-VERSION-x86_64-linux/AppRun` | AppImage: Ubuntu 22.04, Fedora 44; tarball: Debian 12, Arch: doctor, loopback session |
 | Any Linux with Flatpak (client) | `flatpak install --user ./Teleport-VERSION-x86_64.flatpak` | 2026-10-17 locally (doctor, loopback in the sandbox); the release job is not run yet |
-| macOS 11+ (client) | open the .dmg and drag Teleport to Applications, or `brew install --cask ejb1123/teleport/teleport-desktop` | not tested: no Mac; the release job runs doctor; `brew audit` of the cask passes |
+| macOS 14+ (client) | open the .dmg and drag Teleport to Applications, or `brew install --cask ejb1123/teleport/teleport-desktop` | not tested: no Mac; the release job runs doctor; `brew audit` of the cask passes |
 | NixOS | the flake (see "NixOS host service") | CI (`nix build`) |
 
 Then start `teleport` (the launcher, also in the desktop menu) on the client,
@@ -308,12 +308,20 @@ git clone https://github.com/ejb1123/homebrew-teleport && cd homebrew-teleport
 mkdir -p Casks Formula
 ```
 
-**Each release:** download the `homebrew-tap-update` artifact of the release
-workflow run (the cask and formula with the release's version and sha256,
-from `tools/homebrew-tap.sh`), copy `Casks/` and `Formula/` into the tap,
-`brew style` and `brew audit --cask --online teleport-desktop` there, commit
-and push. The templates in this repository keep `@VERSION@`/`@SHA256_…@`
-placeholders and are not installable themselves.
+**Each release:** the release workflow's last step
+(`tools/homebrew-tap-publish.sh`) pushes the cask and formula with the
+release's version and sha256 (from `tools/homebrew-tap.sh`) to the tap as
+"teleport-desktop VERSION", once the GitHub Release and its assets exist. A
+pre-release leaves the tap alone. It pushes with a deploy key of the tap that
+has write access, kept in this repository's secret `HOMEBREW_TAP_DEPLOY_KEY`;
+to replace it: `ssh-keygen -t ed25519 -f key`,
+`gh repo deploy-key add key.pub -R ejb1123/homebrew-teleport --allow-write`,
+`gh secret set HOMEBREW_TAP_DEPLOY_KEY -R ejb1123/teleport < key`. Without
+the secret the step only warns; then copy `Casks/` and `Formula/` from the
+run's `homebrew-tap-update` artifact into the tap by hand. `brew style` and
+`brew audit --cask --online teleport-desktop` are not run by the workflow.
+The templates in this repository keep `@VERSION@`/`@SHA256_…@` placeholders
+and are not installable themselves.
 
 ## Flatpak (client)
 
@@ -625,9 +633,9 @@ workflow refuses a tag that does not match.
    is `0.6.0_rc.1`, since pacman versions cannot contain `-`; nfpm writes
    the .deb/.rpm version its own way, and no pre-release has been built
    yet).
-5. Publish the packages that live elsewhere, from the run's artifacts: the
-   AUR (`aur-teleport-desktop-bin`, see "Publishing to the AUR") and the
-   Homebrew tap (`homebrew-tap-update`, see "Homebrew").
+5. Publish the AUR package from the run's `aur-teleport-desktop-bin` artifact
+   (see "Publishing to the AUR"). The workflow updates the Homebrew tap
+   itself (see "Homebrew").
 
 Running the workflow by hand (Actions → Release → Run workflow) with an
 empty tag builds and tests the branch without publishing anything; with an
@@ -645,7 +653,7 @@ The release workflow's jobs:
 | `linux-test` | stock images, no Nix | `tools/package-smoke.sh`: install, system files (also the unattended-start unit and examples, the documentation, and the PAM helper's and policy's owner and mode), a password check through the PAM helper with a test account, `teleport doctor`, loopback session (`host --source test` and `client --headless-frames 60 --software-decoder`, which must print `SMOKE PASS`) |
 | `flatpak` | `flatpak-github-actions:freedesktop-26.08` | `Teleport-VERSION-x86_64.flatpak`; doctor and loopback session inside the sandbox |
 | `macos` | macos-15 (arm64), macos-15-intel (x86_64) | `Teleport-VERSION-ARCH.dmg` and `.zip` (`tools/macos-app.sh --dmg`); the bundled binary's `--version` and doctor without Nix on PATH |
-| `release` | ubuntu-24.04 | `SHA256SUMS`, notes, the GitHub Release; the `homebrew-tap-update` artifact |
+| `release` | ubuntu-24.04 | `SHA256SUMS`, notes, the GitHub Release; the `homebrew-tap-update` artifact, pushed to the Homebrew tap |
 
 `linux-test` covers: .deb on Ubuntu 22.04 and 24.04 and Debian 12 and 13;
 .rpm on Fedora (latest), openSUSE Tumbleweed, Leap 15.6 and Leap 16.0; the
