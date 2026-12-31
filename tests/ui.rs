@@ -1163,6 +1163,17 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
     }
     click(&connection, root, first, fullscreen_width / 2 + 190, 40);
     wait_x(&connection, || size() == (original.width, original.height));
+    // The window has its size back, but the client lays the toolbar out for
+    // it only on its next frame: click the monitor button once it is drawn
+    // there. Painting has no X event (no DAMAGE extension): poll the pixels.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !toolbar_visible(&connection, first, original.width as i16) {
+        assert!(
+            Instant::now() < deadline,
+            "toolbar not drawn at the restored size"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
     click(&connection, root, first, 568, 40);
     // Monitor 1 is a grayscale ball; monitor 2 is SMPTE color bars. Validate
     // actual switched video, not a changing window title. The center top bar
