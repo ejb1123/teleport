@@ -77,7 +77,8 @@ jobs:
             extra-substituters = file://${{ runner.temp }}/nix-cache?trusted=1&priority=50
       - name: Build AppImage, .deb, .rpm and tarball
         run: |
-          nix build --print-build-logs .#appimage .#deb .#rpm .#tarball -o out
+          # The package's tests in the Nix sandbox build alongside (out-4).
+          nix build --print-build-logs .#appimage .#deb .#rpm .#tarball .#checks.x86_64-linux.teleport-tests -o out
           mkdir dist
           cp out/*.AppImage out-1/*.deb out-2/*.rpm out-3/*.tar.gz dist/
           chmod u+w dist/*
@@ -248,7 +249,8 @@ jobs:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
           extra_nix_config: |
             extra-substituters = file://${{ runner.temp }}/nix-cache?trusted=1&priority=50
-      - run: nix build --print-build-logs
+      - name: Build the package and run its tests in the Nix sandbox
+        run: nix build --print-build-logs .#default ".#checks.$(nix eval --impure --raw --expr builtins.currentSystem).teleport-tests"
       - name: Import the Developer ID certificate
         if: env.SIGN == 'true'
         env:

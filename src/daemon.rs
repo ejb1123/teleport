@@ -659,6 +659,22 @@ async fn authorized(
         .context("authorization timed out")?
 }
 
+/// Returns once the peer of a request-reply connection has closed it (or,
+/// against the protocol, sent more after its request). Readiness alone is
+/// not enough: tokio keeps a socket marked readable until a read would
+/// block, so right after the request was read it may still be set.
+pub(crate) async fn peer_closed(stream: &UnixStream) {
+    loop {
+        if stream.readable().await.is_err() {
+            return;
+        }
+        match stream.try_read(&mut [0; 1]) {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+            _ => return,
+        }
+    }
+}
+
 async fn admin(daemon: Arc<Mutex<Daemon>>, mut stream: UnixStream) -> Result<()> {
     let credentials = stream.peer_cred()?;
     let frame = tokio::time::timeout(Duration::from_secs(15), read_frame(&mut stream)).await??;
@@ -688,11 +704,10 @@ async fn admin(daemon: Arc<Mutex<Daemon>>, mut stream: UnixStream) -> Result<()>
         Ok(true) => {
             let handled = async {
                 if matches!(call, Call::WaitChange { .. }) {
-                    // Nobody to answer once the caller has gone (it sends
-                    // nothing more, so readable means closed).
+                    // Nobody to answer once the caller has gone.
                     tokio::select! {
                         handled = handle(&daemon, &mut call) => Some(handled),
-                        _ = stream.readable() => None,
+                        () = peer_closed(&stream) => None,
                     }
                 } else {
                     Some(handle(&daemon, &mut call).await)
