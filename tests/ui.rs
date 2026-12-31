@@ -1677,9 +1677,15 @@ fn windowed_presentation_latency() {
         .arg(&pairing)
         .env("NO_COLOR", "1")
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .output()
         .unwrap();
-    let log = String::from_utf8_lossy(&output.stdout);
+    // The error a failed client prints goes to stderr: keep it in the log.
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     let summary = log
         .lines()
         .find(|line| line.contains("video presentation summary"))
