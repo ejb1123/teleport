@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Linux hosts: a client whose session the host ends is told why. When the host's session failed (for example the capture or encoder would not start), its clients used to see only "host closed the session ... dropped (code 0)"; the connection now closes with the host's error, which the host also logs as "session ended by the host".
+- `tools/homebrew-tap.sh` runs on macOS: it uses BSD-compatible `sed` and falls back to `shasum -a 256` where `sha256sum` is missing. Its output is unchanged.
 
 ## 0.12.0
 
