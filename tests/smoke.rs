@@ -878,10 +878,28 @@ fn persistent_identity_and_monitor_switch() {
     }
 }
 
+/// An Xvfb server, stopped with SIGTERM so it removes its lock file and
+/// socket (SIGKILL leaves both behind).
+struct Xvfb(Child);
+impl Drop for Xvfb {
+    fn drop(&mut self) {
+        unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
+        let _ = self.0.wait();
+    }
+}
+
 /// A private 800x600 Xvfb display and its name (e.g. ":99").
-fn xvfb() -> (Process, String) {
+///
+/// Servers start one at a time: two picking a display number at once can
+/// both take over the same stale lock, and the loser's cleanup removes the
+/// winner's socket (see `xvfb` in tests/ui.rs).
+fn xvfb() -> (Xvfb, String) {
     use std::io::BufRead;
-    let mut display = Process(
+    static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _starting = STARTING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut display = Xvfb(
         Command::new("Xvfb")
             .args([
                 "-displayfd",
@@ -900,6 +918,7 @@ fn xvfb() -> (Process, String) {
     std::io::BufReader::new(display.0.stdout.take().unwrap())
         .read_line(&mut number)
         .unwrap();
+    assert!(!number.trim().is_empty(), "Xvfb did not start");
     let name = format!(":{}", number.trim());
     (display, name)
 }
