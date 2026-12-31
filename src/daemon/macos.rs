@@ -501,150 +501,14 @@ fn wait_exit(pid: i32) -> Result<()> {
     }
 }
 
-/// Wakes when a directory's entries change: `target`, or while it does not
-/// exist yet its nearest existing ancestor (kqueue `EVFILT_VNODE`). A
-/// file written in place of another (rename), created or removed in it
-/// counts. Callers look again after each wake: the watch is armed before
-/// that, so no change after the look goes unnoticed.
-pub struct PathWatch {
-    target: PathBuf,
-    queue: std::os::fd::OwnedFd,
-    watched: Option<std::os::fd::OwnedFd>,
-}
-
-struct RawFd(std::os::fd::RawFd);
-impl std::os::fd::AsRawFd for RawFd {
-    fn as_raw_fd(&self) -> std::os::fd::RawFd {
-        self.0
-    }
-}
-
-impl PathWatch {
-    pub fn new(target: &Path) -> Result<Self> {
-        let mut watch = Self {
-            target: target.to_owned(),
-            queue: kqueue()?,
-            watched: None,
-        };
-        watch.arm()?;
-        Ok(watch)
-    }
-
-    fn arm(&mut self) -> Result<()> {
-        use std::os::fd::{AsRawFd, FromRawFd};
-        use std::os::unix::ffi::OsStrExt;
-        // Closing the old directory removes its event.
-        self.watched = None;
-        for path in self.target.ancestors() {
-            if path.as_os_str().is_empty() {
-                continue;
-            }
-            let name = CString::new(path.as_os_str().as_bytes())?;
-            let fd = unsafe { libc::open(name.as_ptr(), libc::O_EVTONLY | libc::O_CLOEXEC) };
-            if fd < 0 {
-                continue;
-            }
-            // A new descriptor that nothing else owns.
-            let directory = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
-            let change = event(
-                fd as usize,
-                libc::EVFILT_VNODE,
-                libc::EV_ADD | libc::EV_CLEAR,
-                libc::NOTE_WRITE | libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE,
-            );
-            // `change` outlives the call.
-            let status = unsafe {
-                libc::kevent(
-                    self.queue.as_raw_fd(),
-                    &change,
-                    1,
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null(),
-                )
-            };
-            ensure!(
-                status == 0,
-                "watch {}: {}",
-                path.display(),
-                std::io::Error::last_os_error()
-            );
-            self.watched = Some(directory);
-            return Ok(());
-        }
-        bail!("nothing to watch for {}", self.target.display())
-    }
-
-    /// Take every waiting event; block for the first when `block`.
-    fn drain(&self, block: bool) -> Result<usize> {
-        use std::os::fd::AsRawFd;
-        let zero = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        let mut taken = 0;
-        loop {
-            let mut happened = [event(0, 0, 0, 0); 8];
-            let timeout = if block && taken == 0 {
-                std::ptr::null()
-            } else {
-                &zero
-            };
-            // The buffer and `zero` outlive the call.
-            let count = unsafe {
-                libc::kevent(
-                    self.queue.as_raw_fd(),
-                    std::ptr::null(),
-                    0,
-                    happened.as_mut_ptr(),
-                    happened.len() as i32,
-                    timeout,
-                )
-            };
-            if count < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.raw_os_error() == Some(libc::EINTR) {
-                    continue;
-                }
-                return Err(error.into());
-            }
-            if count == 0 {
-                return Ok(taken);
-            }
-            taken += count as usize;
-        }
-    }
-
-    /// Block until something changed (for threads without a runtime).
-    pub fn wait(&mut self) -> Result<()> {
-        self.drain(true)?;
-        self.arm()
-    }
-
-    /// Wait until something changed.
-    pub async fn changed(&mut self) -> Result<()> {
-        use std::os::fd::AsRawFd;
-        let queue = tokio::io::unix::AsyncFd::with_interest(
-            RawFd(self.queue.as_raw_fd()),
-            tokio::io::Interest::READABLE,
-        )?;
-        loop {
-            let mut ready = queue.readable().await?;
-            let taken = self.drain(false)?;
-            ready.clear_ready();
-            if taken > 0 {
-                break;
-            }
-        }
-        drop(queue);
-        self.arm()
-    }
-}
-
 /// After a failed start: when another process (a host started by hand,
 /// such as `teleport host --set-password`) holds the identity's account
 /// database, the end of its hold, so the host can start then.
-pub fn released(identity: &Path) -> Option<tokio::task::JoinHandle<()>> {
+pub fn released(
+    identity: &Path,
+    _missing: Option<super::Missing>,
+    _arguments: &[String],
+) -> Option<tokio::task::JoinHandle<()>> {
     if !crate::portable_identity::database_busy(identity) {
         return None;
     }
@@ -657,11 +521,11 @@ pub fn released(identity: &Path) -> Option<tokio::task::JoinHandle<()>> {
 }
 
 /// The agent's wake-up for `needs_setup`: the identity directory changed.
-pub struct SetupWatch(Option<PathWatch>);
+pub struct SetupWatch(Option<crate::path_watch::PathWatch>);
 impl SetupWatch {
     pub fn new(identity: &Path) -> Self {
         Self(
-            PathWatch::new(identity)
+            crate::path_watch::PathWatch::new(identity)
                 .inspect_err(|error| {
                     tracing::warn!("cannot watch {}: {error:#}", identity.display())
                 })
@@ -1099,32 +963,6 @@ mod tests {
         wait_exit(pid).unwrap();
         let mut child = child;
         child.wait().unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_watch_wakes_when_the_directory_appears_and_changes() {
-        let root = tempfile::tempdir().unwrap();
-        let identity = root.path().join("Teleport/host");
-        let mut watch = PathWatch::new(&identity).unwrap();
-        // Not there yet: the nearest ancestor is watched.
-        std::fs::create_dir(root.path().join("Teleport")).unwrap();
-        watch.changed().await.unwrap();
-        std::fs::create_dir(&identity).unwrap();
-        watch.changed().await.unwrap();
-        // Now the directory itself: a file renamed into it wakes it.
-        std::fs::write(root.path().join("access.json.tmp"), b"{}").unwrap();
-        std::fs::rename(
-            root.path().join("access.json.tmp"),
-            identity.join("access.json"),
-        )
-        .unwrap();
-        watch.changed().await.unwrap();
-        // The same for a thread without a runtime.
-        std::fs::write(identity.join("other"), b"").unwrap();
-        tokio::task::spawn_blocking(move || watch.wait())
-            .await
-            .unwrap()
-            .unwrap();
     }
 
     #[test]

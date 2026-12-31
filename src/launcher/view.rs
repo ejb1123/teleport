@@ -345,7 +345,8 @@ impl App for Desktop {
         {
             ui.ctx().request_repaint();
         }
-        let interval = if app.worker.is_some() || app.power.is_some() || app.host_shown() {
+        // Host settings repaint when their followers or replies say so.
+        let interval = if app.worker.is_some() || app.power.is_some() {
             Some(Duration::from_millis(100))
         } else if !app.sessions.is_empty() {
             Some(Duration::from_millis(500))
@@ -393,17 +394,6 @@ impl Launcher {
             Page::Relay => [WIDTH, 516.],
             Page::Settings => SETTINGS_SIZE,
         }
-    }
-    /// Whether a Host settings section is on screen (it refreshes every second).
-    fn host_shown(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        if self.page == Page::Settings
-            && self.approval.is_none()
-            && matches!(self.section(), Section::Host(_))
-        {
-            return true;
-        }
-        false
     }
     /// The height of the home screen's setup reminder, when it shows.
     fn banner(&self) -> f32 {

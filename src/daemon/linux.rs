@@ -87,7 +87,7 @@ pub const KEYS: &[Key] = &[
 /// whose desktop the host shares.
 pub fn host_action(request: &Request, owner: bool) -> Action {
     match request {
-        Request::Status | Request::Sessions => Action::Status,
+        Request::Status | Request::Sessions | Request::WaitChange { .. } => Action::Status,
         Request::OpenPairing
         | Request::SetPassword { .. }
         | Request::DisablePassword
@@ -120,6 +120,12 @@ pub fn clear_password(request: &mut Request) {
 
 /// Pass a request to the host that the agent runs.
 pub fn host_call(identity: &Path, request: &Request) -> Result<serde_json::Value> {
+    // Through the service a wait for a change is a plain status: the agent
+    // does not hold requests open (the host's own user follows its socket).
+    let request = match request {
+        Request::WaitChange { .. } => &Request::Status,
+        request => request,
+    };
     Ok(serde_json::to_value(crate::host_admin::call(
         identity, request,
     )?)?)
@@ -148,9 +154,20 @@ pub fn needs_setup(_identity: &Path) -> Option<&'static str> {
     None
 }
 
-/// What a failed start waits for besides a change: nothing on Linux.
-pub fn released(_identity: &Path) -> Option<tokio::task::JoinHandle<()>> {
-    None
+/// What a failed start waits for besides a change: the part of the desktop
+/// session the host said was missing (at login), for a host started with
+/// `arguments` in this agent's environment. Other failures: nothing.
+pub fn released(
+    _identity: &Path,
+    missing: Option<super::Missing>,
+    arguments: &[String],
+) -> Option<tokio::task::JoinHandle<()>> {
+    let missing = missing?;
+    Some(tokio::spawn(super::dependency::available(
+        missing,
+        super::dependency::Session::from_env(),
+        arguments.to_vec(),
+    )))
 }
 
 /// The agent's wake-up for `needs_setup`, which never holds on Linux.

@@ -228,6 +228,25 @@ or `host-admin service start` (Settings: **Start**). Meanwhile
 `host-admin service status` shows `"host_failed": true`. In 0.12 and earlier every
 exit was retried after 10 seconds.
 
+On Linux, at login, the host can start before the rest of the desktop
+session. When it cannot open the screen it checks what was missing and
+tells the agent over the same pipe; the agent starts it again as soon as
+that part is there, without anyone clicking Start:
+
+| Missing | The agent waits for |
+| --- | --- |
+| The Wayland or X11 display | its socket (`$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`, `/tmp/.X11-unix/X<n>`) to appear (inotify) |
+| PipeWire | `$XDG_RUNTIME_DIR/pipewire-0` to appear (inotify) |
+| The desktop portal | `org.freedesktop.portal.Desktop` to get an owner on the session bus (`NameOwnerChanged`) |
+
+`host-admin service status` then also shows `"host_missing"` (`"display"`,
+`"pipewire"` or `"portal"`), and Settings says what the host waits for.
+Any other failed start waits as above. The agent's user unit is ordered
+after `graphical-session.target`, `pipewire.socket` and
+`xdg-desktop-portal.service`, so the usual login does not get there. The
+agent's environment is the session's when it starts: a session that sets
+`WAYLAND_DISPLAY` only later is a failed start of the other kind.
+
 macOS asks once to let Teleport record the screen, and for keyboard and
 mouse control (`input`) to let it control the computer (System Settings →
 Privacy & Security). Until releases are notarised, an update's new
