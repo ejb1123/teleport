@@ -5394,22 +5394,25 @@ mod tests {
     async fn desktop_is_announced_only_after_its_tracks_exist() -> Result<()> {
         let origin = moq_net::Origin::random().produce();
         let watcher = origin.consume();
+        // The client asks for the announcement before the host creates
+        // anything, and subscribes to every track the moment it arrives.
+        let (waiting, client_waits) = tokio::sync::oneshot::channel();
         let client = tokio::spawn(async move {
-            let remote = watcher
-                .announced_broadcast("desktop")
-                .await
-                .context("no announcement")?;
-            remote.track("desktop")?.subscribe(None).await?;
+            let announced = watcher.announced_broadcast("desktop");
+            let _ = waiting.send(());
+            let remote = announced.await.context("no announcement")?;
+            for track in ["h264", "desktop"] {
+                remote.track(track)?.subscribe(None).await?;
+            }
             Ok::<_, anyhow::Error>(())
         });
+        client_waits.await?;
         let (_broadcast, _tracks) = desktop_broadcast(&origin, |broadcast| {
             let video = broadcast.create_track("h264", None)?;
-            // A slow host: the client has long been waiting by now.
-            std::thread::sleep(Duration::from_millis(200));
             let metadata = broadcast.create_track("desktop", None)?;
             Ok((video, metadata))
         })?;
-        tokio::time::timeout(Duration::from_secs(5), client).await???;
+        client.await??;
         Ok(())
     }
     fn pointer(motion: u64, after_input: u64) -> protocol::PointerInput {
