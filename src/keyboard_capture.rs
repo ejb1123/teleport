@@ -79,6 +79,8 @@ pub enum Action {
     /// Ctrl+Alt+S: save what the window drew and the next decoded video
     /// frame as images (diagnosing rendering artefacts).
     Snapshot,
+    /// Ctrl+Alt+O: open or close the Stream settings panel.
+    Settings,
     Swallow,
 }
 
@@ -155,6 +157,7 @@ impl Shortcuts {
             (Keycode::N, Action::DenyGuest),
             (Keycode::T, Action::TakeControl),
             (Keycode::S, Action::Snapshot),
+            (Keycode::O, Action::Settings),
         ] {
             if key == chord_key && (self.guest_down == Some(key) || (down && chord)) {
                 let first = down && !repeat && self.guest_down != Some(key);
@@ -279,6 +282,7 @@ mod tests {
             (Keycode::N, Action::DenyGuest),
             (Keycode::T, Action::TakeControl),
             (Keycode::S, Action::Snapshot),
+            (Keycode::O, Action::Settings),
         ] {
             let mut shortcuts = Shortcuts::default();
             assert_eq!(

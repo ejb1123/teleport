@@ -86,6 +86,15 @@ enum Level {
 }
 
 impl Warnings {
+    /// Show warnings on screen or only log them (the Stream settings
+    /// panel); clears those shown.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.shown.clear();
+        }
+    }
+
     pub fn new(enabled: bool) -> Self {
         Self {
             enabled,
@@ -509,6 +518,8 @@ pub struct Overlays {
     pub stats_lines: usize,
     /// Extra F8 height (the graph on the first page).
     pub stats_extra: u32,
+    /// The F8 slot shows the wider Stream settings panel.
+    pub wide_stats: bool,
     pub warning_lines: usize,
 }
 
@@ -556,7 +567,9 @@ pub fn layout(window: (u32, u32), video: Rect, inset: u32, overlays: &Overlays) 
         layout.warnings = Some(warnings);
     }
     if overlays.stats_lines > 0 {
-        let panel_width = 520.min(width.saturating_sub(24)).max(1);
+        let panel_width = if overlays.wide_stats { 720 } else { 520 }
+            .min(width.saturating_sub(24))
+            .max(1);
         let x = width as i32 - panel_width as i32 - 12;
         if let Some(warnings) = layout.warnings
             && warnings.right() > x
@@ -682,6 +695,7 @@ mod tests {
                 guest_lines: 0,
                 stats_lines: one.len(),
                 stats_extra: 128,
+                wide_stats: false,
                 warning_lines: 0,
             },
         );
@@ -702,6 +716,7 @@ mod tests {
                     guest_lines: 2,
                     stats_lines: 40,
                     stats_extra: 128,
+                    wide_stats: false,
                     warning_lines: 2,
                 },
             );

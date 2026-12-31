@@ -228,10 +228,25 @@ remote keys/buttons; disconnects and expired heartbeats do the same on the host.
 The **floating toolbar** sits over the top center of the desktop and follows
 the selector’s light or dark appearance. Hiding it leaves the video and pointer
 mapping unchanged. Move the pointer to the top center to show the toolbar again.
-Use its buttons to change monitor, mute audio, view statistics, bind the
-keyboard, map local displays, send or receive clipboard text, enter fullscreen,
-reconnect, or disconnect. Hover over a button for its action. Toolbar clicks
-stay local. A failed connection offers **Retry** and **Cancel**.
+Use its buttons to change monitor, mute audio, view statistics, open stream
+settings, bind the keyboard, map local displays, send or receive clipboard
+text, enter fullscreen, reconnect, or disconnect. Hover over a button for its
+action. Toolbar clicks stay local. A failed connection offers **Retry** and
+**Cancel**.
+
+**Stream settings** (the sliders button, or **Ctrl+Alt+O**; Control+Option+O
+on macOS) changes the running session: every setting the launcher passes to
+`teleport client`, from codec and bitrate to scrolling and kept keys. Arrow
+keys choose and change a row (or click it; right-click goes back), Esc
+closes. Local settings apply at once. Rows marked ⇄ (width, frame rate,
+bitrate, encoder preset, host display) go to the host, and the row says
+whether it applied them; an older host that cannot change the encoder preset
+mid-session says *not applied* and keeps streaming. Rows marked ↻ (codec,
+4:4:4, 10-bit, HDR, decoder, vsync, audio quality, speakers, microphone) are
+fixed when a session starts: choose them, then **Apply and reconnect**; the
+client reconnects with them in a few seconds. Changes last until the client
+closes; the launcher's saved settings are not changed. See
+[keyboard capture](docs/keyboard-capture.md#stream-settings-panel).
 
 Select **1:1** in the toolbar or start the native client with `--pixel-perfect`
 to center the decoded image at its original pixel size on each display. This

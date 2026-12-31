@@ -36,6 +36,8 @@ use crate::fullscreen::reveal_rect;
 use toolbar::Control;
 #[path = "controllers.rs"]
 mod controllers;
+#[path = "live_settings.rs"]
+mod live_settings;
 #[path = "multi_display.rs"]
 mod multi_display;
 #[path = "stream_settings.rs"]
@@ -1076,6 +1078,84 @@ pub fn run(mut options: Options, runtime: &Runtime) -> Result<()> {
             options.route = Some(saved.route);
         }
     }
+    prepare(&options)?;
+    let mut last_error = None;
+    let mut layout = multi_display::Layout::default();
+    loop {
+        let link = if options.headless_frames.is_some() {
+            Some(
+                runtime
+                    .block_on(async {
+                        tokio::time::timeout(options.connect_timeout(), connect(&options)).await
+                    })
+                    .context("connection timed out")??,
+            )
+        } else {
+            connect_window(&options, runtime, last_error.as_deref())?
+        };
+        let Some(link) = link else {
+            return Ok(());
+        };
+        let mut session_options = options.clone();
+        if options.headless_frames.is_none() {
+            layout.connect(&link.host_fingerprint, options.ticket_file.is_none());
+            if options.monitor.is_none() && !options.privacy {
+                session_options.monitor = layout.primary(&link.desktop);
+            }
+        }
+        let end = run_session(&mut session_options, runtime, link, &mut layout);
+        // Settings changed in the session (its Stream settings panel) stay
+        // for the reconnects that follow.
+        let previous = std::mem::replace(&mut options, session_options);
+        options.monitor = previous.monitor;
+        match end {
+            Ok(SessionEnd::Closed) => return Ok(()),
+            Ok(SessionEnd::Reconnect | SessionEnd::Restart(_)) if options.forward_ssh_agent => {
+                anyhow::bail!(
+                    "SSH forwarding was revoked; start a new client with --forward-ssh-agent to explicitly enable it again"
+                )
+            }
+            Ok(SessionEnd::Reconnect) => last_error = Some("Reconnecting at your request".into()),
+            Ok(SessionEnd::Restart(status)) => {
+                // A new codec or decoder is probed before connecting, as at
+                // start; settings this client cannot use fall back.
+                last_error = Some(match prepare(&options) {
+                    Ok(()) => status,
+                    Err(error) => {
+                        tracing::warn!(
+                            error = format!("{error:#}"),
+                            "new stream settings unusable"
+                        );
+                        options = previous;
+                        format!(
+                            "New stream settings unusable ({error:#}); reconnecting with the previous ones"
+                        )
+                    }
+                });
+            }
+            Err(error) if options.reconnect && options.headless_frames.is_none() => {
+                tracing::warn!(%error, "session lost; reconnecting");
+                last_error = Some(format!("{error:#}"));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// How a session ended.
+#[derive(Debug, PartialEq, Eq)]
+enum SessionEnd {
+    Closed,
+    /// The toolbar's Reconnect.
+    Reconnect,
+    /// The Stream settings panel applies settings fixed at connect; the
+    /// status for the connecting window.
+    Restart(String),
+}
+
+/// Checks and decoder probes before connecting (with `options` as they are
+/// for this connection).
+fn prepare(options: &Options) -> Result<()> {
     // Hardware probing can take several seconds. Do it before opening the remote
     // session, whose safety watchdog requires an input heartbeat every 3 seconds.
     ensure!(
@@ -1101,44 +1181,8 @@ pub fn run(mut options: Options, runtime: &Runtime) -> Result<()> {
             ten_bit: false,
         },
     )?;
-    client_decoders(&options);
-    let mut last_error = None;
-    let mut layout = multi_display::Layout::default();
-    loop {
-        let link = if options.headless_frames.is_some() {
-            Some(
-                runtime
-                    .block_on(async {
-                        tokio::time::timeout(options.connect_timeout(), connect(&options)).await
-                    })
-                    .context("connection timed out")??,
-            )
-        } else {
-            connect_window(&options, runtime, last_error.as_deref())?
-        };
-        let Some(link) = link else {
-            return Ok(());
-        };
-        let mut session_options = options.clone();
-        if options.headless_frames.is_none() {
-            layout.connect(&link.host_fingerprint, options.ticket_file.is_none());
-            if options.monitor.is_none() && !options.privacy {
-                session_options.monitor = layout.primary(&link.desktop);
-            }
-        }
-        match run_session(&session_options, runtime, link, &mut layout) {
-            Ok(false) => return Ok(()),
-            Ok(true) if options.forward_ssh_agent => anyhow::bail!(
-                "SSH forwarding was revoked; start a new client with --forward-ssh-agent to explicitly enable it again"
-            ),
-            Ok(true) => last_error = Some("Reconnecting at your request".into()),
-            Err(error) if options.reconnect && options.headless_frames.is_none() => {
-                tracing::warn!(%error, "session lost; reconnecting");
-                last_error = Some(format!("{error:#}"));
-            }
-            Err(error) => return Err(error),
-        }
-    }
+    client_decoders(options);
+    Ok(())
 }
 
 fn connect_window(
@@ -1684,11 +1728,11 @@ fn sdr_presenter(
 }
 
 fn run_session(
-    options: &Options,
+    options: &mut Options,
     runtime: &Runtime,
     link: Link,
     layout: &mut multi_display::Layout,
-) -> Result<bool> {
+) -> Result<SessionEnd> {
     let session_path = link.path;
     tracing::info!(path = session_path.as_str(), width = link.desktop.width, height = link.desktop.height, source = %link.desktop.source, "desktop connected; Ctrl+Alt+Q quits locally");
     if options.headless_frames.is_none() {
@@ -2633,7 +2677,7 @@ fn run_session(
                 reason: "closed",
             });
         }
-        return Ok(false);
+        return Ok(SessionEnd::Closed);
     }
     let (sdl, video, mut canvas) = window_state.take().context("session window missing")?;
     // Rebind after moving the canvas so the presenter always drops first,
@@ -2814,6 +2858,30 @@ fn run_session(
     let mut graph_labels: [String; 3] = Default::default();
     // How long the frame drawn next waited in the pacer.
     let mut frame_held = Duration::ZERO;
+    // The Stream settings panel (Ctrl+Alt+O): changes to this session.
+    let mut settings = live_settings::Panel::new(live_values(
+        options,
+        &desktop,
+        muted,
+        stats_page,
+        chrome.pixel_perfect,
+        microphone
+            .as_ref()
+            .is_some_and(crate::audio::Microphone::muted),
+    ));
+    settings.note(
+        live_settings::Item::Codec,
+        format!(
+            "in use: {}",
+            stream_settings::format_label(session_codec, desktop.chroma_444, desktop.ten_bit)
+        ),
+    );
+    let mut host_requests = live_settings::HostRequests::default();
+    let mut settings_changes = Vec::new();
+    // Where the panel was drawn, and its first setting row shown.
+    let mut settings_view: Option<(Rect, usize)> = None;
+    // Settings that need a reconnect, applied: the connecting window's status.
+    let mut restart: Option<String> = None;
     'running: loop {
         if snapshot_after.is_some_and(|after| total_frames as u64 >= after) {
             snapshot_after = None;
@@ -3026,6 +3094,9 @@ fn run_session(
                         .with_device(options.scroll_device);
                     }
                     desktop = next;
+                    for (item, text) in host_requests.desktop(&desktop) {
+                        settings.note(item, text);
+                    }
                     stream_stats
                         .stream_fps
                         .store(desktop.fps.into(), Ordering::Relaxed);
@@ -3122,6 +3193,23 @@ fn run_session(
             protocol::GamepadOffer::default()
         };
         let can_forward = controllers.available() && gamepads.any();
+        let mut settings_context = live_settings::Context::of(&desktop);
+        settings_context.microphone_running = microphone.is_some();
+        if settings.open {
+            let mic_muted = microphone
+                .as_ref()
+                .is_some_and(crate::audio::Microphone::muted);
+            let monitor_pending = host_requests.waiting(live_settings::Item::Monitor);
+            settings.sync(|values| {
+                values.muted = muted;
+                values.stats = stats_page;
+                values.pixel_perfect = chrome.pixel_perfect;
+                values.mic_muted = mic_muted;
+                if !monitor_pending {
+                    values.monitor = desktop.active_monitor;
+                }
+            });
+        }
         let mut motion = None;
         let mut relative = (0_i32, 0_i32);
         #[cfg(target_os = "macos")]
@@ -3299,7 +3387,34 @@ fn run_session(
                         snapshot_request = Snapshot::requested();
                         notice = "Saving snapshots (window now, video at the next frame)…".into();
                     }
+                    Action::Settings => {
+                        settings.toggle();
+                        if settings.open {
+                            // Arrow keys and Esc stay here while it is open.
+                            motion = None;
+                            controllers.release_all();
+                            send(&events, Event::ReleaseAll)?;
+                        }
+                        redraw = true;
+                    }
                     Action::Swallow => (),
+                }
+                continue;
+            }
+            // The open Stream settings panel takes the arrows, Enter, Space
+            // and Esc (presses and releases).
+            if settings.open
+                && let SdlEvent::KeyDown {
+                    keycode: Some(key), ..
+                }
+                | SdlEvent::KeyUp {
+                    keycode: Some(key), ..
+                } = event
+                && let Some(panel_key) = settings_key(key)
+            {
+                if matches!(event, SdlEvent::KeyDown { .. }) {
+                    settings_changes.push(settings.key(panel_key, &settings_context));
+                    redraw = true;
                 }
                 continue;
             }
@@ -3344,6 +3459,28 @@ fn run_session(
                 && let Some(i) = local_buttons.iter().position(|&b| b == mouse_btn)
             {
                 local_buttons.swap_remove(i);
+                continue;
+            }
+            if settings.open
+                && !pointer_lock.active()
+                && let SdlEvent::MouseButtonDown {
+                    mouse_btn, x, y, ..
+                } = event
+                && let Some((rect, first)) = settings_view
+                && rect.contains_point((x, y))
+            {
+                if !local_buttons.contains(&mouse_btn) {
+                    local_buttons.push(mouse_btn);
+                }
+                let line =
+                    ((y - rect.y() - 14).max(0) / crate::overlay::STATS_LINE as i32) as usize;
+                let line = if line == 0 { 0 } else { line + first };
+                settings_changes.push(settings.click(
+                    line,
+                    mouse_btn != MouseButton::Right,
+                    &settings_context,
+                ));
+                redraw = true;
                 continue;
             }
             if let SdlEvent::MouseButtonDown {
@@ -3522,6 +3659,7 @@ fn run_session(
                         notice = pointer_lock.toggle(&mut auto_lock, desktop.relative_pointer);
                     }
                     Some(Control::Hide) => chrome.hide(),
+                    Some(Control::Settings) => settings.toggle(),
                     _ => (),
                 }
                 continue;
@@ -3695,6 +3833,175 @@ fn run_session(
         scroll_queue.send(&events, wheel.poll(Instant::now()))?;
         displays.poll_scroll(Instant::now())?;
         flush_relative(&events, &mut relative)?;
+        // Stream settings panel changes (src/live_settings.rs).
+        let now = Instant::now();
+        for (item, text) in host_requests.expired(now) {
+            settings.note(item, text);
+            redraw = true;
+        }
+        for change in std::mem::take(&mut settings_changes) {
+            use live_settings::{Change, Expect, Item, PresetRoute};
+            redraw = true;
+            let item = match change {
+                Change::Live(item) => item,
+                Change::Reconnect => {
+                    let changed: Vec<_> =
+                        settings.pending().iter().map(|item| item.label()).collect();
+                    apply_staged(options, &settings.staged);
+                    // What this session shows now, for the next one.
+                    options.mute = muted;
+                    options.stats = stats_page != 0;
+                    options.pixel_perfect = chrome.pixel_perfect;
+                    options.mic_muted = options.mic
+                        && microphone
+                            .as_ref()
+                            .is_some_and(crate::audio::Microphone::muted);
+                    tracing::info!(changed = ?changed, "reconnecting with new stream settings");
+                    restart = Some(format!(
+                        "Applying new stream settings ({}): reconnecting…",
+                        changed.join(", ")
+                    ));
+                    continue;
+                }
+                Change::None | Change::Close => continue,
+            };
+            let values = settings.current.clone();
+            tracing::info!(setting = item.label(), value = %values.text(item), "stream setting changed in session");
+            match item {
+                Item::Width | Item::Fps | Item::Bitrate => {
+                    options.width = values.width;
+                    options.fps = values.fps;
+                    options.bitrate = values.bitrate;
+                    if awaiting_initial {
+                        settings.note(item, "not applied yet: the session is still starting");
+                        continue;
+                    }
+                    match stream_settings::renegotiate(
+                        &mut negotiation,
+                        options.width,
+                        options.fps,
+                        options.bitrate,
+                        &desktop,
+                    ) {
+                        Ok(negotiation) => {
+                            let outgoing = negotiation.outgoing(&desktop, local_display);
+                            send(&events, outgoing.event)?;
+                            negotiation.sent(local_display);
+                            if let Some(text) = outgoing.notice {
+                                notice = text;
+                            }
+                            host_requests.sent(item, Expect::Stream, now);
+                            settings.note(item, "sent to the host…");
+                        }
+                        Err(reason) => settings.note(item, format!("not applied: {reason}")),
+                    }
+                }
+                Item::EncoderPreset => {
+                    let Some(preset) = values.encoder_preset else {
+                        continue;
+                    };
+                    // Also what the next connection asks for.
+                    options.encoder_preset = Some(preset);
+                    match live_settings::preset_route(&desktop, preset) {
+                        PresetRoute::Send(event) => {
+                            send(&events, event)?;
+                            host_requests.sent(item, Expect::Preset(preset), now);
+                            settings.note(item, "sent to the host…");
+                        }
+                        PresetRoute::NotApplied(reason) => settings.note(item, reason),
+                    }
+                }
+                Item::Monitor => {
+                    let index = values.monitor;
+                    if switching {
+                        settings.note(item, "not applied: a switch is in progress");
+                    } else if index != desktop.active_monitor && index < desktop.monitors.len() {
+                        send(&events, Event::SelectMonitor { index })?;
+                        requested_primary = Some(index);
+                        switching = true;
+                        switch_ack = false;
+                        notice = "Switching monitor…".into();
+                        host_requests.sent(item, Expect::Monitor(index), now);
+                    }
+                }
+                Item::Pacing => {
+                    options.pacing = values.pacing;
+                    pacer = crate::pacing::Pacer::new(if frame_timing {
+                        values.pacing
+                    } else {
+                        crate::pacing::Pacing::Latency
+                    });
+                }
+                Item::Mute => {
+                    muted = values.muted;
+                    if let Some((pipeline, _)) = &audio {
+                        pipeline.set_audio_muted(muted)?;
+                    }
+                }
+                Item::MicrophoneMuted => {
+                    if let Some(microphone) = &microphone {
+                        microphone.set_muted(values.mic_muted);
+                    }
+                }
+                Item::RelativeMouse => {
+                    options.relative_mouse = values.relative_mouse;
+                    auto_lock.set_mode(values.relative_mouse);
+                }
+                Item::ScrollDirection | Item::ScrollDevice | Item::ScrollSpeed => {
+                    options.scroll_direction = values.scroll_direction;
+                    options.scroll_device = values.scroll_device;
+                    options.scroll_speed = values.scroll_speed;
+                    scroll_queue.send(&events, wheel.reset())?;
+                    wheel = crate::scroll::Scroller::new(
+                        desktop.smooth_scroll,
+                        options.scroll_speed,
+                        options.scroll_direction,
+                    )
+                    .with_device(options.scroll_device);
+                }
+                Item::GamepadType => {
+                    options.gamepad_type = values.gamepad_type;
+                    controllers.set_choice(values.gamepad_type, &events, gamepads)?;
+                    notice = controllers.status();
+                }
+                Item::SwapCtrlCmd | Item::KeepLocal => {
+                    options.swap_ctrl_cmd = values.swap_ctrl_cmd;
+                    options.keep_local = values.keep_local.clone();
+                    // Keys held under the old mapping are released first.
+                    send(&events, Event::ReleaseAll)?;
+                    key_options = crate::key_options::KeyOptions::new(
+                        options.swap_ctrl_cmd,
+                        options.keep_local.clone(),
+                    );
+                }
+                Item::Clipboard => options.clipboard = values.clipboard,
+                Item::Stats => {
+                    stats_page = values.stats;
+                    options.stats = stats_page != 0;
+                }
+                Item::Warnings => {
+                    options.no_warnings = !values.warnings;
+                    warnings.set_enabled(values.warnings);
+                }
+                Item::PixelPerfect => {
+                    chrome.pixel_perfect = values.pixel_perfect;
+                    displays.set_pixel_perfect(values.pixel_perfect);
+                }
+                // Staged for a reconnect, never applied live.
+                Item::Codec
+                | Item::Chroma444
+                | Item::TenBit
+                | Item::DynamicRange
+                | Item::Decoder
+                | Item::VSync
+                | Item::AudioQuality
+                | Item::Speakers
+                | Item::Microphone => (),
+            }
+        }
+        if restart.is_some() {
+            break 'running;
+        }
         if let Some(event) = motion {
             send(&events, event)?;
         }
@@ -4445,6 +4752,7 @@ fn run_session(
                 audio: audio.is_some(),
                 muted,
                 stats: stats_page != 0,
+                settings: settings.open,
                 keyboard: keyboard_capture.active(),
                 mouse_locked: pointer_lock.active(),
                 can_lock: desktop.relative_pointer,
@@ -4526,6 +4834,12 @@ fn run_session(
             page_key = page;
         }
         let toast = !toast_text.is_empty();
+        // The Stream settings panel takes the F8 slot while open.
+        let settings_lines = if settings.open {
+            settings.lines()
+        } else {
+            Vec::new()
+        };
         let placed = crate::overlay::layout(
             window_size,
             chrome.rect(window_size, size),
@@ -4533,11 +4847,27 @@ fn run_session(
             &crate::overlay::Overlays {
                 toast,
                 guest_lines: guest_lines.len(),
-                stats_lines: page_lines.len(),
-                stats_extra: if stats_page == 1 { GRAPH_HEIGHT } else { 0 },
+                stats_lines: if settings.open {
+                    settings_lines.len()
+                } else {
+                    page_lines.len()
+                },
+                stats_extra: if stats_page == 1 && !settings.open {
+                    GRAPH_HEIGHT
+                } else {
+                    0
+                },
+                wide_stats: settings.open,
                 warning_lines: shown.len(),
             },
         );
+        // A window too short for every row scrolls with the selection.
+        let (settings_shown, first_row) =
+            live_settings::visible(&settings_lines, placed.stats_lines, settings.selected());
+        settings_view = placed
+            .stats
+            .filter(|_| settings.open)
+            .map(|rect| (rect, first_row));
         use crate::hdr_present::UiLayer;
         let panels = [placed.warnings, placed.guests, placed.toast];
         let notices = (metal && panels.iter().any(Option::is_some)).then(|| {
@@ -4640,17 +4970,26 @@ fn run_session(
                 placed.stats_lines,
                 window_size,
                 output_size,
+                settings.open.then_some(settings.generation),
             )
         });
         let stats_panel = StatsPanel {
-            lines: &page_lines,
+            lines: if settings.open {
+                &settings_shown
+            } else {
+                &page_lines
+            },
             fit: placed.stats_lines,
-            show_graph: stats_page == 1 && placed.stats_graph,
+            show_graph: stats_page == 1 && placed.stats_graph && !settings.open,
             graph: &graph,
             labels: &graph_labels,
         };
         if let Some(panel) = placed.stats {
-            layers.push("F8 stats");
+            layers.push(if settings.open {
+                "stream settings"
+            } else {
+                "F8 stats"
+            });
             if !metal || snapshot_request.window {
                 stats_panel.draw(
                     &mut canvas,
@@ -4871,7 +5210,11 @@ fn run_session(
             e2e_frames: e2e_latency.frames(),
             frame_time_us: pace.frame_time_us(),
             warnings: warning_count,
-            reason: if reconnect { "reconnect" } else { "closed" },
+            reason: if reconnect || restart.is_some() {
+                "reconnect"
+            } else {
+                "closed"
+            },
         });
     }
     let (frame_time_mean_us, frame_time_sd_us, frame_time_p95_us) = pace.frame_time_us();
@@ -4890,7 +5233,83 @@ fn run_session(
     );
     let _ = events.try_send(Event::ReleaseAll);
     // Disconnect also triggers host-side release of every held key/button.
-    Ok(reconnect)
+    Ok(match restart {
+        Some(status) => SessionEnd::Restart(status),
+        None if reconnect => SessionEnd::Reconnect,
+        None => SessionEnd::Closed,
+    })
+}
+
+/// The settings a session runs with, for its Stream settings panel.
+fn live_values(
+    options: &Options,
+    desktop: &Desktop,
+    muted: bool,
+    stats: u8,
+    pixel_perfect: bool,
+    mic_muted: bool,
+) -> live_settings::Values {
+    live_settings::Values {
+        width: options.width,
+        fps: options.fps,
+        bitrate: options.bitrate,
+        // Unchosen: what the host uses.
+        encoder_preset: options
+            .encoder_preset
+            .or(desktop.encoder_presets.then_some(desktop.encoder_preset)),
+        monitor: desktop.active_monitor,
+        codec: options.codec,
+        chroma_444: options.chroma_444,
+        ten_bit: options.ten_bit,
+        dynamic_range: options.dynamic_range,
+        software_decoder: options.software_decoder,
+        vsync: options.vsync,
+        pacing: options.pacing,
+        audio: (options.audio_format, options.audio_bitrate),
+        speakers: options.audio_channels,
+        muted,
+        mic: options.mic,
+        mic_muted,
+        relative_mouse: options.relative_mouse,
+        scroll_direction: options.scroll_direction,
+        scroll_device: options.scroll_device,
+        scroll_speed: options.scroll_speed,
+        gamepad_type: options.gamepad_type,
+        swap_ctrl_cmd: options.swap_ctrl_cmd,
+        keep_local: options.keep_local.clone(),
+        clipboard: options.clipboard,
+        stats,
+        warnings: !options.no_warnings,
+        pixel_perfect,
+    }
+}
+
+/// The settings fixed at connect, from the panel's staged values, for the
+/// reconnect that applies them.
+fn apply_staged(options: &mut Options, staged: &live_settings::Values) {
+    options.codec = staged.codec;
+    options.chroma_444 = staged.chroma_444;
+    options.ten_bit = staged.ten_bit;
+    options.dynamic_range = staged.dynamic_range;
+    options.software_decoder = staged.software_decoder;
+    options.vsync = staged.vsync;
+    (options.audio_format, options.audio_bitrate) = staged.audio;
+    options.audio_channels = staged.speakers;
+    options.mic = staged.mic;
+}
+
+/// The keys the open Stream settings panel takes.
+fn settings_key(key: Keycode) -> Option<live_settings::Key> {
+    use live_settings::Key;
+    Some(match key {
+        Keycode::Up => Key::Up,
+        Keycode::Down => Key::Down,
+        Keycode::Left => Key::Left,
+        Keycode::Right => Key::Right,
+        Keycode::Return | Keycode::KpEnter | Keycode::Space => Key::Activate,
+        Keycode::Escape => Key::Close,
+        _ => return None,
+    })
 }
 
 const TOOLBAR_HEIGHT: u32 = crate::fullscreen::HEIGHT;
@@ -5884,6 +6303,13 @@ impl AutoLock {
             suppressed: false,
             engaged: false,
         }
+    }
+
+    /// A new `--relative-mouse` choice (the Stream settings panel); an
+    /// automatic lock the new mode does not want is released next frame.
+    fn set_mode(&mut self, mode: RelativeMouse) {
+        self.mode = mode;
+        self.suppressed = false;
     }
 
     fn host_cursor(&mut self, hidden: bool) {

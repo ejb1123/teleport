@@ -558,6 +558,44 @@ impl Controllers {
         self.flush(events, host)
     }
 
+    /// A new `--gamepad-type` (the Stream settings panel): every pad the
+    /// host knows is unplugged, and the controllers are opened again as the
+    /// new choice wants them.
+    pub fn set_choice(
+        &mut self,
+        choice: GamepadChoice,
+        events: &mpsc::Sender<Event>,
+        host: GamepadOffer,
+    ) -> Result<()> {
+        self.release_all();
+        for (pad, slot) in self.pads.slots.iter_mut().enumerate() {
+            if let Some(mut slot) = slot.take()
+                && slot.announced
+            {
+                let _ = slot.handle.set_rumble(0, 0, 0);
+                send(events, Event::GamepadDisconnected { pad: pad as u8 })?;
+            }
+        }
+        self.choice = match choice {
+            GamepadChoice::Xbox | GamepadChoice::Off => GamepadChoice::Auto,
+            other => other,
+        };
+        self.forwarding = Forwarding {
+            enabled: choice != GamepadChoice::Off,
+            xbox: choice == GamepadChoice::Xbox,
+        };
+        let count = self
+            .subsystem
+            .as_ref()
+            .and_then(|subsystem| subsystem.num_joysticks().ok())
+            .unwrap_or(0);
+        for index in 0..count {
+            self.open(index);
+        }
+        self.notice = None;
+        self.flush(events, host)
+    }
+
     fn open(&mut self, index: u32) {
         let Some(subsystem) = &self.subsystem else {
             return;

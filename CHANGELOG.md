@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Stream settings while connected.** The session toolbar's new sliders button, or **Ctrl+Alt+O** (Control+Option+O on macOS), opens a panel with every stream setting. Audio, mouse, scrolling, keys, pacing and overlays change at once; size, frame rate, bitrate, encoder preset and host display go to the host, and the panel shows whether it applied them; codec, 4:4:4, 10-bit, HDR, decoder, vsync, audio quality and the microphone apply with a quick reconnect. See docs/keyboard-capture.md, "Stream settings panel".
+- Hosts change the encoder preset mid-session (`ConfigureEncoder`, advertised as `live_encoder_preset`). Older hosts keep their preset until the client reconnects; the panel says so.
 - **macOS: a host service (new; its installer and password dialog are untested).** `sudo teleport daemon install` sets up a launchd daemon and a session agent that run the Mac host for members of the `teleport` group; `teleport host-admin service` and `config` start, stop and configure it after macOS's administrator dialog. The Mac host itself is still the preview host. See docs/system-service.md, "On macOS".
 
 ## 0.11.0

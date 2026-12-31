@@ -426,6 +426,25 @@ impl Negotiation {
         })
     }
 
+    /// New size, rate and bitrate choices during a session (the Stream
+    /// settings panel). Unset choices keep the host's current values, as in
+    /// [`Negotiation::new`]; send [`Negotiation::outgoing`] for the current
+    /// display next.
+    pub fn change(
+        &mut self,
+        width: Option<Setting>,
+        fps: Option<Setting>,
+        bitrate: Option<Setting>,
+        desktop: &Desktop,
+    ) {
+        if let Some(fresh) = Self::new(width, fps, bitrate, desktop) {
+            self.request.stream_width = fresh.request.stream_width;
+            self.request.max_fps = fresh.request.max_fps;
+            self.request.bitrate = fresh.request.bitrate;
+        }
+        self.candidate = None;
+    }
+
     fn request(&self, display: LocalDisplay) -> ClientDisplay {
         ClientDisplay {
             width: display.width,
@@ -541,6 +560,31 @@ impl Negotiation {
         let width = |width: u32| if width == 0 { native } else { width };
         let (before, after) = (width(before.width), width(after.width));
         after == native || f64::from(before.abs_diff(after)) >= MIN_WIDTH_CHANGE * f64::from(before)
+    }
+}
+
+/// Applies new size, rate and bitrate choices to a running session: the
+/// negotiation to send from (created when the session started without any),
+/// or why this host cannot take them.
+pub fn renegotiate<'a>(
+    negotiation: &'a mut Option<Negotiation>,
+    width: Option<Setting>,
+    fps: Option<Setting>,
+    bitrate: Option<Setting>,
+    desktop: &Desktop,
+) -> Result<&'a mut Negotiation, &'static str> {
+    if !desktop.configurable_video {
+        return Err("this host's video size, rate and bitrate are fixed");
+    }
+    match negotiation {
+        Some(negotiation) => {
+            negotiation.change(width, fps, bitrate, desktop);
+            Ok(negotiation)
+        }
+        None => {
+            *negotiation = Negotiation::new(width, fps, bitrate, desktop);
+            negotiation.as_mut().ok_or("nothing to change")
+        }
     }
 }
 
@@ -732,6 +776,48 @@ mod tests {
         fixed.sent(window);
         assert_eq!(fixed.poll(&host, QHD_180, at(0)), None);
         assert_eq!(fixed.poll(&host, QHD_180, at(5000)), None);
+    }
+
+    #[test]
+    fn live_changes_renegotiate_or_say_why_not() {
+        let host = desktop(true);
+        // A session that started without choices gets a negotiation.
+        let mut negotiation = None;
+        let changed = renegotiate(
+            &mut negotiation,
+            Some(Setting::Value(1920)),
+            Some(Setting::Value(120)),
+            Some(Setting::Value(30_000)),
+            &host,
+        )
+        .unwrap();
+        let outgoing = changed.outgoing(&host, QHD_180);
+        assert!(matches!(
+            outgoing.event,
+            Event::ClientDisplay(ClientDisplay {
+                stream_width: Some(1920),
+                max_fps: Some(120),
+                bitrate: Some(30_000),
+                ..
+            })
+        ));
+        // A running one takes new choices; the window's display stays.
+        let negotiation = negotiation.as_mut().unwrap();
+        negotiation.sent(QHD_180);
+        negotiation.change(Some(Setting::Match), Some(Setting::Match), None, &host);
+        let choice = negotiation.choice(&host, QHD_180);
+        // Native width (0) for a window as large as the host's monitor.
+        assert_eq!((choice.width, choice.fps), (0, 180));
+        // An older host gets ConfigureVideo, clamped as at connect.
+        let mut legacy = host.clone();
+        legacy.display_negotiation = false;
+        legacy.max_fps = 0;
+        let old = negotiation.outgoing(&legacy, QHD_180);
+        assert_eq!(old.requested, Some((0, 120, 8000)));
+        // Fixed-format hosts: not applied, said so.
+        let mut fixed = host.clone();
+        fixed.configurable_video = false;
+        assert!(renegotiate(&mut None, Some(Setting::Value(1920)), None, None, &fixed).is_err());
     }
 
     fn decoders(hevc: Option<&str>) -> ClientDecoders {
