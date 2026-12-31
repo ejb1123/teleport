@@ -896,16 +896,12 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while std::fs::read(&pairing)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .is_none()
-    {
+    wait_files(temp.path(), "host never published pairing", || {
         assert!(host.0.try_wait().unwrap().is_none(), "host exited");
-        assert!(Instant::now() < deadline, "host never published pairing");
-        std::thread::sleep(Duration::from_millis(30));
-    }
+        std::fs::read(&pairing)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    });
     let mut client = Process(
         teleport(&display_name)
             .args(["client", &address, "--software-decoder", "--pairing-file"])
@@ -1654,29 +1650,50 @@ impl Drop for Xvfb {
 /// Start an Xvfb server; returns it and its display name, once it accepts
 /// connections (`-displayfd`).
 ///
-/// Xvfb picks a free display number by taking `/tmp/.X<n>-lock`. Two
-/// servers searching at once can both take over the same stale lock; the
-/// loser then fails on the socket and, cleaning up, removes the winner's
-/// lock and socket, so later clients of the winner fail ("x11 not
-/// available"). So servers start one at a time, and leave no stale locks.
+/// Each server gets a display number no other server of this test run has
+/// had, chosen here rather than by Xvfb. Left to pick (`-displayfd` alone),
+/// a starting server could take the number of one still shutting down, or
+/// take over a stale lock another was taking over too; the loser's cleanup
+/// then removed the winner's lock and socket, and later clients of the
+/// live server failed ("x11 not available", "XIO: fatal IO error 11").
 fn xvfb(size: &str) -> (Xvfb, String) {
-    static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _starting = STARTING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    start_xvfb(&XVFB_DISPLAYS, size)
+}
+
+/// Display numbers for this binary's servers (tests/smoke.rs uses 300…).
+static XVFB_DISPLAYS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(200);
+
+fn start_xvfb(next: &std::sync::atomic::AtomicU32, size: &str) -> (Xvfb, String) {
+    // Never a number with a lock file: a live server's, or a stale one
+    // (SIGKILL) that taking over would race.
+    let number = loop {
+        let number = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !std::path::Path::new(&format!("/tmp/.X{number}-lock")).exists()
+            && !std::path::Path::new(&format!("/tmp/.X11-unix/X{number}")).exists()
+        {
+            break number;
+        }
+    };
+    let name = format!(":{number}");
     let mut display = Xvfb(
         Command::new("Xvfb")
+            .arg(&name)
             .args(["-displayfd", "1", "-screen", "0", size, "-nolisten", "tcp"])
             .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    let mut number = String::new();
+    // Written once it accepts connections; nothing if it fails to start.
+    let mut ready = String::new();
     std::io::BufReader::new(display.0.stdout.take().unwrap())
-        .read_line(&mut number)
+        .read_line(&mut ready)
         .unwrap();
-    assert!(!number.trim().is_empty(), "Xvfb did not start");
-    (display, format!(":{}", number.trim()))
+    assert_eq!(
+        ready.trim(),
+        number.to_string(),
+        "Xvfb did not start on {name}"
+    );
+    (display, name)
 }
 
 /// Whether some client holds the pointer grab on this display (SDL's
@@ -1767,16 +1784,12 @@ fn hidden_host_pointer_locks_the_client_mouse() {
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while std::fs::read(&pairing)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .is_none()
-    {
+    wait_files(temp.path(), "host never published pairing", || {
         assert!(host.0.try_wait().unwrap().is_none(), "host exited");
-        assert!(Instant::now() < deadline, "host never published pairing");
-        std::thread::sleep(Duration::from_millis(30));
-    }
+        std::fs::read(&pairing)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    });
     let (_client_display, client_name) = xvfb("1600x1000x24");
     let (connection, screen) = x11rb::connect(Some(&client_name)).unwrap();
     let root = connection.setup().roots[screen].root;
@@ -1953,7 +1966,7 @@ fn stats_graph_and_warnings_are_drawn() {
     let address = socket.local_addr().unwrap().to_string();
     drop(socket);
     let pairing = temp.path().join("pairing.json");
-    let _host = Process(
+    let mut host = Process(
         teleport(&display_name)
             .args([
                 "host",
@@ -1973,15 +1986,12 @@ fn stats_graph_and_warnings_are_drawn() {
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while std::fs::read(&pairing)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .is_none()
-    {
-        assert!(Instant::now() < deadline, "host never published pairing");
-        std::thread::sleep(Duration::from_millis(30));
-    }
+    wait_files(temp.path(), "host never published pairing", || {
+        assert!(host.0.try_wait().unwrap().is_none(), "host exited");
+        std::fs::read(&pairing)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    });
     let (connection, screen) = x11rb::connect(Some(&display_name)).unwrap();
     let root = connection.setup().roots[screen].root;
     for warnings in [true, false] {

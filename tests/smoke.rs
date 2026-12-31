@@ -888,19 +888,27 @@ impl Drop for Xvfb {
     }
 }
 
-/// A private 800x600 Xvfb display and its name (e.g. ":99").
+/// A private 800x600 Xvfb display and its name (e.g. ":300").
 ///
-/// Servers start one at a time: two picking a display number at once can
-/// both take over the same stale lock, and the loser's cleanup removes the
-/// winner's socket (see `xvfb` in tests/ui.rs).
+/// Each server gets a number no other server of this run has had, never one
+/// with a lock file: left to pick, a server could take the number of one
+/// still shutting down or race another over a stale lock, and the loser's
+/// cleanup removed the live server's socket (see `xvfb` in tests/ui.rs).
 fn xvfb() -> (Xvfb, String) {
     use std::io::BufRead;
-    static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _starting = STARTING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(300);
+    let number = loop {
+        let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !std::path::Path::new(&format!("/tmp/.X{number}-lock")).exists()
+            && !std::path::Path::new(&format!("/tmp/.X11-unix/X{number}")).exists()
+        {
+            break number;
+        }
+    };
+    let name = format!(":{number}");
     let mut display = Xvfb(
         Command::new("Xvfb")
+            .arg(&name)
             .args([
                 "-displayfd",
                 "1",
@@ -914,12 +922,15 @@ fn xvfb() -> (Xvfb, String) {
             .spawn()
             .expect("Xvfb must be installed"),
     );
-    let mut number = String::new();
+    let mut ready = String::new();
     std::io::BufReader::new(display.0.stdout.take().unwrap())
-        .read_line(&mut number)
+        .read_line(&mut ready)
         .unwrap();
-    assert!(!number.trim().is_empty(), "Xvfb did not start");
-    let name = format!(":{}", number.trim());
+    assert_eq!(
+        ready.trim(),
+        number.to_string(),
+        "Xvfb did not start on {name}"
+    );
     (display, name)
 }
 
