@@ -13,6 +13,26 @@ impl Drop for Process {
     }
 }
 
+/// A host's log file, printed when the test fails: the host's side of a
+/// failure (why it ended a session) is only there, and the file goes away
+/// with the test's temporary directory.
+struct HostLog(std::path::PathBuf);
+impl HostLog {
+    /// Create `path` for a host's stdout.
+    fn create(path: std::path::PathBuf) -> (Self, std::fs::File) {
+        let file = std::fs::File::create(&path).unwrap();
+        (Self(path), file)
+    }
+}
+impl Drop for HostLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let log = std::fs::read_to_string(&self.0).unwrap_or_else(|error| error.to_string());
+            eprintln!("--- {} ---\n{log}--- end of host log ---", self.0.display());
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires local UDP sockets and GStreamer runtime plugins"]
 fn negotiated_resolution_and_native_portrait() {
@@ -21,6 +41,7 @@ fn negotiated_resolution_and_native_portrait() {
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let address = socket.local_addr().unwrap().to_string();
     drop(socket);
+    let (_host_log, log_file) = HostLog::create(temp.path().join("host.log"));
     let mut host = Process(
         teleport()
             .args([
@@ -36,7 +57,7 @@ fn negotiated_resolution_and_native_portrait() {
                 "--pairing-file",
             ])
             .arg(&pairing)
-            .stdout(Stdio::null())
+            .stdout(log_file)
             .spawn()
             .unwrap(),
     );
@@ -113,6 +134,7 @@ fn display_negotiation_follows_the_client_and_old_hosts_are_clamped() {
     let temp = tempfile::tempdir().unwrap();
     let pairing = temp.path().join("pairing.json");
     let log = temp.path().join("host.log");
+    let (_host_log, log_file) = HostLog::create(log.clone());
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let address = socket.local_addr().unwrap().to_string();
     drop(socket);
@@ -131,7 +153,7 @@ fn display_negotiation_follows_the_client_and_old_hosts_are_clamped() {
                 "--pairing-file",
             ])
             .arg(&pairing)
-            .stdout(std::fs::File::create(&log).unwrap())
+            .stdout(log_file)
             .spawn()
             .unwrap(),
     );
@@ -210,6 +232,7 @@ fn test_host_advertises_and_accepts_gamepad_events() {
     let temp = tempfile::tempdir().unwrap();
     let pairing = temp.path().join("pairing.json");
     let log = temp.path().join("host.log");
+    let (_host_log, log_file) = HostLog::create(log.clone());
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let address = socket.local_addr().unwrap().to_string();
     drop(socket);
@@ -228,7 +251,7 @@ fn test_host_advertises_and_accepts_gamepad_events() {
                 "--pairing-file",
             ])
             .arg(&pairing)
-            .stdout(std::fs::File::create(&log).unwrap())
+            .stdout(log_file)
             .spawn()
             .unwrap(),
     );
@@ -333,6 +356,7 @@ fn automatic_codec_choice_and_clients_without_selection() {
     let temp = tempfile::tempdir().unwrap();
     let pairing = temp.path().join("pairing.json");
     let log = temp.path().join("host.log");
+    let (_host_log, log_file) = HostLog::create(log.clone());
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let address = socket.local_addr().unwrap().to_string();
     drop(socket);
@@ -353,7 +377,7 @@ fn automatic_codec_choice_and_clients_without_selection() {
                 "--pairing-file",
             ])
             .arg(&pairing)
-            .stdout(std::fs::File::create(&log).unwrap())
+            .stdout(log_file)
             .spawn()
             .unwrap(),
     );
@@ -641,6 +665,7 @@ fn native_moq_video() {
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let address = socket.local_addr().unwrap().to_string();
     drop(socket);
+    let (_host_log, log_file) = HostLog::create(temp.path().join("host.log"));
     let mut host = Process(
         teleport()
             .args([
@@ -656,7 +681,7 @@ fn native_moq_video() {
                 "--pairing-file",
             ])
             .arg(&pairing)
-            .stdout(Stdio::null())
+            .stdout(log_file)
             .spawn()
             .unwrap(),
     );
@@ -804,6 +829,8 @@ fn persistent_identity_and_monitor_switch() {
     drop(socket);
 
     for attempt in 0..2 {
+        let (_host_log, log_file) =
+            HostLog::create(temp.path().join(format!("host-{attempt}.log")));
         let mut host = Process(
             teleport()
                 .args([
@@ -822,7 +849,7 @@ fn persistent_identity_and_monitor_switch() {
                     "--identity-dir",
                 ])
                 .arg(&identity)
-                .stdout(Stdio::null())
+                .stdout(log_file)
                 .spawn()
                 .unwrap(),
         );
@@ -1176,6 +1203,7 @@ fn x11_capture_input_and_native_window() {
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let address = socket.local_addr().unwrap().to_string();
     drop(socket);
+    let (_host_log, log_file) = HostLog::create(temp.path().join("host.log"));
     let mut host = Process(
         teleport()
             .env_remove("WAYLAND_DISPLAY")
@@ -1195,7 +1223,7 @@ fn x11_capture_input_and_native_window() {
                 "--pairing-file",
             ])
             .arg(&pairing)
-            .stdout(Stdio::null())
+            .stdout(log_file)
             .spawn()
             .unwrap(),
     );

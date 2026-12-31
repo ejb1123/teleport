@@ -1,5 +1,9 @@
 # Teleport release notes
 
+## Unreleased
+
+- Linux hosts: a client whose session the host ends is told why. When the host's session failed (for example the capture or encoder would not start), its clients used to see only "host closed the session ... dropped (code 0)"; the connection now closes with the host's error, which the host also logs as "session ended by the host".
+
 ## 0.12.0
 
 - **Stream settings while connected.** The session toolbar's new sliders button, or **Ctrl+Alt+O** (Control+Option+O on macOS), opens a panel with every stream setting. Audio, mouse, scrolling, keys, pacing and overlays change at once; size, frame rate, bitrate, encoder preset and host display go to the host, and the panel shows whether it applied them; codec, 4:4:4, 10-bit, HDR, decoder, vsync, audio quality and the microphone apply with a quick reconnect. See docs/keyboard-capture.md, "Stream settings panel".

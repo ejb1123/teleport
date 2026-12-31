@@ -73,6 +73,8 @@ mod relay_enroll;
 mod scroll;
 mod security_key;
 #[cfg(target_os = "linux")]
+mod session_close;
+#[cfg(target_os = "linux")]
 mod session_lock;
 mod ssh_agent;
 mod stats;

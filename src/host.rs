@@ -1149,6 +1149,35 @@ impl Member {
         }
         // A relayed session ends when its bridges drop, here.
     }
+
+    /// End the session and tell the client why (the engine stopped or
+    /// failed). A session already closed keeps its first reason.
+    fn end(self, reason: &str) {
+        if let Transport::Direct {
+            session: Some(session),
+            ..
+        } = &self.transport
+        {
+            crate::session_close::close(session, reason);
+        }
+    }
+}
+
+/// However a member is let go, its client learns that the host ended the
+/// session: dropping the last `moq_net::Session` clone would close the
+/// connection as "dropped (code 0)" and tell it nothing. Every deliberate
+/// path closes it first, with its own reason (see [`Member::close`],
+/// [`Member::end`] and [`engine_run`]); this one only names the gap.
+impl Drop for Member {
+    fn drop(&mut self) {
+        if let Transport::Direct {
+            session: Some(session),
+            ..
+        } = &self.transport
+        {
+            crate::session_close::close(session, "the host ended this session");
+        }
+    }
 }
 
 /// A relayed client that has already proven the session keys (see
@@ -1260,6 +1289,34 @@ async fn admit(
     }
 }
 
+/// The sessions one engine holds: its first (until it starts the stream)
+/// and every member after that.
+struct Held {
+    first: Option<Member>,
+    members: Members,
+}
+
+impl Held {
+    /// The engine returned: close what it still holds with `reason`.
+    fn end(&mut self, reason: String) {
+        let sessions = std::mem::take(&mut self.members.sessions);
+        self.members.order.clear();
+        for member in self
+            .first
+            .take()
+            .into_iter()
+            .chain(sessions.into_values().map(|session| session.member))
+        {
+            tracing::info!(session = member.id, name = %member.role.name, reason, "session ended by the host");
+            crate::events::emit(
+                "session_left",
+                serde_json::json!({"session": member.id, "name": member.role.name, "reason": reason}),
+            );
+            member.end(&reason);
+        }
+    }
+}
+
 /// The session engine finished: the capture and the joins receiver go back
 /// to the accept loop.
 struct EngineExit {
@@ -1279,11 +1336,29 @@ async fn engine_run(
 ) -> EngineExit {
     let (sender, mut commands) = tokio::sync::mpsc::unbounded_channel();
     hub.attach(Some(sender));
-    let (result, carry) =
-        match run_session(options, hub, &mut capture, first, &mut joins, &mut commands).await {
-            Ok(carry) => (Ok(()), carry),
-            Err(error) => (Err(error), None),
-        };
+    // The engine's sessions live here, not in `run_session`, so however it
+    // returns (an error included) each client is told why its session ended.
+    let mut held = Held {
+        first: Some(first),
+        members: Members::new(hub.policy.clone(), capture.window_only()),
+    };
+    let (result, carry) = match run_session(
+        options,
+        hub,
+        &mut capture,
+        &mut held,
+        &mut joins,
+        &mut commands,
+    )
+    .await
+    {
+        Ok(carry) => (Ok(()), carry),
+        Err(error) => (Err(error), None),
+    };
+    held.end(match &result {
+        Ok(()) => "the host ended the session".to_owned(),
+        Err(error) => format!("host session failed: {error:#}"),
+    });
     hub.attach(None);
     EngineExit {
         capture,
@@ -2452,17 +2527,26 @@ async fn run_session(
     options: &Options,
     hub: &crate::guests::Hub,
     capture: &mut Capture,
-    first: Member,
+    held: &mut Held,
     joins: &mut tokio::sync::mpsc::Receiver<Member>,
     commands: &mut tokio::sync::mpsc::UnboundedReceiver<crate::guests::Command>,
 ) -> Result<Option<Member>> {
     use crate::guests::Command;
+    // The engine holds every session (`engine_run` closes them, with this
+    // function's error if it fails); `first` joins `members` once its
+    // stream is set up.
+    let Held {
+        first: first_slot,
+        members,
+    } = held;
+    let first = first_slot.as_mut().context("no first session")?;
     // Revoked while it waited for the engine: never started.
-    let mut first = first;
     first.role = match first.current_role() {
         Some(role) => role,
         None => {
-            first.close();
+            if let Some(first) = first_slot.take() {
+                first.close();
+            }
             anyhow::bail!("device access revoked");
         }
     };
@@ -2471,7 +2555,9 @@ async fn run_session(
     }
     // A trusted guest let in because an owner was there: not alone.
     if first.needs_owner {
-        first.close();
+        if let Some(first) = first_slot.take() {
+            first.close();
+        }
         anyhow::bail!("trusted guest, but no owner is connected any more");
     }
     // Admitted: a Linux account sign-in unlocks the session now.
@@ -2620,13 +2706,12 @@ async fn run_session(
         deferred: Default::default(),
     };
     let (departures_sender, mut departures) = tokio::sync::mpsc::unbounded_channel();
-    let mut members = Members::new(hub.policy.clone(), capture.window_only());
     {
         let pointer_order = Arc::new(Mutex::new(PointerOrder::default()));
         // A task of its own, so input keeps arriving while the session loop
         // waits for an encoder to start or stop (see while_starting).
         let tasks = session_tasks(
-            &first,
+            first,
             Some(input),
             &sender,
             &departures_sender,
@@ -2637,7 +2722,7 @@ async fn run_session(
         members.sessions.insert(
             first_id,
             Session {
-                member: first,
+                member: first_slot.take().context("first session missing")?,
                 role: role.clone(),
                 updates,
                 metadata,
@@ -2961,7 +3046,7 @@ async fn run_session(
                 retire(std::mem::take(&mut monitor_streams)),
                 &mut events,
                 capture,
-                &mut members,
+                members,
             )
             .await?;
         }
@@ -2973,7 +3058,7 @@ async fn run_session(
                 // Opening a stream reserved its share before startup. When a
                 // stream or session leaves, return the freed capacity.
                 if let Err(error) =
-                    rebalance_video(&pipeline, rates.target(), &mut monitor_streams, &members)
+                    rebalance_video(&pipeline, rates.target(), &mut monitor_streams, members)
                 {
                     tracing::warn!(%error, "could not restore video bitrate after a stream change");
                 }
@@ -3014,13 +3099,13 @@ async fn run_session(
             // (X11), or in the other portal cursor mode (a new ScreenCast
             // session, so every stream stops first).
             capture.release_all().await;
-            while_starting(retire(pipeline), &mut events, capture, &mut members).await?;
+            while_starting(retire(pipeline), &mut events, capture, members).await?;
             let active: Vec<_> = monitor_streams.keys().copied().collect();
             while_starting(
                 retire(std::mem::take(&mut monitor_streams)),
                 &mut events,
                 capture,
-                &mut members,
+                members,
             )
             .await?;
             if let Some(local) = local {
@@ -3102,7 +3187,7 @@ async fn run_session(
                 ),
                 &mut events,
                 capture,
-                &mut members,
+                members,
             )
             .await?;
             if long_gop {
@@ -3115,7 +3200,7 @@ async fn run_session(
                     index,
                     &monitor_tracks[index],
                     &mut events,
-                    &mut members,
+                    members,
                 )
                 .await
                 {
@@ -3178,7 +3263,7 @@ async fn run_session(
             }
             capture.release_all().await;
             // Stop the dead PipeWire stream before opening the new session.
-            while_starting(retire(pipeline), &mut events, capture, &mut members).await?;
+            while_starting(retire(pipeline), &mut events, capture, members).await?;
             let stopped = std::mem::take(&mut monitor_streams);
             for &index in stopped.keys() {
                 members.to(
@@ -3190,7 +3275,7 @@ async fn run_session(
                     },
                 )?;
             }
-            while_starting(retire(stopped), &mut events, capture, &mut members).await?;
+            while_starting(retire(stopped), &mut events, capture, members).await?;
             // Waking displays hotplug for a few seconds; until they are back the
             // compositor has nothing to share, so keep retrying. Input heartbeats
             // are buffered meanwhile and QUIC keep-alives run on other threads.
@@ -3234,7 +3319,7 @@ async fn run_session(
                 ),
                 &mut events,
                 capture,
-                &mut members,
+                members,
             )
             .await?;
             session_video(&pipeline, options.fps, long_gop);
@@ -3422,13 +3507,13 @@ async fn run_session(
                     // Follow the client's display: stop its stream, resize, restart it.
                     let running = monitor_streams.remove(&index);
                     let was_running = running.is_some();
-                    if let Some(stream) = running { while_starting(retire(stream), &mut events, capture, &mut members).await?; }
+                    if let Some(stream) = running { while_starting(retire(stream), &mut events, capture, members).await?; }
                     if let Err(error) = capture.resize_virtual(index, size).await {
                         tracing::warn!(error = format!("{error:#}"), "virtual monitor resize failed");
                     }
                     members.desktop(&desktop(options, capture, video_start_group)?)?;
                     if was_running {
-                        match monitor_encoder(options, capture, index, &monitor_tracks[index], &mut events, &mut members).await {
+                        match monitor_encoder(options, capture, index, &monitor_tracks[index], &mut events, members).await {
                             Ok(stream) => {
                                 members.to(monitor_viewer, Update::MonitorStream { index, desktop: stream.desktop.clone() })?;
                                 if long_gop { stream.pipeline.set_key_interval(options.fps.saturating_mul(LONG_KEY_INTERVAL_SECONDS)); }
@@ -3566,9 +3651,9 @@ async fn run_session(
                 }).collect();
                 for index in resized {
                     if let Some(old) = monitor_streams.remove(&index) {
-                        while_starting(retire(old), &mut events, capture, &mut members).await?;
+                        while_starting(retire(old), &mut events, capture, members).await?;
                     }
-                    match monitor_encoder(options, capture, index, &monitor_tracks[index], &mut events, &mut members).await {
+                    match monitor_encoder(options, capture, index, &monitor_tracks[index], &mut events, members).await {
                         Ok(stream) => {
                             members.to(monitor_viewer, Update::MonitorStream { index, desktop: stream.desktop.clone() })?;
                             if long_gop { stream.pipeline.set_key_interval(options.fps.saturating_mul(LONG_KEY_INTERVAL_SECONDS)); }
@@ -3580,7 +3665,7 @@ async fn run_session(
                 let failed: Vec<_> = monitor_streams.iter().filter_map(|(&index, stream)| stream.pipeline.error().err().map(|error| (index, error))).collect();
                 for (index, error) in failed {
                     if let Some(stream) = monitor_streams.remove(&index) {
-                        while_starting(retire(stream), &mut events, capture, &mut members).await?;
+                        while_starting(retire(stream), &mut events, capture, members).await?;
                     }
                     members.to(monitor_viewer, Update::MonitorStreamStopped { index, reason: format!("Monitor stream stopped: {error}"), requested: false })?;
                 }
@@ -3647,11 +3732,11 @@ async fn run_session(
                         options.stepped_down = (rates.ladder.level() > 0).then_some(protocol::SteppedDown { width: top.width, fps: top.fps, kbps });
                         (options.width, options.fps) = if rates.ladder.level() == 0 { rates.negotiated } else { (step.width, step.fps) };
                         tracing::info!(width = step.width, fps = step.fps, kbps, level = rates.ladder.level(), "stepped video for available bitrate");
-                        while_starting(retire(pipeline), &mut events, capture, &mut members).await?;
+                        while_starting(retire(pipeline), &mut events, capture, members).await?;
                         video_start_group = video_barrier(&video)?;
                         let info = desktop(options, capture, video_start_group)?;
                         capture.refresh_monitor().await?;
-                        pipeline = while_starting(start_encoder(options, capture.pipeline_source_for_range(options.dynamic_range)?, (info.width, info.height), options.fps, kbps, &video), &mut events, capture, &mut members).await?;
+                        pipeline = while_starting(start_encoder(options, capture.pipeline_source_for_range(options.dynamic_range)?, (info.width, info.height), options.fps, kbps, &video), &mut events, capture, members).await?;
                         session_video(&pipeline, options.fps, long_gop);
                         encoder_metrics = pipeline.encoder_metrics()?;
                         rates.encoded_size = (info.width, info.height);
@@ -3690,7 +3775,7 @@ async fn run_session(
                     Event::MonitorStream { index, enabled } => {
                         monitor_viewer = from;
                         if !enabled {
-                            if let Some(stream) = monitor_streams.remove(&index) { while_starting(retire(stream), &mut events, capture, &mut members).await?; }
+                            if let Some(stream) = monitor_streams.remove(&index) { while_starting(retire(stream), &mut events, capture, members).await?; }
                             capture.release_all().await;
                             members.to(from, Update::MonitorStreamStopped { index, reason: "Monitor stream disabled".into(), requested: true })?;
                             continue;
@@ -3711,7 +3796,7 @@ async fn run_session(
                             continue;
                         }
                         members.video_streams = next_count;
-                        match monitor_encoder(options, capture, index, &monitor_tracks[index], &mut events, &mut members).await {
+                        match monitor_encoder(options, capture, index, &monitor_tracks[index], &mut events, members).await {
                             Ok(stream) => {
                                 members.to(from, Update::MonitorStream { index, desktop: stream.desktop.clone() })?;
                                 if long_gop { stream.pipeline.set_key_interval(options.fps.saturating_mul(LONG_KEY_INTERVAL_SECONDS)); }
@@ -3724,7 +3809,7 @@ async fn run_session(
                         if monitor_streams.contains_key(&index)
                             && let Err(error) = capture.monitor_motion(index, x, y).await {
                             if let Some(stream) = monitor_streams.remove(&index) {
-                                while_starting(retire(stream), &mut events, capture, &mut members).await?;
+                                while_starting(retire(stream), &mut events, capture, members).await?;
                             }
                             members.to(monitor_viewer, Update::MonitorStreamStopped { index, reason: format!("Monitor input unavailable: {error}"), requested: false })?;
                         }
@@ -3979,17 +4064,17 @@ async fn run_session(
                             members.desktop(&info)?;
                             continue;
                         }
-                        while_starting(retire(pipeline), &mut events, capture, &mut members).await?;
+                        while_starting(retire(pipeline), &mut events, capture, members).await?;
                         video_start_group = video_barrier(&video)?;
                         info.video_start_group = video_start_group;
                         capture.refresh_monitor().await?;
-                        pipeline = while_starting(start_encoder(options, capture.pipeline_source_for_range(options.dynamic_range)?, (info.width, info.height), fps, members.limit(bitrate), &video), &mut events, capture, &mut members).await?;
+                        pipeline = while_starting(start_encoder(options, capture.pipeline_source_for_range(options.dynamic_range)?, (info.width, info.height), fps, members.limit(bitrate), &video), &mut events, capture, members).await?;
                         session_video(&pipeline, fps, long_gop);
                         *options = requested;
                         let active: Vec<_> = monitor_streams.keys().copied().collect();
-                        while_starting(retire(std::mem::take(&mut monitor_streams)), &mut events, capture, &mut members).await?;
+                        while_starting(retire(std::mem::take(&mut monitor_streams)), &mut events, capture, members).await?;
                         for index in active {
-                            match monitor_encoder(options, capture, index, &monitor_tracks[index], &mut events, &mut members).await {
+                            match monitor_encoder(options, capture, index, &monitor_tracks[index], &mut events, members).await {
                                 Ok(stream) => {
                                     members.to(monitor_viewer, Update::MonitorStream { index, desktop: stream.desktop.clone() })?;
                                     if long_gop { stream.pipeline.set_key_interval(options.fps.saturating_mul(LONG_KEY_INTERVAL_SECONDS)); }
@@ -4021,16 +4106,16 @@ async fn run_session(
                         let previous = options.encoder_preset;
                         options.encoder_preset = encoder_preset;
                         tracing::info!(from = previous.label(), to = encoder_preset.label(), "client changed the encoder preset");
-                        while_starting(retire(pipeline), &mut events, capture, &mut members).await?;
+                        while_starting(retire(pipeline), &mut events, capture, members).await?;
                         video_start_group = video_barrier(&video)?;
                         let info = desktop(options, capture, video_start_group)?;
                         capture.refresh_monitor().await?;
-                        pipeline = while_starting(start_encoder(options, capture.pipeline_source_for_range(options.dynamic_range)?, (info.width, info.height), options.fps, kbps, &video), &mut events, capture, &mut members).await?;
+                        pipeline = while_starting(start_encoder(options, capture.pipeline_source_for_range(options.dynamic_range)?, (info.width, info.height), options.fps, kbps, &video), &mut events, capture, members).await?;
                         session_video(&pipeline, options.fps, long_gop);
                         let active: Vec<_> = monitor_streams.keys().copied().collect();
-                        while_starting(retire(std::mem::take(&mut monitor_streams)), &mut events, capture, &mut members).await?;
+                        while_starting(retire(std::mem::take(&mut monitor_streams)), &mut events, capture, members).await?;
                         for index in active {
-                            match monitor_encoder(options, capture, index, &monitor_tracks[index], &mut events, &mut members).await {
+                            match monitor_encoder(options, capture, index, &monitor_tracks[index], &mut events, members).await {
                                 Ok(stream) => {
                                     members.to(monitor_viewer, Update::MonitorStream { index, desktop: stream.desktop.clone() })?;
                                     if long_gop { stream.pipeline.set_key_interval(options.fps.saturating_mul(LONG_KEY_INTERVAL_SECONDS)); }
@@ -4053,7 +4138,7 @@ async fn run_session(
                         last_switch = Instant::now();
                         capture.release_all().await;
                         // Stop the old source before opening another PipeWire node.
-                        while_starting(retire(pipeline), &mut events, capture, &mut members).await?;
+                        while_starting(retire(pipeline), &mut events, capture, members).await?;
                         video_start_group = video_barrier(&video)?;
                         capture.select_monitor(index).await?;
                         rates.restore(options);
@@ -4063,7 +4148,7 @@ async fn run_session(
                             (options.width, options.fps, options.bitrate) = (choice.width, choice.fps, choice.bitrate);
                         }
                         let info = desktop(options, capture, video_start_group)?;
-                        pipeline = while_starting(start_encoder(options, capture.pipeline_source_for_range(options.dynamic_range)?, (info.width, info.height), options.fps, members.limit(options.bitrate), &video), &mut events, capture, &mut members).await?;
+                        pipeline = while_starting(start_encoder(options, capture.pipeline_source_for_range(options.dynamic_range)?, (info.width, info.height), options.fps, members.limit(options.bitrate), &video), &mut events, capture, members).await?;
                         session_video(&pipeline, options.fps, long_gop);
                         rates = Rates::new(options, &info);
                         encoder_metrics = pipeline.encoder_metrics()?;
@@ -5133,6 +5218,70 @@ async fn ordered_group(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A connected direct member (with its client endpoint and session),
+    /// as `serve` admits one.
+    async fn connected_member(
+        id: crate::guests::SessionId,
+    ) -> (
+        Member,
+        moq_native::Server,
+        moq_native::Client,
+        moq_net::Session,
+    ) {
+        let (server, request, client) = crate::session_close::loopback().await.unwrap();
+        let mut member = Member::direct(
+            id,
+            crate::p2p::Incoming::Listener(request),
+            None,
+            crate::access::SessionRole::owner("Trusted device", None),
+            "direct",
+            [0; 32],
+        );
+        member.connect().await.unwrap();
+        let (endpoint, session) = client.await.unwrap().unwrap();
+        (member, server, endpoint, session)
+    }
+
+    /// The CI failure: the engine failed while it held a session that had
+    /// just connected (its client saw "desktop" announced), and dropping it
+    /// told the client only "dropped (code 0)". The engine now borrows its
+    /// sessions from `engine_run`, which ends each one with the error; a
+    /// connection queued for the engine is not the engine's and stays open
+    /// for the next one.
+    #[tokio::test]
+    async fn a_failing_engine_ends_its_sessions_with_the_error() {
+        let (first, _server, _client, _session) = connected_member(1).await;
+        let (queued, _server2, _client2, _session2) = connected_member(2).await;
+        let (joins, mut receiver) = tokio::sync::mpsc::channel(1);
+        joins.send(queued).await.ok().unwrap();
+        let mut held = Held {
+            first: Some(first),
+            members: Members::new(crate::guests::Policy::default(), false),
+        };
+        let error = anyhow::anyhow!("capture unavailable").context("encoder start failed");
+        held.end(format!("host session failed: {error:#}"));
+        assert!(held.first.is_none());
+        assert_eq!(
+            crate::session_close::take_closed(),
+            ["host session failed: encoder start failed: capture unavailable"]
+        );
+        let queued = receiver.try_recv().unwrap();
+        assert_eq!(queued.id, 2);
+        assert!(crate::session_close::take_closed().is_empty());
+    }
+
+    /// No path drops a connected member silently: one let go without a
+    /// deliberate close still tells its client the host ended it.
+    #[tokio::test]
+    async fn a_member_dropped_anywhere_is_closed_with_a_reason() {
+        let (member, _server, _client, _session) = connected_member(1).await;
+        drop(member);
+        assert_eq!(
+            crate::session_close::take_closed(),
+            ["the host ended this session"]
+        );
+    }
 
     #[test]
     fn cap_accounts_for_each_screen_and_viewer() -> Result<()> {
