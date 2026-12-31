@@ -4004,6 +4004,46 @@ async fn run_session(
                         last_feedback = Instant::now();
                         members.desktop(&info)?;
                     }
+                    Event::ConfigureEncoder { encoder_preset } => {
+                        // The in-session Stream settings panel: the same
+                        // capture, size, rate and bitrate with another
+                        // preset, so only the encoders restart.
+                        if encoder_preset == options.encoder_preset {
+                            members.desktop(&desktop(options, capture, video_start_group)?)?;
+                            continue;
+                        }
+                        if last_configure.elapsed() < CONFIGURE_INTERVAL {
+                            members.to(from, Update::Notice { text: "Video settings changed too quickly; try again".into() })?;
+                            continue;
+                        }
+                        last_configure = Instant::now();
+                        let kbps = pipeline.video_bitrate()?;
+                        let previous = options.encoder_preset;
+                        options.encoder_preset = encoder_preset;
+                        tracing::info!(from = previous.label(), to = encoder_preset.label(), "client changed the encoder preset");
+                        while_starting(retire(pipeline), &mut events, capture, &mut members).await?;
+                        video_start_group = video_barrier(&video)?;
+                        let info = desktop(options, capture, video_start_group)?;
+                        capture.refresh_monitor().await?;
+                        pipeline = while_starting(start_encoder(options, capture.pipeline_source_for_range(options.dynamic_range)?, (info.width, info.height), options.fps, kbps, &video), &mut events, capture, &mut members).await?;
+                        session_video(&pipeline, options.fps, long_gop);
+                        let active: Vec<_> = monitor_streams.keys().copied().collect();
+                        while_starting(retire(std::mem::take(&mut monitor_streams)), &mut events, capture, &mut members).await?;
+                        for index in active {
+                            match monitor_encoder(options, capture, index, &monitor_tracks[index], &mut events, &mut members).await {
+                                Ok(stream) => {
+                                    members.to(monitor_viewer, Update::MonitorStream { index, desktop: stream.desktop.clone() })?;
+                                    if long_gop { stream.pipeline.set_key_interval(options.fps.saturating_mul(LONG_KEY_INTERVAL_SECONDS)); }
+                                    monitor_streams.insert(index, stream);
+                                }
+                                Err(error) => members.to(monitor_viewer, Update::MonitorStreamStopped { index, reason: format!("Monitor reconfiguration failed: {error}"), requested: false })?,
+                            }
+                        }
+                        encoder_metrics = pipeline.encoder_metrics()?;
+                        rates.encoded_size = (info.width, info.height);
+                        (rates.encoded_bytes, rates.key_bytes) = (0, 0);
+                        members.desktop(&info)?;
+                    }
                     Event::SelectMonitor { index } => {
                         if index >= capture.monitors.len() || last_switch.elapsed() < Duration::from_millis(500) {
                             let desktop = members.customize(from, &desktop(options, capture, video_start_group)?);
@@ -4406,6 +4446,7 @@ fn desktop_for_monitor(
         extra_mouse_buttons: !capture.window_only(),
         smooth_scroll: capture.smooth_scroll(),
         encoder_presets: true,
+        live_encoder_preset: true,
         encoder_preset: options.encoder_preset,
         // `TELEPORT_NETWORK_FEEDBACK=0`: the RTT-only controller, no step-down
         // (for comparisons).
@@ -4680,6 +4721,7 @@ async fn while_starting<T: Send + 'static>(
                     | Event::MonitorMotion { .. }
                     | Event::ClientFeatures { .. }
                     | Event::ConfigureVideo { .. }
+                    | Event::ConfigureEncoder { .. }
                     | Event::ClientDisplay(_)
                     | Event::SelectCodec { .. }
                     | Event::SelectMonitor { .. }

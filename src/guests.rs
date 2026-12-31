@@ -113,6 +113,7 @@ pub fn need(event: &Event) -> Need {
         | Event::GamepadMotion { .. } => Need::Gamepad,
         Event::Clipboard { .. } | Event::ClipboardRequest => Need::Clipboard,
         Event::ConfigureVideo { .. }
+        | Event::ConfigureEncoder { .. }
         | Event::SelectMonitor { .. }
         | Event::SelectCodec { .. }
         | Event::ClientDisplay(_)

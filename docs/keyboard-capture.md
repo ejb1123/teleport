@@ -11,7 +11,8 @@ Capture is off by default and is not persisted across reconnects.
   ([wake and unattended start](wake-and-unattended.md)).
   **Ctrl+Alt+S** saves snapshots (BMP, in Downloads): the window as drawn
   and the next decoded video frame unscaled, for reporting rendering
-  artefacts ([UX audit](ux-audit.md)).
+  artefacts ([UX audit](ux-audit.md)). **Ctrl+Alt+O** opens and closes the
+  [Stream settings panel](#stream-settings-panel).
 - While bound, ordinary keys including Alt+Tab, Super and F8 are forwarded
   when the local OS delivers them. Use the **Stats** button for local statistics.
 - Keyboard capture follows focus between the session's monitor windows; it
@@ -88,3 +89,27 @@ on capture for unattended work.
 On X11 hosts the client draws the remote pointer locally (no video latency)
 and hides it when the host cursor is hidden, as games often do. Mouse lock
 still hides it. See [local cursor](cursor.md).
+
+## Stream settings panel
+
+**Ctrl+Alt+O** (Control+Option+O on macOS), or the toolbar's sliders button,
+opens the Stream settings panel over the video, in the place of the F8
+statistics. It works with and without keyboard capture. While it is open,
+the arrow keys, Enter, Space and Esc stay on this computer (any key held on
+the host is released when it opens): ↑/↓ choose a row, ←/→ (or Enter, Space)
+change it, Esc closes. A click changes the clicked row; a right-click goes
+back a step.
+
+| Rows | Applied |
+| --- | --- |
+| Desktop audio, microphone mute, frame pacing, relative mouse, scroll direction, device and speed, gamepad type, swap Ctrl/Cmd, keep local, clipboard, statistics, warnings, 1:1 pixels | at once, on this computer |
+| ⇄ Stream width, frame rate, bitrate | sent to the host (`ClientDisplay`, or `ConfigureVideo` to older hosts); the row shows the stream the host chose |
+| ⇄ Encoder preset | sent to hosts that can restart their encoder with it (`ConfigureEncoder`); older hosts: *not applied*, used from the next connection |
+| ⇄ Host display | `SelectMonitor`, as the toolbar's display button |
+| ↻ Codec, 4:4:4, 10-bit, dynamic range, decoder, vertical sync, audio quality, speakers, microphone | staged; **Apply and reconnect** reconnects with them |
+
+A row the host or this computer cannot change says why (for example a host
+with fixed video, HDR on a non-Mac client). Changes hold for later
+reconnects of the same client window; the launcher's saved desktop settings
+stay as they were. A client sharing its SSH agent (`--forward-ssh-agent`)
+ends instead of reconnecting, as with the toolbar's Reconnect.

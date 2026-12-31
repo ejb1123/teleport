@@ -16,6 +16,7 @@ pub(super) enum Control {
     ActualSize,
     Audio,
     Stats,
+    Settings,
     Keyboard,
     Mouse,
     Gamepad,
@@ -29,11 +30,12 @@ pub(super) enum Control {
 }
 use Control::*;
 
-const BUTTONS: [(Control, i32, u32); 14] = [
+const BUTTONS: [(Control, i32, u32); 15] = [
     (Monitor, 202, 92),
     (ActualSize, 155, 38),
-    (Audio, 296, 32),
-    (Stats, 328, 32),
+    (Audio, 296, 22),
+    (Stats, 318, 22),
+    (Settings, 340, 21),
     (Keyboard, 362, 24),
     (Mouse, 386, 24),
     (Gamepad, 410, 24),
@@ -62,9 +64,9 @@ fn buttons(width: u32, can_forward: bool) -> impl Iterator<Item = (Control, Rect
                 let left = edge(index) + if index == 0 { 0 } else { 20 };
                 let right = edge(index + 1) + 20;
                 (8 + left as i32, right - left)
-            } else if !can_forward && (4..10).contains(&index) {
+            } else if !can_forward && (5..11).contains(&index) {
                 // Reclaim the controller slot for the six middle controls.
-                (362 + (index as i32 - 4) * 28, 28)
+                (362 + (index as i32 - 5) * 28, 28)
             } else {
                 (x, w)
             };
@@ -87,6 +89,8 @@ pub(super) struct State {
     pub audio: bool,
     pub muted: bool,
     pub stats: bool,
+    /// The Stream settings panel is open.
+    pub settings: bool,
     pub keyboard: bool,
     pub mouse_locked: bool,
     pub can_lock: bool,
@@ -106,6 +110,8 @@ impl State {
             Audio if self.muted => "Unmute audio",
             Audio => "Mute audio",
             Stats => "Cycle streaming statistics (F8)",
+            Settings if self.settings => super::shortcut!("Close stream settings", "O"),
+            Settings => super::shortcut!("Stream settings: change the running session", "O"),
             Gamepad => return None, // Dynamic controller name and status.
             Mouse if !self.can_lock => "Host does not support mouse lock",
             Mouse if self.mouse_locked => super::shortcut!("Release mouse", "M"),
@@ -200,6 +206,7 @@ impl State {
                 Gamepad => self.gamepad,
                 Displays => self.displays,
                 Stats => self.stats,
+                Settings => self.settings,
                 Fullscreen => self.fullscreen,
                 _ => false,
             };
@@ -294,6 +301,19 @@ fn icon(
             }
         }
         Stats => line(&[(0, 8), (4, 8), (6, 1), (10, 15), (12, 8), (16, 8)])?,
+        // Three sliders.
+        Settings => {
+            for (y, knob) in [(3, 5), (8, 11), (13, 7)] {
+                line(&[(1, y), (15, y)])?;
+                line(&[
+                    (knob - 1, y - 2),
+                    (knob + 1, y - 2),
+                    (knob + 1, y + 2),
+                    (knob - 1, y + 2),
+                    (knob - 1, y - 2),
+                ])?;
+            }
+        }
         Gamepad => {
             line(&[
                 (0, 12),
