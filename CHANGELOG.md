@@ -1,5 +1,9 @@
 # Teleport release notes
 
+## Unreleased
+
+- macOS app: the libav (H.264/H.265 software decoding), WebRTC and curl GStreamer plugins load again. The app bundled one `libiconv.2.dylib` where it needed two different libraries of that name, so plugins that use libidn2 failed with `Symbol not found: _libiconv`; each library now gets its own copy. The soup plugins no longer open libsoup from `/nix/store` (which, on Macs with Nix, loaded a second GLib: `Class GNotificationCenterDelegate is implemented in both`), and the app ignores `GST_PLUGIN_PATH` and `GIO_EXTRA_MODULES`. `tools/macos-app.sh` now fails if any bundled library refers to `/nix/store` or imports a symbol its bundled dependency does not export.
+
 ## 0.12.0
 
 - **Stream settings while connected.** The session toolbar's new sliders button, or **Ctrl+Alt+O** (Control+Option+O on macOS), opens a panel with every stream setting. Audio, mouse, scrolling, keys, pacing and overlays change at once; size, frame rate, bitrate, encoder preset and host display go to the host, and the panel shows whether it applied them; codec, 4:4:4, 10-bit, HDR, decoder, vsync, audio quality and the microphone apply with a quick reconnect. See docs/keyboard-capture.md, "Stream settings panel".

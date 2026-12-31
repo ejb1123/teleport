@@ -457,10 +457,21 @@ directory (default `dist/`). The script:
    libfido2 and every `/nix/store` dylib they load (recursively, by
    `otool -L`) into `Contents/MacOS`, `Contents/PlugIns` (no subdirectory: `codesign`
    takes any directory there for a bundle) and `Contents/Frameworks`, rewrites their install names and rpaths to
-   `@rpath`/`@loader_path`/`@executable_path` and fails if any `/nix/store`
-   reference remains. The binary finds its plugins, font and libfido2 from
-   its own location (`app_bundle_environment` in `src/main.rs`), so the
-   executable is the Mach-O binary itself, not a wrapper script;
+   `@rpath`/`@loader_path`/`@executable_path`. Two different store libraries
+   with the same file name (nixpkgs' Darwin `libiconv.2.dylib` and GNU
+   libiconv's, for example) each get a copy, the later one renamed
+   `NAME-HASH.N.dylib`, and each dependent loads the one it was linked
+   against. Libraries opened by a `/nix/store` path compiled in as a string
+   (the soup plugins' libsoup, libffi's trampolines) are bundled too and
+   the string is pointed at `@rpath`. The binary finds its plugins, font and libfido2 from
+   its own location (`app_bundle_environment` in `src/main.rs`, which also
+   ignores `GST_PLUGIN_PATH` and `GIO_EXTRA_MODULES`), so the
+   executable is the Mach-O binary itself, not a wrapper script. The build
+   then checks every Mach-O file in the bundle and fails if a load command,
+   install name, rpath or library path string still names `/nix/store`, a
+   bundled dependency is missing, or a symbol imported from a bundled
+   library is not exported by it (`dyld_info -imports` against
+   `dyld_info -exports`);
 2. writes `Info.plist` from `packaging/Info.plist` (version from
    `Cargo.toml`, build number from the commit count, `LSMinimumSystemVersion`
    from the binary), `Teleport.icns` from `packaging/icons` and the UI font;
@@ -474,10 +485,10 @@ directory (default `dist/`). The script:
    zip, `stapler staple` and `spctl --assess`; then the zip, and with `--dmg`
    a signed, notarised and stapled disk image.
 
-The script is checked with `shellcheck` but **has not run on a Mac**: no
-macOS machine was available. Expect to fix details on the first run
-(install-name collisions between dylibs of the same name from different
-store paths, plugins that need extra entitlements).
+The script has run on an Apple silicon Mac (ad-hoc signed, with Nix
+installed, and the result run with a cleared environment: no plugin fails
+to load and nothing is loaded from `/nix/store`). That run did not cover an
+Intel build or Developer ID signing and notarisation.
 
 `nix build` alone still produces `result/Applications/Teleport.app`, a
 **Nix-dependent launcher** (a wrapper script around the store binary) for
