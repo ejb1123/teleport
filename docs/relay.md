@@ -18,7 +18,8 @@ across restarts. Start the relay and note the printed certificate fingerprint.
 
 ```sh
 teleport relay --listen 0.0.0.0:4444 --identity-dir ~/.local/state/teleport/relay
-# prints: RELAY FINGERPRINT <64 hex digits>
+# prints: RELAY ADDRESS <the address it bound>
+#         RELAY FINGERPRINT <64 hex digits>
 ```
 
 `--identity-dir` keeps the relay's certificate across restarts so the pinned

@@ -60,13 +60,23 @@ pub async fn loopback() -> anyhow::Result<(
         .with_publisher(moq_net::Origin::random().produce())
         .with_subscriber(moq_net::Origin::random().produce());
     // The client endpoint goes with its session: dropping it closes it.
+    let (failed, dial_failed) = tokio::sync::oneshot::channel();
     let connecting = tokio::spawn(async move {
-        let session = client.connect(url).await?;
-        Ok((client, session))
+        match client.connect(url).await {
+            Ok(session) => Ok((client, session)),
+            Err(error) => {
+                // Nothing will reach the server: end the wait below.
+                let error = anyhow::Error::from(error);
+                let _ = failed.send(format!("{error:#}"));
+                Err(error)
+            }
+        }
     });
-    let request = tokio::time::timeout(std::time::Duration::from_secs(10), server.accept())
-        .await
-        .context("no connection within 10 s")?
-        .context("server closed")?;
+    // The dial finishes only after the server answers its request, so
+    // before the accept it can only fail.
+    let request = tokio::select! {
+        request = server.accept() => request.context("server closed")?,
+        Ok(error) = dial_failed => anyhow::bail!("the loopback client could not connect: {error}"),
+    };
     Ok((server, request, connecting))
 }
