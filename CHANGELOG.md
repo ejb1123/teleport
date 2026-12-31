@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **The launcher connects to several desktops at once.** Each saved desktop has its own session: connect another while one is open, and each row shows **Connecting** or **In use** with its own **Disconnect**. Connecting a desktop that already has a session starts nothing. Closing the launcher still ends only one-session sign-ins.
+- **Edit and delete saved desktops.** The launcher's **•••** menu on a desktop row has **Edit** (rename, change the address) and **Delete**. Delete asks for confirmation and also removes the sign-in and relay key files that were saved for that desktop only. A changed address keeps the approved host identity: a different computer answering there is refused, not trusted.
+- **Stream settings per desktop.** Each saved desktop keeps its own Stream settings (resolution, frame rate, bitrate, codec, input, audio and the rest), stored as `stream` in its `profiles.json` entry, and connecting uses the selected desktop's settings. Desktops without their own use the defaults; **Use defaults** in the panel returns to them. Existing `profiles.json` files load unchanged.
 - **macOS: a host service (new; its installer and password dialog are untested).** `sudo teleport daemon install` sets up a launchd daemon and a session agent that run the Mac host for members of the `teleport` group; `teleport host-admin service` and `config` start, stop and configure it after macOS's administrator dialog. The Mac host itself is still the preview host. See docs/system-service.md, "On macOS".
 
 ## 0.11.0

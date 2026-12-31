@@ -649,6 +649,7 @@ mod tests {
             name: String::new(),
             relay: None,
             wake: None,
+            stream: None,
         };
         assert!(Target::saved(&profile).is_err());
         profile.fingerprint = Some(credential.fingerprint);
