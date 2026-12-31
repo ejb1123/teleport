@@ -972,9 +972,27 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
             .env("SDL_RENDER_DRIVER", "opengl")
             .env("TELEPORT_THEME", "dark")
             .env("SDL_OPENGL_LIBRARY", "/nonexistent/libGL.so")
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
+    // Each "desktop connected" line the client prints (the launcher reads
+    // the same lines): a reconnect is observed, not waited for.
+    let (connected_sender, connected) = std::sync::mpsc::channel();
+    let output = client.0.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(output)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if line.contains("desktop connected") {
+                let _ = connected_sender.send(());
+            }
+        }
+    });
+    connected
+        .recv_timeout(Duration::from_secs(30))
+        .expect("first session never connected");
     let first = desktop_window(
         &connection,
         root,
@@ -1203,30 +1221,31 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
         .check()
         .unwrap();
     click(&connection, root, first, 868, 40);
-    // SDL may reuse the same X resource ID after rebuilding its video context.
-    // Observe actual destruction, then wait for a newly connected desktop title.
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if let Some(x11rb::protocol::Event::DestroyNotify(event)) =
-            connection.poll_for_event().unwrap()
-            && event.window == first
-        {
-            break;
+    // Reconnecting keeps the session window: the connection card shows in
+    // it and the new session takes it over.
+    connected
+        .recv_timeout(Duration::from_secs(30))
+        .expect("reconnect never connected again");
+    connection.flush().unwrap();
+    while let Some(event) = connection.poll_for_event().unwrap() {
+        if let x11rb::protocol::Event::DestroyNotify(event) = event {
+            assert_ne!(
+                event.window, first,
+                "reconnect destroyed the session window"
+            );
         }
-        assert!(
-            Instant::now() < deadline,
-            "reconnect did not destroy the old session window"
-        );
-        std::thread::sleep(Duration::from_millis(20));
     }
-    let second = desktop_window(
-        &connection,
-        root,
-        &mut client,
-        "Teleport - Remote Desktop",
-        None,
+    assert_eq!(
+        desktop_window(
+            &connection,
+            root,
+            &mut client,
+            "Teleport - Remote Desktop",
+            None,
+        ),
+        first
     );
-    click(&connection, root, second, 900, 40);
+    click(&connection, root, first, 900, 40);
     wait_exit(&mut client);
 
     let mut launcher = Process(

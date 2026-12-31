@@ -329,6 +329,9 @@ impl App for Desktop {
         if let Err(err) = app.poll() {
             app.status = err.to_string();
         }
+        if std::mem::take(&mut app.raise) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
         app.draw(ui);
         // Before connecting: the selected desktop's own settings.
         app.sync_stream_settings();

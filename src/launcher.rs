@@ -555,6 +555,8 @@ struct Launcher {
     power: Option<std::sync::mpsc::Receiver<String>>,
     sleep_armed: Option<(String, std::time::Instant)>,
     focus: bool,
+    /// Bring the window to the front (a session asked to sign in again).
+    raise: bool,
     last_size: [f32; 2],
     #[cfg(target_os = "linux")]
     host: view::host::HostSettings,
@@ -616,6 +618,7 @@ impl Launcher {
             power: None,
             sleep_armed: None,
             focus: false,
+            raise: false,
             last_size: [0.0; 2],
             #[cfg(target_os = "linux")]
             host: view::host::HostSettings::new(),
@@ -773,6 +776,20 @@ impl Launcher {
         }
         for end in ended {
             self.forget_agent_consent(&end.address);
+            if end.sign_in {
+                // The session window's Sign in: this desktop's sign-in, in
+                // front.
+                self.selected = self
+                    .profiles
+                    .iter()
+                    .find(|p| p.address == end.address)
+                    .cloned();
+                self.page = Page::Auth;
+                self.focus = true;
+                self.raise = true;
+                self.status = format!("Sign in to {} again.", end.label);
+                continue;
+            }
             let message = if end.success {
                 "Disconnected. Your desktop is saved for next time."
             } else {
@@ -962,6 +979,13 @@ impl Launcher {
                             .ephemeral
                             .as_ref()
                             .is_some_and(|directory| credential.starts_with(directory.path()));
+                        // The session window's Sign in comes back here
+                        // (`client::SIGN_IN_EXIT`) instead of opening
+                        // another launcher.
+                        command.env("TELEPORT_LAUNCHER_SESSION", "1");
+                        if single_use {
+                            command.arg("--single-use");
+                        }
                         if self.agent_consent.enabled_for(&profile.address) {
                             command.arg("--forward-ssh-agent");
                         } else if !single_use {
