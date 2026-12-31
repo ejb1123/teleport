@@ -7,10 +7,12 @@
 # the bundle in /opt/teleport, `teleport` on PATH, and the system setup that
 # nix/module.nix does on NixOS (systemd user unit, uinput/uhid udev rules and
 # module loading, UDP buffer sysctl, the portal's dev.teleport.Host entry,
-# the unattended-start lock unit, the system-login PAM helper and policy),
+# the unattended-start lock unit, the system-login PAM helper and policy,
+# the always-on host service with its account, group and polkit actions),
 # examples for what needs root (SDDM automatic login), and the documentation
-# in /usr/share/doc/teleport. Installing enables nothing: users opt in per
-# account (docs/distribution.md, docs/wake-and-unattended.md).
+# in /usr/share/doc/teleport. Installing enables the daemon; the host runs
+# for members of the `teleport` group, whom an administrator adds
+# (docs/system-service.md, docs/distribution.md).
 let
   system = ../packaging/linux/system;
   examples = ../packaging/linux/examples;
@@ -67,6 +69,9 @@ let
       # 2026-10-17: fixed so the package does not depend on the build time.
       mtime = "2026-10-17T00:00:00Z";
       overrides = {
+        # The daemon asks polkit before a local user changes anything.
+        deb.depends = [ "polkitd | policykit-1" ];
+        rpm.depends = [ "polkit" ];
         deb.recommends = [
           "libgl1"
           "libegl1"
@@ -147,6 +152,32 @@ let
             src = "${system}/90-teleport.conf";
             dst = "/usr/lib/sysctl.d/90-teleport.conf";
           }
+          # The always-on host service (docs/system-service.md): the daemon,
+          # the session agent, their account and group, and the polkit
+          # actions the daemon asks about.
+          {
+            src = "${system}/teleportd.service";
+            dst = "/usr/lib/systemd/system/teleportd.service";
+          }
+          {
+            src = "${system}/teleport-agent.service";
+            dst = "/usr/lib/systemd/user/teleport-agent.service";
+          }
+          {
+            src = "${system}/teleport-sysusers.conf";
+            dst = "/usr/lib/sysusers.d/teleport.conf";
+          }
+          {
+            src = "${../packaging/polkit/dev.teleport.policy}";
+            dst = "/usr/share/polkit-1/actions/dev.teleport.policy";
+          }
+          # The system's host settings and who may run the host: the
+          # administrator's file, kept on upgrade.
+          {
+            src = "${system}/host.json";
+            dst = "/etc/teleport/host.json";
+            type = "config|noreplace";
+          }
           # Unattended start (`unattended.enable`): the lock after an
           # automatic login, enabled per user like teleport-desktop.service.
           {
@@ -184,7 +215,10 @@ let
           file_info.mode = 493;
         }
       ];
-      scripts.postinstall = "${system}/postinstall.sh";
+      scripts = {
+        postinstall = "${system}/postinstall.sh";
+        preremove = "${system}/preremove.sh";
+      };
     }
   );
 in

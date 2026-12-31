@@ -176,3 +176,69 @@ fn daemon_directs_the_session_host_and_layers_its_settings() {
     until("the host started again", || admin(&["status"]).is_ok());
     assert_eq!(admin(&["status"]).unwrap()["listen"], address);
 }
+
+/// A computer whose daemon has no session agent, while a user still runs a
+/// session host of their own (the user unit of installs older than the
+/// daemon): host requests keep reaching that host.
+#[test]
+#[ignore = "requires GStreamer runtime plugins"]
+fn own_session_host_stays_manageable_beside_an_idle_daemon() {
+    let binary = std::env::var_os("TELEPORT_TEST_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_teleport").into());
+    let binary = std::fs::canonicalize(binary).unwrap();
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let run = home.path().join("run");
+    let identity = home.path().join(".local/state/teleport/host");
+    let reservation = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = reservation.local_addr().unwrap().to_string();
+    drop(reservation);
+    let _daemon = Process(
+        Command::new(&binary)
+            .args(["daemon", "--private", "--runtime-dir"])
+            .arg(&run)
+            .arg("--state-dir")
+            .arg(home.path().join("state"))
+            .arg("--config")
+            .arg(home.path().join("host.json"))
+            .spawn()
+            .unwrap(),
+    );
+    until("the daemon's socket", || run.join("admin.sock").exists());
+    let admin = |arguments: &[&str]| {
+        let output = Command::new(&binary)
+            .arg("host-admin")
+            .args(arguments)
+            .env("TELEPORT_DAEMON_DIR", &run)
+            .env("HOME", home.path())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        output
+            .status
+            .success()
+            .then(|| serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap())
+            .ok_or_else(|| String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+    assert!(
+        admin(&["status"])
+            .unwrap_err()
+            .contains("nobody is logged in")
+    );
+    let _host = Process(
+        Command::new(&binary)
+            .args(["host", "--listen", &address])
+            .args(["--source", "test", "--encoder", "software"])
+            .args(["--width", "320", "--fps", "30", "--identity-dir"])
+            .arg(&identity)
+            .env("HOME", home.path())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    until("the user's own host", || admin(&["status"]).is_ok());
+    assert_eq!(admin(&["status"]).unwrap()["listen"], address);
+    // The daemon's own requests still reach the daemon.
+    let state = admin(&["service", "status"]).unwrap();
+    assert!(state["user"].is_null());
+    assert_eq!(state["host_running"], false);
+}

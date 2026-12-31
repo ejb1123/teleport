@@ -1,0 +1,40 @@
+# Teleport's always-on host service (docs/system-service.md): the .deb, .rpm
+# and Arch counterpart of the NixOS module's `teleportd`. It owns the host's
+# settings (/etc/teleport/host.json, local changes in /var/lib/teleport) and
+# asks polkit before a local user changes anything. The host itself runs in
+# the desktop session of a member of the `teleport` group, started by
+# teleport-agent.service there. Enabled by installing the package.
+[Unit]
+Description=Teleport host daemon (admin access, settings, host control)
+Documentation=file:///usr/share/doc/teleport/system-service.md
+After=dbus.service polkit.service
+
+[Service]
+ExecStart=/usr/bin/teleport daemon
+User=teleport
+Group=teleport
+RuntimeDirectory=teleport
+RuntimeDirectoryMode=0755
+StateDirectory=teleport
+StateDirectoryMode=0700
+Restart=always
+RestartSec=2
+# It needs its two sockets, its state and the system bus, no more.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+PrivateNetwork=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

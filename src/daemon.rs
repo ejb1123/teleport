@@ -313,8 +313,10 @@ fn validate(key: &str, value: &Value) -> Result<()> {
 #[derive(Deserialize, Default, Clone)]
 #[serde(default, deny_unknown_fields)]
 struct SystemConfig {
-    /// Users whose desktop session may run the host.
+    /// Users whose desktop session may run the host, by name.
     users: Vec<String>,
+    /// The same, by group: members of any of these groups.
+    groups: Vec<String>,
     /// Whether settings may be changed locally (with authorization).
     local_overrides: Option<bool>,
     settings: BTreeMap<String, Value>,
@@ -539,6 +541,76 @@ fn username(uid: u32) -> Option<String> {
     )
 }
 
+/// Whether `user` (with primary group of `uid`) is a member of one of
+/// `groups`, by name. Unknown group names match nobody.
+fn in_groups(user: &str, uid: u32, groups: &[String]) -> bool {
+    if groups.is_empty() {
+        return false;
+    }
+    let Ok(name) = std::ffi::CString::new(user) else {
+        return false;
+    };
+    let mut buffer = vec![0u8; 16384];
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result = std::ptr::null_mut();
+    // getpwuid_r fills `entry` with pointers into `buffer`, both alive here.
+    let status = unsafe {
+        libc::getpwuid_r(
+            uid,
+            &mut entry,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    if status != 0 || result.is_null() {
+        return false;
+    }
+    // getgrouplist takes gid_t on Linux and int on macOS; `as _` serves both.
+    let mut count: libc::c_int = 64;
+    let mut member_of = vec![0 as libc::gid_t; count as usize];
+    loop {
+        let capacity = count;
+        let status = unsafe {
+            libc::getgrouplist(
+                name.as_ptr(),
+                entry.pw_gid as _,
+                member_of.as_mut_ptr().cast(),
+                &mut count,
+            )
+        };
+        if status >= 0 {
+            break;
+        }
+        // Too small: glibc reports the needed size, macOS does not.
+        count = count.max(capacity * 2);
+        if count > 65536 {
+            return false;
+        }
+        member_of.resize(count as usize, 0);
+    }
+    member_of.truncate(count.max(0) as usize);
+    groups.iter().any(|group| {
+        let Ok(group) = std::ffi::CString::new(group.as_str()) else {
+            return false;
+        };
+        let mut buffer = vec![0u8; 16384];
+        let mut entry: libc::group = unsafe { std::mem::zeroed() };
+        let mut result = std::ptr::null_mut();
+        // As above: `entry` points into `buffer`.
+        let status = unsafe {
+            libc::getgrnam_r(
+                group.as_ptr(),
+                &mut entry,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut result,
+            )
+        };
+        status == 0 && !result.is_null() && member_of.contains(&entry.gr_gid)
+    })
+}
+
 /// Ask polkit whether the process behind an admin connection may do `action`.
 /// polkit shows that user's authentication dialog when a password is needed.
 async fn polkit(pid: u32, uid: u32, action: Action) -> Result<bool> {
@@ -711,6 +783,7 @@ async fn agent_link(daemon: Arc<Mutex<Daemon>>, stream: UnixStream) -> Result<()
             uid == unsafe { libc::geteuid() }
         } else {
             daemon.config.system.users.contains(&user)
+                || in_groups(&user, uid, &daemon.config.system.groups)
         };
         ensure!(allowed, "user {user} may not run this computer's host");
         // One desktop at a time. The same user's new session replaces the old.
@@ -1029,6 +1102,24 @@ pub fn directory() -> Option<PathBuf> {
     directory.join("admin.sock").exists().then_some(directory)
 }
 
+/// The daemon to manage this computer's host through, or `None` when host
+/// requests go to this user's own host: no daemon runs, or it has no desktop
+/// session's agent while this user runs a session host of their own (the
+/// user unit of installs older than the daemon; `teleport host` by hand).
+pub fn serving() -> Option<PathBuf> {
+    let directory = directory()?;
+    let agent = call(&directory, &Call::State)
+        .ok()
+        .and_then(|reply| reply.state)
+        .is_some_and(|state| state.user.is_some());
+    let own_host = || {
+        crate::host_admin::default_directory().is_ok_and(|own| {
+            std::os::unix::net::UnixStream::connect(own.join("admin.sock")).is_ok()
+        })
+    };
+    (agent || !own_host()).then_some(directory)
+}
+
 /// One request to the daemon. May wait for the user to answer a password
 /// prompt.
 pub fn call(directory: &Path, call: &Call) -> Result<Reply> {
@@ -1182,5 +1273,33 @@ mod tests {
                 Action::Accounts
             );
         }
+    }
+
+    #[test]
+    fn allowed_users_by_group() {
+        let uid = unsafe { libc::geteuid() };
+        let user = username(uid).unwrap();
+        let primary = unsafe {
+            let entry = libc::getgrgid(libc::getegid());
+            assert!(!entry.is_null());
+            std::ffi::CStr::from_ptr((*entry).gr_name)
+                .to_string_lossy()
+                .into_owned()
+        };
+        assert!(in_groups(&user, uid, std::slice::from_ref(&primary)));
+        assert!(in_groups(
+            &user,
+            uid,
+            &["no-such-group-teleport-test".into(), primary]
+        ));
+        assert!(!in_groups(
+            &user,
+            uid,
+            &["no-such-group-teleport-test".into()]
+        ));
+        assert!(!in_groups(&user, uid, &[]));
+        let config: SystemConfig = serde_json::from_str(r#"{"groups": ["teleport"]}"#).unwrap();
+        assert_eq!(config.groups, ["teleport"]);
+        assert!(config.users.is_empty());
     }
 }

@@ -288,8 +288,9 @@ Phase 1 was kept smaller than the list above. Where it differs:
 - **Reading state never asks polkit.** Only changes are authorized.
 - **No "Make changes" lock state in Settings.** Each change asks when it is
   made; polkit remembers the answer for a few minutes.
-- **NixOS only**, and the module's default since the release after 0.10. The
-  .deb, .rpm and Arch packages do not set the daemon up.
+- **NixOS first**, and the module's default since the release after 0.10, when
+  the .deb, .rpm and Arch packages began to set the daemon up too (who may
+  run the host there: the `teleport` group).
 
 Each phase is one or more PRs, with the existing Xvfb, namespace and
 `host_ui` tests extended. Phase 2 needs a VM test with SDDM, because KMS

@@ -170,14 +170,14 @@ by hand at the paths below):
 
 | NixOS option | Package file | Turned on by |
 |---|---|---|
-| host service | `/usr/lib/systemd/user/teleport-desktop.service` | `systemctl --user enable teleport-desktop` (distribution.md) |
+| host service | `teleportd.service`, `teleport-agent.service` | `sudo usermod -aG teleport ej` (distribution.md) |
 | `unattended.enable`: lock after the automatic login | `/usr/lib/systemd/user/teleport-lock-on-login.service` | `systemctl --user enable teleport-lock-on-login` |
 | `unattended.enable`: the automatic login (SDDM) | `/usr/share/teleport/examples/sddm-autologin.conf` | copying it to `/etc/sddm.conf.d/` |
 | `unattended.lockEveryLogin` (KDE) | `/usr/share/teleport/examples/kscreenlockerrc` | copying it to `/etc/xdg/kscreenlockerrc` |
 | `preauthorizeRemoteDesktop` | (KDE's permission store) | `flatpak permission-set` once, below |
-| `systemLogin` | `/usr/lib/teleport/teleport-pam`, `/etc/pam.d/teleport` | `--system-auth-helper` (system-login.md) |
-| `unattended.unlockOnSystemLogin` | | `--unlock-on-system-login` |
-| `sessions.lockOnLastDisconnect` | | `--lock-on-last-disconnect` |
+| `systemLogin` | `/usr/lib/teleport/teleport-pam`, `/etc/pam.d/teleport` | `--system-auth-helper` in `extra_args` of `/etc/teleport/host.json` (system-login.md) |
+| `unattended.unlockOnSystemLogin` | | `--unlock-on-system-login` in `extra_args` |
+| `sessions.lockOnLastDisconnect` | | `--lock-on-last-disconnect` in `extra_args` |
 
 For the account `ej` on KDE Plasma 6 with SDDM, after the host service
 works (distribution.md, "Debian, Ubuntu, Fedora: .deb and .rpm"):
@@ -205,10 +205,14 @@ sudo sed -i 's/^User=USER$/User=ej/' /etc/sddm.conf.d/teleport-autologin.conf
 #    first drawn, at every login. Merge by hand if the file exists.
 sudo install -m 0644 /usr/share/teleport/examples/kscreenlockerrc /etc/xdg/kscreenlockerrc
 
-# 5. Optional, as ej: System login through PAM that also unlocks, and locking
-#    when the last session leaves. In ~/.config/teleport/host.env:
-#    TELEPORT_HOST_ARGS=--system-auth-helper /usr/lib/teleport/teleport-pam --unlock-on-system-login --lock-on-last-disconnect
-systemctl --user restart teleport-desktop
+# 5. Optional, as root: System login through PAM that also unlocks, and
+#    locking when the last session leaves. In /etc/teleport/host.json:
+#    "extra_args": ["--system-auth-helper", "/usr/lib/teleport/teleport-pam",
+#                   "--unlock-on-system-login", "--lock-on-last-disconnect"]
+sudo systemctl restart teleportd
+#    (With the session-only host, teleport-desktop.service: the same options
+#    in TELEPORT_HOST_ARGS in ~/.config/teleport/host.env, then
+#    systemctl --user restart teleport-desktop.)
 ```
 
 Check the session name in step 3: it is the file name in

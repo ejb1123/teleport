@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **The .deb, .rpm and Arch packages run the always-on host service.** Installing enables `teleportd` and, for members of the new `teleport` group, the session agent that runs the host: `sudo usermod -aG teleport "$USER"`, log in again, and set the listen address in **Settings → This computer → Configuration** (it starts at `127.0.0.1:4443`). `/etc/teleport/host.json` holds the system's settings. A host enabled with `systemctl --user enable teleport-desktop` keeps running as before. See docs/system-service.md.
+- `/etc/teleport/host.json` takes `"groups"` beside `"users"`: members of those groups may run the host.
 - **NixOS: the always-on host service is the default.** `services.teleport-desktop.mode` is now `"system"` unless you set it: `teleportd` runs from boot and the session runs an agent that starts the host. Move options that are now settings out of `extraArgs` (for example `audioSource` for `--audio-source`); the module names them. After the switch, restart the session service once (`systemctl --user restart teleport-desktop`) or log in again. `mode = "user"` keeps the session-only host. See docs/system-service.md.
 
 ## 0.10.0

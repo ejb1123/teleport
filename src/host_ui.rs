@@ -196,7 +196,7 @@ pub(crate) fn spawn(
     let action = action.unwrap_or(Action::Admin(Request::Status));
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let reply = match crate::daemon::directory() {
+        let reply = match crate::daemon::serving() {
             Some(daemon) => through_daemon(&daemon, action, background),
             None => direct(&directory, action, check_service, background),
         };

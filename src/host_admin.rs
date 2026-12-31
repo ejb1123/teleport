@@ -235,7 +235,7 @@ pub fn default_directory() -> Result<PathBuf> {
 /// computer (it authorizes the caller), otherwise to this user's own host.
 fn send(identity_dir: &Option<PathBuf>, request: &Request) -> Result<Response> {
     if identity_dir.is_none()
-        && let Some(daemon) = crate::daemon::directory()
+        && let Some(daemon) = crate::daemon::serving()
     {
         // Borrowed, not cloned: the password stays in the caller's request.
         let call = serde_json::json!({ "Host": request });
