@@ -1,0 +1,671 @@
+//! macOS: Authorization Services decide (the system's administrator
+//! password dialog), launchd runs the daemon and the agent, and the host is
+//! the direct host (`teleport host`), which has no admin socket of its own.
+use super::{Action, Key, Kind};
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Args, Subcommand};
+use serde::{Deserialize, Serialize};
+use std::{
+    ffi::{CString, OsString, c_char, c_void},
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+const BASE: &str = "/Library/Application Support/Teleport";
+pub const RUNTIME_DIR: &str = "/Library/Application Support/Teleport/run";
+pub const STATE_DIR: &str = "/Library/Application Support/Teleport/state";
+pub const CONFIG: &str = "/Library/Application Support/Teleport/host.json";
+const LOGS: &str = "/Library/Logs/Teleport";
+const DAEMON_LABEL: &str = "dev.teleport.daemon";
+const AGENT_LABEL: &str = "dev.teleport.agent";
+const DAEMON_PLIST: &str = "/Library/LaunchDaemons/dev.teleport.daemon.plist";
+const AGENT_PLIST: &str = "/Library/LaunchAgents/dev.teleport.agent.plist";
+/// The daemon's own account, and the group whose members' desktop sessions
+/// may run the host.
+const ACCOUNT: &str = "_teleport";
+const GROUP: &str = "teleport";
+/// Admin requests carry the caller's authorization, which the daemon asks
+/// Authorization Services to extend (the password dialog).
+pub const SENDS_TOKEN: bool = true;
+
+/// The direct host's options a local administrator may change.
+pub const KEYS: &[Key] = &[
+    Key {
+        name: "listen",
+        flag: "--listen",
+        label: "Listen address",
+        kind: Kind::Address,
+    },
+    Key {
+        name: "input",
+        flag: "--input",
+        label: "Allow keyboard and mouse control",
+        kind: Kind::Flag,
+    },
+    Key {
+        name: "clipboard",
+        flag: "--clipboard",
+        label: "Allow clipboard sharing",
+        kind: Kind::Flag,
+    },
+    Key {
+        name: "audio",
+        flag: "--audio",
+        label: "Share system audio",
+        kind: Kind::Flag,
+    },
+    Key {
+        name: "fps",
+        flag: "--fps",
+        label: "Frames per second",
+        kind: Kind::Number { min: 1, max: 60 },
+    },
+    Key {
+        name: "bitrate",
+        flag: "--bitrate",
+        label: "Video bitrate (kbit/s)",
+        kind: Kind::Number {
+            min: 1000,
+            max: 100_000,
+        },
+    },
+];
+
+/// The direct host takes no requests while it runs: nothing to pass on.
+#[derive(Serialize, Deserialize)]
+pub enum Request {}
+
+pub fn host_action(request: &Request, _owner: bool) -> Action {
+    match *request {}
+}
+
+pub fn clear_password(request: &mut Request) {
+    match *request {}
+}
+
+pub fn host_call(_identity: &Path, request: &Request) -> Result<serde_json::Value> {
+    match *request {}
+}
+
+pub fn default_identity() -> Result<PathBuf> {
+    Ok(
+        PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?)
+            .join("Library/Application Support/Teleport/host"),
+    )
+}
+
+/// `teleport` arguments that start the host with the daemon's options. It
+/// admits the devices of this host's Teleport account
+/// (`teleport host --identity-dir … --set-password NAME`, once).
+pub fn host_arguments(args: &[String], identity: &Path) -> Vec<OsString> {
+    let mut command: Vec<OsString> = vec!["host".into()];
+    command.extend(args.iter().map(OsString::from));
+    command.extend([
+        "--identity-dir".into(),
+        identity.into(),
+        "--password-login".into(),
+    ]);
+    command
+}
+
+// ------------------------------------------------------------ authorization
+
+#[repr(C)]
+struct ExternalForm {
+    bytes: [u8; 32],
+}
+#[repr(C)]
+struct Item {
+    name: *const c_char,
+    value_length: usize,
+    value: *mut c_void,
+    flags: u32,
+}
+#[repr(C)]
+struct Rights {
+    count: u32,
+    items: *mut Item,
+}
+type Authorization = *const c_void;
+
+#[link(name = "Security", kind = "framework")]
+unsafe extern "C" {
+    fn AuthorizationCreate(
+        rights: *const Rights,
+        environment: *const Rights,
+        flags: u32,
+        authorization: *mut Authorization,
+    ) -> i32;
+    fn AuthorizationMakeExternalForm(
+        authorization: Authorization,
+        external: *mut ExternalForm,
+    ) -> i32;
+    fn AuthorizationCreateFromExternalForm(
+        external: *const ExternalForm,
+        authorization: *mut Authorization,
+    ) -> i32;
+    fn AuthorizationCopyRights(
+        authorization: Authorization,
+        rights: *const Rights,
+        environment: *const Rights,
+        flags: u32,
+        authorized: *mut *mut Rights,
+    ) -> i32;
+    fn AuthorizationFree(authorization: Authorization, flags: u32) -> i32;
+}
+
+const INTERACTION_ALLOWED: u32 = 1 << 0;
+const EXTEND_RIGHTS: u32 = 1 << 1;
+const DENIED: i32 = -60005;
+const CANCELED: i32 = -60006;
+const INTERACTION_NOT_ALLOWED: i32 = -60007;
+
+/// This process's authorization in external form, for the daemon to extend.
+/// Empty when the system gives none; the daemon then refuses changes. That
+/// happens when authd cannot read this program, as in ~/Documents,
+/// ~/Downloads or ~/Desktop (privacy protection): run it from elsewhere.
+pub fn client_token() -> Vec<u8> {
+    let mut authorization: Authorization = std::ptr::null();
+    let mut external = ExternalForm { bytes: [0; 32] };
+    // The reference must outlive the daemon's use of its external form, so
+    // it is not freed: it ends with this process, after the reply.
+    let created =
+        unsafe { AuthorizationCreate(std::ptr::null(), std::ptr::null(), 0, &mut authorization) };
+    if created != 0 || authorization.is_null() {
+        return Vec::new();
+    }
+    if unsafe { AuthorizationMakeExternalForm(authorization, &mut external) } != 0 {
+        return Vec::new();
+    }
+    external.bytes.to_vec()
+}
+
+/// Ask Authorization Services for `right` on the caller's authorization.
+/// It shows the administrator password dialog in the caller's session when
+/// one is needed. An action without a rule of its own falls under the
+/// system's default rule: an administrator's password, remembered briefly.
+fn check(bytes: [u8; 32], right: &str) -> Result<bool> {
+    let external = ExternalForm { bytes };
+    let mut authorization: Authorization = std::ptr::null();
+    let status = unsafe { AuthorizationCreateFromExternalForm(&external, &mut authorization) };
+    ensure!(
+        status == 0 && !authorization.is_null(),
+        "invalid authorization ({status})"
+    );
+    let name = CString::new(right)?;
+    let mut item = Item {
+        name: name.as_ptr(),
+        value_length: 0,
+        value: std::ptr::null_mut(),
+        flags: 0,
+    };
+    let rights = Rights {
+        count: 1,
+        items: &mut item,
+    };
+    // `name`, `item` and `rights` live until after the call.
+    let status = unsafe {
+        AuthorizationCopyRights(
+            authorization,
+            &rights,
+            std::ptr::null(),
+            INTERACTION_ALLOWED | EXTEND_RIGHTS,
+            std::ptr::null_mut(),
+        )
+    };
+    unsafe { AuthorizationFree(authorization, 0) };
+    match status {
+        0 => Ok(true),
+        DENIED | CANCELED | INTERACTION_NOT_ALLOWED => Ok(false),
+        other => bail!("Authorization Services error {other}"),
+    }
+}
+
+/// Whether the caller behind an admin connection may do `action`.
+pub async fn authorize(
+    _pid: Option<i32>,
+    _uid: u32,
+    token: Vec<u8>,
+    action: Action,
+) -> Result<bool> {
+    let Ok(bytes) = <[u8; 32]>::try_from(token) else {
+        // Nobody to ask (no authorization came with the request).
+        return Ok(false);
+    };
+    tokio::task::spawn_blocking(move || check(bytes, action.id())).await?
+}
+
+// ---------------------------------------------------------------- commands
+
+/// `teleport host-admin` on macOS: the system service's own requests.
+#[derive(Args)]
+pub struct AdminOptions {
+    #[command(subcommand)]
+    pub command: AdminCommand,
+}
+#[derive(Subcommand)]
+pub enum AdminCommand {
+    /// Start or stop accepting connections, or show the state.
+    Service {
+        #[arg(value_parser = ["start", "stop", "status"])]
+        action: String,
+    },
+    /// Show host settings, or change one: `config KEY VALUE`,
+    /// `config KEY --reset`.
+    Config {
+        key: Option<String>,
+        value: Option<String>,
+        /// Return the setting to the system's value.
+        #[arg(long, requires = "key", conflicts_with = "value")]
+        reset: bool,
+    },
+}
+
+pub fn admin_command(options: AdminOptions) -> Result<()> {
+    let call = match &options.command {
+        AdminCommand::Service { action } => super::service_call(action),
+        AdminCommand::Config { key, value, reset } => {
+            super::config_call(key.as_deref(), value.as_deref(), *reset)?
+        }
+    };
+    let daemon = super::directory()
+        .context("the Teleport host service is not installed (sudo teleport daemon install)")?;
+    let reply = super::call(&daemon, &call)?;
+    println!("{}", serde_json::to_string_pretty(&reply.state)?);
+    Ok(())
+}
+
+/// `teleport daemon install|uninstall`: set the service up with launchd.
+#[derive(Subcommand)]
+pub enum ServiceCommand {
+    /// Install and start the host service: the daemon at boot, and the
+    /// agent in the desktop sessions of the `teleport` group. Run with sudo.
+    Install {
+        /// The user whose desktop may be shared (added to the `teleport`
+        /// group). Defaults to the user who ran sudo.
+        #[arg(long)]
+        user: Option<String>,
+        /// Print what would be done and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Stop the host service and remove its launchd jobs. Settings, the
+    /// group and the service account stay.
+    Uninstall {
+        /// Print what would be done and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+/// Runs the changing steps, or prints them.
+struct Steps {
+    dry_run: bool,
+}
+impl Steps {
+    fn show(program: &str, arguments: &[&str]) -> String {
+        std::iter::once(program)
+            .chain(arguments.iter().copied())
+            .map(|word| {
+                if word.is_empty() || word.contains([' ', '*', '"', '$']) {
+                    format!("'{word}'")
+                } else {
+                    word.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+    fn run(&self, program: &str, arguments: &[&str]) -> Result<()> {
+        if self.dry_run {
+            println!("{}", Self::show(program, arguments));
+            return Ok(());
+        }
+        let output = Command::new(program)
+            .args(arguments)
+            .output()
+            .with_context(|| format!("run {program}"))?;
+        ensure!(
+            output.status.success(),
+            "{} failed: {}",
+            Self::show(program, arguments),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(())
+    }
+    /// A step whose failure means "nothing to do" (a job that is not loaded).
+    fn attempt(&self, program: &str, arguments: &[&str]) -> bool {
+        if self.dry_run {
+            println!(
+                "{}    # may fail: nothing to do",
+                Self::show(program, arguments)
+            );
+            return true;
+        }
+        Command::new(program)
+            .args(arguments)
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }
+    fn write(&self, path: &str, content: &str) -> Result<()> {
+        if self.dry_run {
+            println!("write {path}:\n{content}");
+            return Ok(());
+        }
+        std::fs::write(path, content).with_context(|| format!("write {path}"))?;
+        self.run("chown", &["root:wheel", path])?;
+        self.run("chmod", &["644", path])
+    }
+}
+
+/// A read-only question to the system; runs in a dry run too.
+fn succeeds(program: &str, arguments: &[&str]) -> bool {
+    Command::new(program)
+        .args(arguments)
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+fn output(program: &str, arguments: &[&str]) -> Result<String> {
+    let output = Command::new(program)
+        .args(arguments)
+        .output()
+        .with_context(|| format!("run {program}"))?;
+    ensure!(output.status.success(), "{program} failed");
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// An ID free among both users and groups, in the range of local role
+/// accounts.
+fn free_id() -> Result<u32> {
+    let used = |listing: String| -> Vec<u32> {
+        listing
+            .lines()
+            .filter_map(|line| line.split_whitespace().last()?.parse().ok())
+            .collect()
+    };
+    let users = used(output("dscl", &[".", "-list", "/Users", "UniqueID"])?);
+    let groups = used(output(
+        "dscl",
+        &[".", "-list", "/Groups", "PrimaryGroupID"],
+    )?);
+    (300..500)
+        .find(|id| !users.contains(id) && !groups.contains(id))
+        .context("no free user ID between 300 and 499")
+}
+
+fn xml(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn daemon_plist(executable: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{DAEMON_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array><string>{executable}</string><string>daemon</string></array>
+  <key>UserName</key><string>{ACCOUNT}</string>
+  <key>GroupName</key><string>{ACCOUNT}</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>{LOGS}/daemon.log</string>
+  <key>StandardErrorPath</key><string>{LOGS}/daemon.log</string>
+</dict>
+</plist>
+"#,
+        executable = xml(executable)
+    )
+}
+
+fn agent_plist(executable: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{AGENT_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array><string>{executable}</string><string>agent</string><string>--user-log</string></array>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>10</integer>
+</dict>
+</plist>
+"#,
+        executable = xml(executable)
+    )
+}
+
+const DEFAULT_CONFIG: &str = r#"{
+  "groups": ["teleport"],
+  "settings": {
+    "listen": "127.0.0.1:4443"
+  }
+}
+"#;
+
+pub fn service_command(command: ServiceCommand) -> Result<()> {
+    match command {
+        ServiceCommand::Install { user, dry_run } => install(user, dry_run),
+        ServiceCommand::Uninstall { dry_run } => uninstall(dry_run),
+    }
+}
+
+fn require_root(dry_run: bool) -> Result<()> {
+    ensure!(
+        dry_run || unsafe { libc::geteuid() } == 0,
+        "this changes the system: run it with sudo (or --dry-run to see the steps)"
+    );
+    Ok(())
+}
+
+fn install(user: Option<String>, dry_run: bool) -> Result<()> {
+    require_root(dry_run)?;
+    let steps = Steps { dry_run };
+    let user = user
+        .or_else(|| std::env::var("SUDO_USER").ok())
+        .or_else(|| dry_run.then(|| std::env::var("USER").ok()).flatten())
+        .filter(|name| name != "root")
+        .context("whose desktop may be shared? give --user NAME")?;
+    let uid = output("id", &["-u", &user])
+        .with_context(|| format!("unknown user {user}"))?
+        .trim()
+        .to_owned();
+    // launchd runs this very file: the daemon as its own unprivileged
+    // account, the agent as the desktop's user.
+    let executable = std::fs::canonicalize(crate::self_exe()?)?;
+    let executable = executable
+        .to_str()
+        .context("the program's path is not UTF-8")?;
+    // The daemon runs as its own account and macOS keeps other accounts and
+    // system services out of home folders: a copy there cannot work.
+    if executable.starts_with("/Users/") {
+        let message = format!(
+            "{executable} is inside a home folder, where the service cannot run it. Install Teleport.app in /Applications and run its teleport (Homebrew: teleport-desktop)."
+        );
+        ensure!(dry_run, "{message}");
+        println!("# WARNING: {message}");
+    }
+
+    if !succeeds("dseditgroup", &["-o", "read", GROUP]) {
+        steps.run(
+            "dseditgroup",
+            &["-o", "create", "-r", "Teleport host users", GROUP],
+        )?;
+    }
+    steps.run(
+        "dseditgroup",
+        &["-o", "edit", "-a", &user, "-t", "user", GROUP],
+    )?;
+    let account = format!("/Users/{ACCOUNT}");
+    if !succeeds("dscl", &[".", "-read", &account]) {
+        let id = free_id()?.to_string();
+        let id = id.as_str();
+        let group = format!("/Groups/{ACCOUNT}");
+        let (group, account) = (group.as_str(), account.as_str());
+        for (record, key, value) in [
+            (group, "", ""),
+            (group, "PrimaryGroupID", id),
+            (group, "RealName", "Teleport host daemon"),
+            (group, "Password", "*"),
+            (account, "", ""),
+            (account, "UniqueID", id),
+            (account, "PrimaryGroupID", id),
+            (account, "UserShell", "/usr/bin/false"),
+            (account, "NFSHomeDirectory", "/var/empty"),
+            (account, "RealName", "Teleport host daemon"),
+            (account, "Password", "*"),
+            (account, "IsHidden", "1"),
+        ] {
+            if key.is_empty() {
+                steps.run("dscl", &[".", "-create", record])?;
+            } else {
+                steps.run("dscl", &[".", "-create", record, key, value])?;
+            }
+        }
+    }
+    let owner = format!("{ACCOUNT}:{ACCOUNT}");
+    steps.run("mkdir", &["-p", BASE, RUNTIME_DIR, STATE_DIR, LOGS])?;
+    steps.run("chown", &["root:wheel", BASE])?;
+    steps.run("chmod", &["755", BASE])?;
+    steps.run("chown", &[&owner, RUNTIME_DIR, STATE_DIR, LOGS])?;
+    steps.run("chmod", &["755", RUNTIME_DIR, LOGS])?;
+    steps.run("chmod", &["700", STATE_DIR])?;
+    if !Path::new(CONFIG).exists() {
+        steps.write(CONFIG, DEFAULT_CONFIG)?;
+    }
+    steps.write(DAEMON_PLIST, &daemon_plist(executable))?;
+    steps.write(AGENT_PLIST, &agent_plist(executable))?;
+    let session = format!("gui/{uid}");
+    steps.attempt("launchctl", &["bootout", &format!("system/{DAEMON_LABEL}")]);
+    steps.run("launchctl", &["bootstrap", "system", DAEMON_PLIST])?;
+    steps.attempt(
+        "launchctl",
+        &["bootout", &format!("{session}/{AGENT_LABEL}")],
+    );
+    let agent = steps.attempt("launchctl", &["bootstrap", &session, AGENT_PLIST]);
+    if dry_run {
+        return Ok(());
+    }
+    println!("Teleport's host service is installed. {user} may share this Mac's desktop.");
+    if !agent {
+        println!("The agent starts when {user} next logs in to the desktop.");
+    }
+    println!(
+        "Next, as {user}:\n  \
+         teleport host --identity-dir \"$HOME/Library/Application Support/Teleport/host\" --set-password NAME\n    \
+         (once: this Mac's Teleport account; stop it with Ctrl-C afterwards)\n  \
+         teleport host-admin config listen 0.0.0.0:4443    (it starts at 127.0.0.1:4443)\n  \
+         teleport host-admin service status\n\
+         macOS asks once to let Teleport record the screen (System Settings → Privacy & Security)."
+    );
+    Ok(())
+}
+
+fn uninstall(dry_run: bool) -> Result<()> {
+    require_root(dry_run)?;
+    let steps = Steps { dry_run };
+    // Every logged-in desktop's agent, then the daemon.
+    for uid in output("ps", &["-axo", "uid=,comm="])
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.trim_end().ends_with("/loginwindow"))
+        .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
+    {
+        steps.attempt(
+            "launchctl",
+            &["bootout", &format!("gui/{uid}/{AGENT_LABEL}")],
+        );
+    }
+    steps.attempt("launchctl", &["bootout", &format!("system/{DAEMON_LABEL}")]);
+    steps.run("rm", &["-f", DAEMON_PLIST, AGENT_PLIST])?;
+    if !dry_run {
+        println!(
+            "Teleport's host service is removed. Kept: {BASE} (settings), the {GROUP} group and the {ACCOUNT} account."
+        );
+    }
+    Ok(())
+}
+
+/// The agent under launchd has nowhere to log: append to the user's
+/// ~/Library/Logs/Teleport/agent.log (the host it starts inherits it).
+pub fn user_log() -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let directory = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?)
+        .join("Library/Logs/Teleport");
+    std::fs::create_dir_all(&directory)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(directory.join("agent.log"))?;
+    // Standard output and error now both append to the file; `file` itself
+    // closes at the end of this function, the duplicates stay.
+    for descriptor in [1, 2] {
+        ensure!(
+            unsafe { libc::dup2(file.as_raw_fd(), descriptor) } >= 0,
+            "redirect the log"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_host_gets_the_settings_and_the_account_gate() {
+        let arguments = host_arguments(
+            &["--listen".into(), "0.0.0.0:4443".into(), "--input".into()],
+            Path::new("/Users/a/Library/Application Support/Teleport/host"),
+        );
+        assert_eq!(
+            arguments,
+            [
+                "host",
+                "--listen",
+                "0.0.0.0:4443",
+                "--input",
+                "--identity-dir",
+                "/Users/a/Library/Application Support/Teleport/host",
+                "--password-login"
+            ]
+            .map(OsString::from)
+        );
+    }
+
+    #[test]
+    fn launchd_jobs_name_the_program_and_escape_it() {
+        let daemon = daemon_plist("/Applications/A & B/teleport");
+        assert!(
+            daemon.contains(
+                "<string>/Applications/A &amp; B/teleport</string><string>daemon</string>"
+            )
+        );
+        assert!(daemon.contains("<key>UserName</key><string>_teleport</string>"));
+        let agent = agent_plist("/Applications/Teleport.app/Contents/MacOS/teleport");
+        assert!(agent.contains("<string>agent</string><string>--user-log</string>"));
+        assert!(agent.contains("<key>LimitLoadToSessionType</key><string>Aqua</string>"));
+    }
+
+    #[test]
+    fn a_request_without_authorization_is_refused() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        assert!(
+            !runtime
+                .block_on(authorize(None, 501, Vec::new(), Action::Configure))
+                .unwrap()
+        );
+        // The system gives this process an authorization, unless it cannot
+        // read the program: authd is refused in ~/Documents, ~/Downloads
+        // and ~/Desktop (privacy protection), where a build tree may live.
+        let token = client_token();
+        assert!(token.is_empty() || token.len() == 32);
+    }
+}

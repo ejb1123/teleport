@@ -1,4 +1,4 @@
-# The always-on host service (Linux)
+# The always-on host service (Linux, macOS)
 
 Status: phase 1 of [the system daemon design](design/system-daemon.md).
 The default on NixOS and in the .deb, .rpm and Arch packages. Covered by
@@ -154,6 +154,65 @@ systemctl --user disable --now teleport-desktop     # then log out and in
 
 To do without the daemon: `sudo systemctl disable --now teleportd`; an
 upgrade does not enable it again.
+
+## On macOS
+
+Status: new; tested without installing (see the end of this section). The Mac
+host is still the preview host: the main screen, H.264, one guest at a
+time, signed in with this Mac's Teleport account.
+
+Install the service once, from the app's command-line program (Homebrew
+links it as `teleport-desktop`; otherwise
+`/Applications/Teleport.app/Contents/MacOS/teleport`):
+
+```sh
+sudo teleport daemon install            # --dry-run prints the steps instead
+```
+
+It creates the `teleport` group and adds you to it, creates the hidden
+service account `_teleport`, writes
+`/Library/Application Support/Teleport/host.json`, and loads two launchd
+jobs: `dev.teleport.daemon` (from boot, as `_teleport`) and
+`dev.teleport.agent` (in the desktop session of every member of the
+`teleport` group; another user's agent is refused once and stops). Then, as
+yourself:
+
+```sh
+# Once: this Mac's Teleport account (it asks for a passphrase; Ctrl-C after).
+teleport host --identity-dir "$HOME/Library/Application Support/Teleport/host" --set-password NAME
+teleport host-admin config listen 0.0.0.0:4443    # it starts at 127.0.0.1:4443
+teleport host-admin service status
+```
+
+macOS asks once to let Teleport record the screen, and for keyboard and
+mouse control (`input`) to let it control the computer (System Settings →
+Privacy & Security). Until releases are notarised, an update's new
+signature makes macOS ask again.
+
+`teleport host-admin service start|stop|status` and `teleport host-admin
+config [KEY [VALUE|--reset]]` work as on Linux. The settings are `listen`,
+`input`, `clipboard`, `audio`, `fps` and `bitrate`. A change shows macOS's
+own administrator dialog (password or Touch ID); over SSH there is nobody
+to ask, so use `sudo`. Logs: `/Library/Logs/Teleport/daemon.log` and
+`~/Library/Logs/Teleport/agent.log`. `sudo teleport daemon uninstall`
+removes the two jobs and keeps the settings.
+
+What is different from Linux:
+
+- Settings in the launcher has no **This computer** section on macOS yet;
+  use the commands above.
+- The Mac host has no admin socket: guests, trusted devices and the
+  account are not managed through the daemon. The account is set with
+  `--set-password`, as before.
+- Tested on a Mac (macOS 26, Apple silicon), without installing: the
+  daemon and agent in private mode start the Mac host with the daemon's
+  settings, apply changes, stop and start it; the installer's `--dry-run`
+  prints the expected steps. **Never run:** the installer itself, the
+  launchd jobs, and the administrator dialog. Try
+  `sudo teleport daemon install --dry-run` first.
+- macOS keeps system services out of `~/Documents`, `~/Downloads` and
+  `~/Desktop`: run `teleport` from /Applications (or Homebrew), not from a
+  copy in those folders, or changes are refused without a dialog.
 
 ## Elsewhere (tarball, AppImage)
 

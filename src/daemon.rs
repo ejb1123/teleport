@@ -1,8 +1,9 @@
-//! `teleportd`: the always-on system service of a Linux host
+//! `teleportd`: the always-on system service of a Linux or macOS host
 //! (docs/design/system-daemon.md, phase 1).
 //!
 //! It owns what must outlive a desktop session: the admin socket, the
-//! decision who may change what (polkit: an administrator's password), the
+//! decision who may change what (an administrator's password: polkit on
+//! Linux, Authorization Services on macOS), the
 //! host's configuration, and whether the host accepts connections. The
 //! desktop session runs `teleport agent`, which connects here and runs the
 //! streaming host as the daemon tells it.
@@ -11,9 +12,14 @@
 //! identity in that user's home, so that user can still reach it directly.
 //! The daemon's checks protect it from every other local user, and from
 //! changes made by accident.
-use crate::host_admin::Request;
+#[cfg_attr(target_os = "linux", path = "daemon/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "daemon/macos.rs")]
+mod platform;
 use anyhow::{Context, Result, ensure};
 use clap::Args;
+#[cfg(target_os = "macos")]
+pub use platform::{AdminOptions, ServiceCommand, admin_command, service_command};
+use platform::{KEYS, Request};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -29,7 +35,7 @@ use tokio::{
 };
 use zeroize::Zeroizing;
 
-pub const RUNTIME_DIR: &str = "/run/teleport";
+pub use platform::RUNTIME_DIR;
 const MAX_FRAME: usize = 65536;
 /// A password prompt may stay open this long.
 const PROMPT: Duration = Duration::from_secs(120);
@@ -40,24 +46,34 @@ pub struct Options {
     #[arg(long, default_value = RUNTIME_DIR)]
     pub runtime_dir: PathBuf,
     /// Where local changes are kept.
-    #[arg(long, default_value = "/var/lib/teleport")]
+    #[arg(long, default_value = platform::STATE_DIR)]
     pub state_dir: PathBuf,
     /// The system's host configuration (from the package or NixOS).
-    #[arg(long, default_value = "/etc/teleport/host.json")]
+    #[arg(long, default_value = platform::CONFIG)]
     pub config: PathBuf,
-    /// Serve only the user who runs the daemon, without polkit (development
+    /// Serve only the user who runs the daemon, without asking for an
+    /// administrator's password (development
     /// and tests). The sockets are private to that user.
     #[arg(long)]
     pub private: bool,
+    /// Set the service up with launchd, or remove it.
+    #[cfg(target_os = "macos")]
+    #[command(subcommand)]
+    pub command: Option<ServiceCommand>,
 }
 
 #[derive(Args)]
 pub struct AgentOptions {
     #[arg(long, default_value = RUNTIME_DIR)]
     pub runtime_dir: PathBuf,
-    /// The host's identity directory. Defaults to ~/.local/state/teleport/host.
+    /// The host's identity directory. Defaults to ~/.local/state/teleport/host
+    /// (macOS: ~/Library/Application Support/Teleport/host).
     #[arg(long)]
     pub identity_dir: Option<PathBuf>,
+    /// Log to ~/Library/Logs/Teleport/agent.log (the launchd job).
+    #[cfg(target_os = "macos")]
+    #[arg(long)]
+    pub user_log: bool,
 }
 
 /// What a caller wants to do, as polkit knows it.
@@ -109,37 +125,12 @@ impl Call {
             Self::State => Action::Status,
             Self::SetAccepting(_) => Action::Service,
             Self::SetConfig { .. } => Action::Configure,
-            Self::Host(request) => match request {
-                Request::Status | Request::Sessions => Action::Status,
-                Request::OpenPairing
-                | Request::SetPassword { .. }
-                | Request::DisablePassword
-                | Request::RequireU2f { .. }
-                | Request::DisableU2f
-                | Request::RevokeDevice { .. }
-                | Request::RevokeAllDevices => Action::Accounts,
-                Request::OpenSupport
-                | Request::OpenSupportWith { .. }
-                | Request::ClosePairing
-                | Request::CreateInvite { .. }
-                | Request::RevokeInvite { .. }
-                | Request::AnswerGuest { .. }
-                | Request::Kick { .. }
-                | Request::SetGuest { .. }
-                | Request::TakeControl
-                | Request::ReleaseControl => {
-                    if owner {
-                        Action::Sessions
-                    } else {
-                        Action::SessionsOther
-                    }
-                }
-            },
+            Self::Host(request) => platform::host_action(request, owner),
         }
     }
     fn clear_password(&mut self) {
         if let Self::Host(request) = self {
-            request.clear_password();
+            platform::clear_password(request);
         }
     }
 }
@@ -186,6 +177,7 @@ pub struct Setting {
 
 // ---------------------------------------------------------------- settings
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 enum Kind {
     Address,
     Text,
@@ -199,72 +191,6 @@ struct Key {
     label: &'static str,
     kind: Kind,
 }
-/// The host options a local administrator may change, in display order.
-const KEYS: &[Key] = &[
-    Key {
-        name: "listen",
-        flag: "--listen",
-        label: "Listen address",
-        kind: Kind::Address,
-    },
-    Key {
-        name: "audio_source",
-        flag: "--audio-source",
-        label: "Desktop audio source",
-        kind: Kind::Text,
-    },
-    Key {
-        name: "clipboard",
-        flag: "--clipboard",
-        label: "Allow clipboard sharing",
-        kind: Kind::Flag,
-    },
-    Key {
-        name: "microphone",
-        flag: "--microphone",
-        label: "Offer a virtual microphone",
-        kind: Kind::Flag,
-    },
-    Key {
-        name: "max_sessions",
-        flag: "--max-sessions",
-        label: "Sessions at once",
-        kind: Kind::Number { min: 1, max: 8 },
-    },
-    Key {
-        name: "guest_approval_timeout",
-        flag: "--guest-approval-timeout",
-        label: "Guest approval timeout (s)",
-        kind: Kind::Number { min: 5, max: 600 },
-    },
-    Key {
-        name: "guest_idle_minutes",
-        flag: "--guest-idle-minutes",
-        label: "Disconnect idle guests after (min)",
-        kind: Kind::Number { min: 0, max: 1440 },
-    },
-    Key {
-        name: "bandwidth_cap",
-        flag: "--bandwidth-cap",
-        label: "Total video bitrate cap (kbit/s)",
-        kind: Kind::Number {
-            min: 0,
-            max: 1_000_000,
-        },
-    },
-    Key {
-        name: "virtual_display",
-        flag: "--virtual-display",
-        label: "Virtual display",
-        kind: Kind::Choice(&["never", "fallback", "always"]),
-    },
-    Key {
-        name: "privacy_mode",
-        flag: "--privacy-mode",
-        label: "Privacy mode",
-        kind: Kind::Choice(&["off", "request", "always"]),
-    },
-];
 
 fn validate(key: &str, value: &Value) -> Result<()> {
     let key = KEYS
@@ -458,8 +384,18 @@ async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, data: &[u8]) -> Resu
 /// Daemon to agent.
 #[derive(Serialize, Deserialize)]
 enum ToAgent {
-    Configure { accepting: bool, args: Vec<String> },
-    Admin { id: u64, request: Request },
+    Configure {
+        accepting: bool,
+        args: Vec<String>,
+    },
+    /// This user's session may not run the host; do not try again.
+    Refused {
+        reason: String,
+    },
+    Admin {
+        id: u64,
+        request: Request,
+    },
 }
 /// Agent to daemon.
 #[derive(Serialize, Deserialize)]
@@ -611,48 +547,13 @@ fn in_groups(user: &str, uid: u32, groups: &[String]) -> bool {
     })
 }
 
-/// Ask polkit whether the process behind an admin connection may do `action`.
-/// polkit shows that user's authentication dialog when a password is needed.
-async fn polkit(pid: u32, uid: u32, action: Action) -> Result<bool> {
-    use zbus::zvariant::Value as Variant;
-    // The start time ties the PID to this very process, as pkcheck does.
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).context("caller is gone")?;
-    let start: u64 = stat
-        .rsplit_once(')')
-        .and_then(|(_, rest)| rest.split_whitespace().nth(19))
-        .and_then(|field| field.parse().ok())
-        .context("cannot read the caller's start time")?;
-    let connection = zbus::Connection::system()
-        .await
-        .context("connect to the system bus")?;
-    let mut details: HashMap<&str, Variant> = HashMap::new();
-    details.insert("pid", Variant::U32(pid));
-    details.insert("start-time", Variant::U64(start));
-    details.insert("uid", Variant::I32(uid as i32));
-    let nothing: HashMap<&str, &str> = HashMap::new();
-    const ALLOW_USER_INTERACTION: u32 = 1;
-    let reply = connection
-        .call_method(
-            Some("org.freedesktop.PolicyKit1"),
-            "/org/freedesktop/PolicyKit1/Authority",
-            Some("org.freedesktop.PolicyKit1.Authority"),
-            "CheckAuthorization",
-            &(
-                ("unix-process", details),
-                action.id(),
-                nothing,
-                ALLOW_USER_INTERACTION,
-                "",
-            ),
-        )
-        .await
-        .context("ask polkit")?;
-    let (authorized, _challenge, _details): (bool, bool, HashMap<String, String>) =
-        reply.body().deserialize()?;
-    Ok(authorized)
-}
-
-async fn authorized(private: bool, pid: Option<i32>, uid: u32, action: Action) -> Result<bool> {
+async fn authorized(
+    private: bool,
+    pid: Option<i32>,
+    uid: u32,
+    token: Vec<u8>,
+    action: Action,
+) -> Result<bool> {
     let own = unsafe { libc::geteuid() };
     if private {
         return Ok(uid == own);
@@ -661,8 +562,8 @@ async fn authorized(private: bool, pid: Option<i32>, uid: u32, action: Action) -
     if uid == 0 || action == Action::Status {
         return Ok(true);
     }
-    let pid = pid.context("caller has no process id")?;
-    tokio::time::timeout(PROMPT, polkit(pid as u32, uid, action))
+
+    tokio::time::timeout(PROMPT, platform::authorize(pid, uid, token, action))
         .await
         .context("authorization timed out")?
 }
@@ -672,6 +573,14 @@ async fn admin(daemon: Arc<Mutex<Daemon>>, mut stream: UnixStream) -> Result<()>
     let frame = tokio::time::timeout(Duration::from_secs(15), read_frame(&mut stream)).await??;
     let mut call: Call = serde_json::from_slice(&frame)?;
     drop(frame);
+    // macOS: the caller's authorization, which the password prompt extends.
+    let token = if platform::SENDS_TOKEN {
+        tokio::time::timeout(Duration::from_secs(15), read_frame(&mut stream))
+            .await??
+            .to_vec()
+    } else {
+        Vec::new()
+    };
     let mut reply = Reply::default();
     let (private, owner) = {
         let daemon = daemon.lock().await;
@@ -684,7 +593,7 @@ async fn admin(daemon: Arc<Mutex<Daemon>>, mut stream: UnixStream) -> Result<()>
         )
     };
     let action = call.action(owner);
-    match authorized(private, credentials.pid(), credentials.uid(), action).await {
+    match authorized(private, credentials.pid(), credentials.uid(), token, action).await {
         Ok(true) => match handle(&daemon, &mut call).await {
             Ok(handled) => reply = handled,
             Err(error) => reply.error = Some(format!("{error:#}")),
@@ -785,7 +694,15 @@ async fn agent_link(daemon: Arc<Mutex<Daemon>>, stream: UnixStream) -> Result<()
             daemon.config.system.users.contains(&user)
                 || in_groups(&user, uid, &daemon.config.system.groups)
         };
-        ensure!(allowed, "user {user} may not run this computer's host");
+        if !allowed {
+            let reason = format!("user {user} may not run this computer's host");
+            let message = serde_json::to_vec(&ToAgent::Refused {
+                reason: reason.clone(),
+            })?;
+            drop(daemon);
+            let _ = write_frame(&mut writer, &message).await;
+            anyhow::bail!(reason);
+        }
         // One desktop at a time. The same user's new session replaces the old.
         ensure!(
             daemon.agent.as_ref().is_none_or(|a| a.uid == uid),
@@ -869,6 +786,10 @@ fn bind(path: &Path, mode: u32) -> Result<UnixListener> {
 }
 
 pub async fn run(options: Options) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if let Some(command) = options.command {
+        return service_command(command);
+    }
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(&options.runtime_dir)?;
     std::fs::create_dir_all(&options.state_dir)?;
@@ -948,12 +869,7 @@ impl Host {
     }
     fn start(&mut self, identity: &Path) -> Result<()> {
         let child = tokio::process::Command::new(crate::self_exe()?)
-            .arg("host")
-            .args(&self.args)
-            .arg("--identity-dir")
-            .arg(identity)
-            .arg("--restore-token")
-            .arg(identity.join("portal-restore.json"))
+            .args(platform::host_arguments(&self.args, identity))
             .kill_on_drop(true)
             .spawn()
             .context("start the host")?;
@@ -965,10 +881,24 @@ impl Host {
 
 /// `teleport agent`: runs in the desktop session and keeps the host running
 /// as the daemon directs. The host survives a daemon restart.
+/// The daemon will not let this user's session run the host.
+#[derive(Debug)]
+struct Refused(String);
+impl std::fmt::Display for Refused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+impl std::error::Error for Refused {}
+
 pub async fn agent(options: AgentOptions) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if options.user_log {
+        platform::user_log()?;
+    }
     let identity = match options.identity_dir {
         Some(directory) => directory,
-        None => crate::host_admin::default_directory()?,
+        None => platform::default_identity()?,
     };
     let socket = options.runtime_dir.join("agent.sock");
     let mut host = Host {
@@ -988,6 +918,10 @@ pub async fn agent(options: AgentOptions) -> Result<()> {
         tokio::select! {
             result = link => {
                 if let Err(error) = result {
+                    if error.is::<Refused>() {
+                        tracing::error!("{error}; not trying again");
+                        break;
+                    }
                     tracing::warn!("teleport daemon unavailable: {error:#}");
                 }
             }
@@ -1025,6 +959,7 @@ async fn serve_daemon(stream: UnixStream, identity: &Path, host: &mut Host) -> R
             frame = read_frame(&mut reader) => {
                 let frame = frame?;
                 match serde_json::from_slice(&frame)? {
+                    ToAgent::Refused { reason } => return Err(Refused(reason).into()),
                     ToAgent::Configure { accepting, args } => {
                         let restart = args != host.args;
                         host.accepting = accepting;
@@ -1046,13 +981,13 @@ async fn serve_daemon(stream: UnixStream, identity: &Path, host: &mut Host) -> R
                         let sender = sender.clone();
                         tokio::spawn(async move {
                             let result = tokio::task::spawn_blocking(move || {
-                                let result = crate::host_admin::call(&directory, &request);
-                                request.clear_password();
+                                let result = platform::host_call(&directory, &request);
+                                platform::clear_password(&mut request);
                                 result
                             })
                             .await;
                             let (response, error) = match result {
-                                Ok(Ok(response)) => (serde_json::to_value(response).ok(), None),
+                                Ok(Ok(response)) => (Some(response), None),
                                 Ok(Err(error)) => (None, Some(format!("{error:#}"))),
                                 Err(error) => (None, Some(error.to_string())),
                             };
@@ -1106,18 +1041,44 @@ pub fn directory() -> Option<PathBuf> {
 /// requests go to this user's own host: no daemon runs, or it has no desktop
 /// session's agent while this user runs a session host of their own (the
 /// user unit of installs older than the daemon; `teleport host` by hand).
+#[cfg(target_os = "linux")]
 pub fn serving() -> Option<PathBuf> {
     let directory = directory()?;
     let agent = call(&directory, &Call::State)
         .ok()
         .and_then(|reply| reply.state)
         .is_some_and(|state| state.user.is_some());
-    let own_host = || {
-        crate::host_admin::default_directory().is_ok_and(|own| {
-            std::os::unix::net::UnixStream::connect(own.join("admin.sock")).is_ok()
-        })
+    (agent || !platform::own_host()).then_some(directory)
+}
+
+/// `host-admin service ACTION` as a request.
+pub fn service_call(action: &str) -> Call {
+    match action {
+        "start" => Call::SetAccepting(true),
+        "stop" => Call::SetAccepting(false),
+        _ => Call::State,
+    }
+}
+
+/// `host-admin config [KEY [VALUE|--reset]]` as a request.
+pub fn config_call(key: Option<&str>, value: Option<&str>, reset: bool) -> Result<Call> {
+    let Some(key) = key else {
+        return Ok(Call::State);
     };
-    (agent || !own_host()).then_some(directory)
+    ensure!(
+        reset || value.is_some(),
+        "give a value, or --reset to return to the system's value"
+    );
+    Ok(Call::SetConfig {
+        key: key.to_owned(),
+        // Numbers and true/false as such; everything else is text.
+        value: value.map(|text| {
+            serde_json::from_str::<Value>(text)
+                .ok()
+                .filter(|v| v.is_boolean() || v.is_u64())
+                .unwrap_or_else(|| text.into())
+        }),
+    })
 }
 
 /// One request to the daemon. May wait for the user to answer a password
@@ -1145,6 +1106,11 @@ pub fn call_value(directory: &Path, call: &impl Serialize) -> Result<Reply> {
     ensure!(data.len() <= 8192, "request too large");
     stream.write_all(&(data.len() as u32).to_be_bytes())?;
     stream.write_all(&data)?;
+    if platform::SENDS_TOKEN {
+        let token = platform::client_token();
+        stream.write_all(&(token.len() as u32).to_be_bytes())?;
+        stream.write_all(&token)?;
+    }
     let mut length = [0; 4];
     stream.read_exact(&mut length)?;
     let length = u32::from_be_bytes(length) as usize;
@@ -1158,7 +1124,7 @@ pub fn call_value(directory: &Path, call: &impl Serialize) -> Result<Reply> {
     Ok(reply)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

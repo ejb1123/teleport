@@ -1,0 +1,205 @@
+//! Linux: polkit decides, the host has its own admin socket, and systemd
+//! provides the directories.
+use super::{Action, Key, Kind};
+use anyhow::{Context, Result};
+use std::{
+    collections::HashMap,
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
+
+pub use crate::host_admin::Request;
+
+pub const RUNTIME_DIR: &str = "/run/teleport";
+pub const STATE_DIR: &str = "/var/lib/teleport";
+pub const CONFIG: &str = "/etc/teleport/host.json";
+/// Whether admin requests carry an authorization token (macOS).
+pub const SENDS_TOKEN: bool = false;
+
+/// The host options a local administrator may change, in display order.
+pub const KEYS: &[Key] = &[
+    Key {
+        name: "listen",
+        flag: "--listen",
+        label: "Listen address",
+        kind: Kind::Address,
+    },
+    Key {
+        name: "audio_source",
+        flag: "--audio-source",
+        label: "Desktop audio source",
+        kind: Kind::Text,
+    },
+    Key {
+        name: "clipboard",
+        flag: "--clipboard",
+        label: "Allow clipboard sharing",
+        kind: Kind::Flag,
+    },
+    Key {
+        name: "microphone",
+        flag: "--microphone",
+        label: "Offer a virtual microphone",
+        kind: Kind::Flag,
+    },
+    Key {
+        name: "max_sessions",
+        flag: "--max-sessions",
+        label: "Sessions at once",
+        kind: Kind::Number { min: 1, max: 8 },
+    },
+    Key {
+        name: "guest_approval_timeout",
+        flag: "--guest-approval-timeout",
+        label: "Guest approval timeout (s)",
+        kind: Kind::Number { min: 5, max: 600 },
+    },
+    Key {
+        name: "guest_idle_minutes",
+        flag: "--guest-idle-minutes",
+        label: "Disconnect idle guests after (min)",
+        kind: Kind::Number { min: 0, max: 1440 },
+    },
+    Key {
+        name: "bandwidth_cap",
+        flag: "--bandwidth-cap",
+        label: "Total video bitrate cap (kbit/s)",
+        kind: Kind::Number {
+            min: 0,
+            max: 1_000_000,
+        },
+    },
+    Key {
+        name: "virtual_display",
+        flag: "--virtual-display",
+        label: "Virtual display",
+        kind: Kind::Choice(&["never", "fallback", "always"]),
+    },
+    Key {
+        name: "privacy_mode",
+        flag: "--privacy-mode",
+        label: "Privacy mode",
+        kind: Kind::Choice(&["off", "request", "always"]),
+    },
+];
+
+/// The authorization a host request needs. `owner`: the caller is the user
+/// whose desktop the host shares.
+pub fn host_action(request: &Request, owner: bool) -> Action {
+    match request {
+        Request::Status | Request::Sessions => Action::Status,
+        Request::OpenPairing
+        | Request::SetPassword { .. }
+        | Request::DisablePassword
+        | Request::RequireU2f { .. }
+        | Request::DisableU2f
+        | Request::RevokeDevice { .. }
+        | Request::RevokeAllDevices => Action::Accounts,
+        Request::OpenSupport
+        | Request::OpenSupportWith { .. }
+        | Request::ClosePairing
+        | Request::CreateInvite { .. }
+        | Request::RevokeInvite { .. }
+        | Request::AnswerGuest { .. }
+        | Request::Kick { .. }
+        | Request::SetGuest { .. }
+        | Request::TakeControl
+        | Request::ReleaseControl => {
+            if owner {
+                Action::Sessions
+            } else {
+                Action::SessionsOther
+            }
+        }
+    }
+}
+
+pub fn clear_password(request: &mut Request) {
+    request.clear_password();
+}
+
+/// Pass a request to the host that the agent runs.
+pub fn host_call(identity: &Path, request: &Request) -> Result<serde_json::Value> {
+    Ok(serde_json::to_value(crate::host_admin::call(
+        identity, request,
+    )?)?)
+}
+
+pub fn default_identity() -> Result<PathBuf> {
+    crate::host_admin::default_directory()
+}
+
+/// `teleport` arguments that start the host with the daemon's options.
+pub fn host_arguments(args: &[String], identity: &Path) -> Vec<OsString> {
+    let mut command: Vec<OsString> = vec!["host".into()];
+    command.extend(args.iter().map(OsString::from));
+    command.extend([
+        "--identity-dir".into(),
+        identity.into(),
+        "--restore-token".into(),
+        identity.join("portal-restore.json").into(),
+    ]);
+    command
+}
+
+/// Whether this user runs a session host of their own, reachable without
+/// the daemon (the user unit of installs older than the daemon).
+pub fn own_host() -> bool {
+    default_identity()
+        .is_ok_and(|own| std::os::unix::net::UnixStream::connect(own.join("admin.sock")).is_ok())
+}
+
+pub fn client_token() -> Vec<u8> {
+    Vec::new()
+}
+
+/// Whether the process behind an admin connection may do `action`.
+pub async fn authorize(
+    pid: Option<i32>,
+    uid: u32,
+    _token: Vec<u8>,
+    action: Action,
+) -> Result<bool> {
+    polkit(pid.context("caller has no process id")? as u32, uid, action).await
+}
+
+/// Ask polkit whether the process behind an admin connection may do `action`.
+/// polkit shows that user's authentication dialog when a password is needed.
+async fn polkit(pid: u32, uid: u32, action: Action) -> Result<bool> {
+    use zbus::zvariant::Value as Variant;
+    // The start time ties the PID to this very process, as pkcheck does.
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).context("caller is gone")?;
+    let start: u64 = stat
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().nth(19))
+        .and_then(|field| field.parse().ok())
+        .context("cannot read the caller's start time")?;
+    let connection = zbus::Connection::system()
+        .await
+        .context("connect to the system bus")?;
+    let mut details: HashMap<&str, Variant> = HashMap::new();
+    details.insert("pid", Variant::U32(pid));
+    details.insert("start-time", Variant::U64(start));
+    details.insert("uid", Variant::I32(uid as i32));
+    let nothing: HashMap<&str, &str> = HashMap::new();
+    const ALLOW_USER_INTERACTION: u32 = 1;
+    let reply = connection
+        .call_method(
+            Some("org.freedesktop.PolicyKit1"),
+            "/org/freedesktop/PolicyKit1/Authority",
+            Some("org.freedesktop.PolicyKit1.Authority"),
+            "CheckAuthorization",
+            &(
+                ("unix-process", details),
+                action.id(),
+                nothing,
+                ALLOW_USER_INTERACTION,
+                "",
+            ),
+        )
+        .await
+        .context("ask polkit")?;
+    let (authorized, _challenge, _details): (bool, bool, HashMap<String, String>) =
+        reply.body().deserialize()?;
+    Ok(authorized)
+}
