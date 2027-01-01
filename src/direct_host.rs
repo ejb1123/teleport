@@ -273,16 +273,18 @@ async fn refuse(request: moq_native::Request) {
     };
     tokio::spawn(async move {
         let _permit = permit;
-        // The handshake is part of what the linger bounds.
-        let session = tokio::time::timeout(
-            crate::refusal::LINGER,
-            request.with_publisher(&outgoing).ok(),
-        )
-        .await;
+        // The handshake and the wait share one linger.
+        let deadline = crate::refusal::deadline();
+        let session =
+            tokio::time::timeout_at(deadline, request.with_publisher(&outgoing).ok()).await;
         if let Ok(Ok(session)) = session {
-            crate::refusal::linger(published, async move {
-                session.closed().await;
-            })
+            crate::refusal::linger_until(
+                published,
+                async move {
+                    session.closed().await;
+                },
+                deadline,
+            )
             .await;
         }
     });

@@ -10,6 +10,10 @@
 //!
 //! * `<session>/hello`   client → host: `e2e::ClientHello`
 //! * `<session>/reply`   host → client: `e2e::HostReply`
+//! * `<session>/refused` host → client, in place of a reply or a session: a
+//!   [`protocol::Refused`] signed by the host's key over the client's
+//!   ephemeral ([`SignedRefusal`]), so the card can say why (sign in again,
+//!   ticket used) instead of retrying a host that will keep saying no
 //! * `<session>/confirm` client → host: sealed key confirmation (and device
 //!   signature), see `e2e::PendingSession`
 //! * `<session>/controls` client → host: sealed input/pointer/agent tracks
@@ -554,6 +558,156 @@ async fn connect_as(
     })
 }
 
+/// Where the host answers a hello it turns away (see the module docs).
+const REFUSED: &str = "refused";
+/// Label of a relay refusal's signature (distinct from every other use of
+/// the host key, see [`e2e::HostIdentity::sign_labeled`]).
+const REFUSAL_LABEL: &[u8] = b"teleport-e2e-v1 relay refusal";
+
+/// A host's refusal of one relayed hello. The relay (or anyone else on its
+/// namespace) cannot forge one: it is signed with the pinned host key over
+/// the hello's ephemeral, so it is neither movable to another session nor
+/// replayable. A client ignores one that does not verify.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SignedRefusal {
+    /// The `protocol::Refused` JSON, as signed.
+    refused: Vec<u8>,
+    certificate: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+fn refusal_message(client_ephemeral: &[u8], refused: &[u8]) -> Vec<u8> {
+    let mut message = Vec::with_capacity(8 + client_ephemeral.len() + refused.len());
+    for part in [client_ephemeral, refused] {
+        message.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        message.extend_from_slice(part);
+    }
+    message
+}
+
+#[cfg(target_os = "linux")]
+fn sign_refusal(
+    identity: &e2e::HostIdentity,
+    client_ephemeral: &[u8],
+    refused: &protocol::Refused,
+) -> Result<Vec<u8>> {
+    let refused = serde_json::to_vec(refused)?;
+    let signature =
+        identity.sign_labeled(REFUSAL_LABEL, &refusal_message(client_ephemeral, &refused))?;
+    Ok(serde_json::to_vec(&SignedRefusal {
+        refused,
+        certificate: identity.certificate().to_vec(),
+        signature,
+    })?)
+}
+
+/// The refusal in `bytes`, if the pinned host signed it for this hello.
+fn open_refusal(
+    bytes: &[u8],
+    client_ephemeral: &[u8],
+    pinned_fingerprint: &str,
+) -> Result<protocol::Refused> {
+    let signed: SignedRefusal = serde_json::from_slice(bytes).context("malformed refusal")?;
+    e2e::verify_labeled(
+        &signed.certificate,
+        pinned_fingerprint,
+        REFUSAL_LABEL,
+        &refusal_message(client_ephemeral, &signed.refused),
+        &signed.signature,
+    )?;
+    protocol::Refused::parse(&signed.refused).context("malformed refusal")
+}
+
+/// Turn a relayed hello away with a reason, in the background: the
+/// refusal stays up until the client leaves (its hello broadcast ends) or
+/// [`crate::refusal::LINGER`], within the host's bound on refusals held at
+/// once ([`crate::refusal::permit`]; past it the hello gets no answer, and
+/// the client retries as before). Signalling hellos are never answered:
+/// their client falls back to the relay path, which is.
+#[cfg(target_os = "linux")]
+fn refuse_hello(
+    outgoing: &moq_net::origin::Producer,
+    identity: &e2e::HostIdentity,
+    session_id: &str,
+    hello: &e2e::ClientHello,
+    hello_broadcast: moq_net::broadcast::Consumer,
+    refused: protocol::Refused,
+) {
+    tracing::warn!(refusal = %refused.refused, "refused a relayed client");
+    let Some(permit) = crate::refusal::permit() else {
+        return;
+    };
+    let signed = match sign_refusal(identity, &hello.ephemeral, &refused) {
+        Ok(signed) => signed,
+        Err(error) => {
+            tracing::warn!(error = format!("{error:#}"), "relayed refusal not signed");
+            return;
+        }
+    };
+    let (outgoing, path) = (outgoing.clone(), format!("{session_id}/{REFUSED}"));
+    tokio::spawn(async move {
+        let _permit = permit;
+        let Ok(published) = publish_one(&outgoing, &path, signed).await else {
+            return;
+        };
+        let _ = tokio::time::timeout(crate::refusal::LINGER, hello_broadcast.closed()).await;
+        drop(published);
+    });
+}
+
+/// The client's side of [`refuse_hello`]: resolves with the host's refusal
+/// of this session, once one that verifies arrives (never otherwise).
+fn watch_refusal(
+    incoming: &moq_net::origin::Producer,
+    session_id: &str,
+    client_ephemeral: Vec<u8>,
+    pinned_fingerprint: String,
+) -> (
+    AbortOnDrop,
+    tokio::sync::watch::Receiver<Option<protocol::Refused>>,
+) {
+    let (sender, receiver) = tokio::sync::watch::channel(None);
+    let origin = incoming.consume();
+    let path = format!("{session_id}/{REFUSED}");
+    let task = tokio::spawn(async move {
+        let broadcast = origin
+            .announced_broadcast(path.as_str())
+            .await
+            .context("relay closed")?;
+        let bytes = read_one(&broadcast).await?;
+        match open_refusal(&bytes, &client_ephemeral, &pinned_fingerprint) {
+            Ok(refused) => {
+                let _ = sender.send(Some(refused));
+                // Kept open: `sender` going would read as "never refused".
+                std::future::pending::<()>().await;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    "ignored a relayed refusal that does not verify"
+                );
+            }
+        }
+        Ok(())
+    });
+    (AbortOnDrop(task), receiver)
+}
+
+/// Resolves with the refusal `watch` carries; never if there is none.
+pub async fn refused(
+    watch: &tokio::sync::watch::Receiver<Option<protocol::Refused>>,
+) -> protocol::Refused {
+    let mut watch = watch.clone();
+    let refused = match watch.wait_for(Option::is_some).await {
+        Ok(refused) => refused.clone(),
+        Err(_) => None,
+    };
+    match refused {
+        Some(refused) => refused,
+        None => std::future::pending().await,
+    }
+}
+
 /// Publish one message; the returned handles must outlive its reader.
 pub(crate) async fn publish_one(
     origin: &moq_net::origin::Producer,
@@ -636,6 +790,9 @@ pub struct ClientSession {
     pub outgoing: moq_net::origin::Producer,
     /// `desktop` is announced here (opened by the bridge).
     pub incoming: moq_net::origin::Producer,
+    /// The host's refusal, should it turn the session away after the
+    /// confirmation (a ticket already used): see [`refused`].
+    pub refusal: tokio::sync::watch::Receiver<Option<protocol::Refused>>,
     _bridges: Vec<AbortOnDrop>,
     _handshake: (
         (moq_net::broadcast::Producer, moq_net::track::Producer),
@@ -670,6 +827,13 @@ pub async fn client(
         (Some(_), None) => anyhow::bail!("a ticket session needs its client key"),
         (None, device) => ClientHandshake::new(&pairing.token, request, device)?,
     };
+    // Watched before the hello goes out, so no refusal is missed.
+    let (refusal_watch, refusal) = watch_refusal(
+        &link.incoming,
+        &session_id,
+        handshake.hello().ephemeral.clone(),
+        pairing.fingerprint.clone(),
+    );
     let hello = publish_one(
         &link.outgoing,
         &format!("{session_id}/hello"),
@@ -684,6 +848,7 @@ pub async fn client(
                 let broadcast = broadcast.context("relay closed before the host replied")?;
                 read_one(&broadcast).await
             }
+            refused = refused(&refusal) => Err(crate::refusal::error(&refused)),
             error = link.session.closed() => {
                 anyhow::bail!("relay closed the connection: {error} (check --relay-key)")
             }
@@ -747,7 +912,8 @@ pub async fn client(
         link,
         outgoing,
         incoming,
-        _bridges: vec![AbortOnDrop(export), AbortOnDrop(import)],
+        refusal,
+        _bridges: vec![AbortOnDrop(export), AbortOnDrop(import), refusal_watch],
         _handshake: (hello, confirm),
     })
 }
@@ -873,8 +1039,22 @@ pub async fn intake(
             // A ticket hello: no stored credential to identify; the sealed
             // ticket in the confirmation authorizes the session (docs/tickets.md).
             if hello.ticket {
-                if signalling || !access.tickets_enabled() {
-                    tracing::warn!("rejected a relayed ticket hello (signalling, or no trusted issuer)");
+                if signalling {
+                    tracing::warn!("rejected a relayed ticket hello for signalling");
+                    return;
+                }
+                if !access.tickets_enabled() {
+                    refuse_hello(
+                        &outgoing,
+                        &identity,
+                        &session_id,
+                        &hello,
+                        broadcast,
+                        protocol::Refused::new(
+                            protocol::Refusal::AuthRejected,
+                            Some("This host does not accept session tickets."),
+                        ),
+                    );
                     return;
                 }
                 let Ok((reply, pending)) = identity.respond(&hello, &e2e::TICKET_HELLO) else {
@@ -915,6 +1095,14 @@ pub async fn intake(
                     Ok(Ok(done)) => done,
                     Ok(Err(error)) => {
                         tracing::warn!(error = format!("{error:#}"), "relayed ticket refused");
+                        refuse_hello(
+                            &outgoing,
+                            &identity,
+                            &session_id,
+                            &hello,
+                            broadcast,
+                            protocol::Refused::new(crate::refusal::of(&error), None),
+                        );
                         return;
                     }
                     Err(_) => {
@@ -947,6 +1135,16 @@ pub async fn intake(
                 .collect();
             let Some(index) = e2e::HostIdentity::identify(&hello, &hashes) else {
                 tracing::warn!("rejected unauthorized relayed client");
+                if !signalling {
+                    refuse_hello(
+                        &outgoing,
+                        &identity,
+                        &session_id,
+                        &hello,
+                        broadcast,
+                        protocol::Refused::new(protocol::Refusal::AuthRejected, None),
+                    );
+                }
                 return;
             };
             let candidate = candidates.swap_remove(index);
@@ -954,6 +1152,19 @@ pub async fn intake(
                 tracing::warn!(
                     "refused relayed credential without a device key (--relay-require-device-key); re-enroll the device"
                 );
+                if !signalling {
+                    refuse_hello(
+                        &outgoing,
+                        &identity,
+                        &session_id,
+                        &hello,
+                        broadcast,
+                        protocol::Refused::new(
+                            protocol::Refusal::AuthRejected,
+                            Some("This host needs this device to be paired again."),
+                        ),
+                    );
+                }
                 return;
             }
             let (credential, device_key) = (candidate.hash, candidate.device_key);
@@ -1117,6 +1328,71 @@ pub fn host(link: &Link, accepted: &Accepted) -> Result<HostSession> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refusal that does not verify (here: not even signed) is ignored:
+    /// the watch ends without one, so the attempt goes on as before.
+    #[tokio::test]
+    async fn an_unsigned_relayed_refusal_is_ignored() -> Result<()> {
+        let origin = moq_net::Origin::random().produce();
+        let (mut watch, refusal) = watch_refusal(&origin, "s1", vec![7; 32], "ab".repeat(32));
+        let forged = serde_json::to_vec(&protocol::Refused::new(
+            protocol::Refusal::AuthRejected,
+            None,
+        ))?;
+        let _published = publish_one(&origin, "s1/refused", forged).await?;
+        (&mut watch.0).await??;
+        assert!(refusal.borrow().is_none());
+        Ok(())
+    }
+
+    /// A host's refusal through the relay, as `intake` signs and publishes
+    /// it, reads back on the client as a typed refusal: a sign-in the card
+    /// asks for, not a host it retries every few seconds.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_relayed_refusal_reaches_the_client_typed() -> Result<()> {
+        use crate::connection::{Failure, Kind, Machine, State, failure};
+        let host = |name: &str| {
+            let certified = rcgen::generate_simple_self_signed(vec![name.into()]).unwrap();
+            let der = certified.cert.der().to_vec();
+            let fingerprint = hex(ring::digest::digest(&ring::digest::SHA256, &der).as_ref());
+            (
+                e2e::HostIdentity::new(der, &certified.signing_key.serialize_der()).unwrap(),
+                fingerprint,
+            )
+        };
+        let (identity, fingerprint) = host("teleport.local");
+        let ephemeral = vec![7; 32];
+        let expected = protocol::Refused::new(protocol::Refusal::SingleUseSpent, None);
+        let signed = sign_refusal(&identity, &ephemeral, &expected)?;
+        // Bound to this hello and this host.
+        assert!(open_refusal(&signed, &[8; 32], &fingerprint).is_err());
+        let (_, other) = host("other.local");
+        assert!(open_refusal(&signed, &ephemeral, &other).is_err());
+
+        let origin = moq_net::Origin::random().produce();
+        let (_watch, refusal) = watch_refusal(&origin, "s1", ephemeral, fingerprint);
+        let _published = publish_one(&origin, "s1/refused", signed).await?;
+        let read = refused(&refusal).await;
+        assert_eq!(read, expected);
+        let error = crate::refusal::error(&read);
+        assert_eq!(
+            failure(&error),
+            Some(Failure::Refused(protocol::Refusal::SingleUseSpent))
+        );
+        let (mut machine, _) = Machine::start(Kind {
+            auto: true,
+            single_use: false,
+            agent: false,
+        });
+        machine.failed(
+            failure(&error),
+            format!("{error:#}"),
+            std::time::Instant::now(),
+        );
+        assert_eq!(machine.state(), &State::SignIn);
+        Ok(())
+    }
 
     #[test]
     fn namespace_is_stable_hex_and_not_the_fingerprint() {

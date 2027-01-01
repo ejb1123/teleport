@@ -931,7 +931,7 @@ fn transport() -> Result<Arc<quinn::TransportConfig>> {
     Ok(Arc::new(transport))
 }
 
-fn crypto_provider() -> Arc<quinn::rustls::crypto::CryptoProvider> {
+pub(crate) fn crypto_provider() -> Arc<quinn::rustls::crypto::CryptoProvider> {
     Arc::new(quinn::rustls::crypto::ring::default_provider())
 }
 
@@ -939,9 +939,12 @@ fn crypto_provider() -> Arc<quinn::rustls::crypto::CryptoProvider> {
 /// path's `--fingerprint` verification, and checks the TLS 1.3 handshake
 /// signature with it.
 #[derive(Debug)]
-struct Pinned {
-    fingerprint: [u8; 32],
-    provider: Arc<quinn::rustls::crypto::CryptoProvider>,
+pub(crate) struct Pinned {
+    pub(crate) fingerprint: [u8; 32],
+    pub(crate) provider: Arc<quinn::rustls::crypto::CryptoProvider>,
+    /// Set when a host presented another certificate (`crate::direct_dial`
+    /// tells the user the host's identity changed instead of retrying).
+    pub(crate) mismatch: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl quinn::rustls::client::danger::ServerCertVerifier for Pinned {
@@ -958,6 +961,9 @@ impl quinn::rustls::client::danger::ServerCertVerifier for Pinned {
         if bool::from(actual.as_ref().ct_eq(&self.fingerprint)) {
             Ok(quinn::rustls::client::danger::ServerCertVerified::assertion())
         } else {
+            if let Some(mismatch) = &self.mismatch {
+                mismatch.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             Err(quinn::rustls::Error::InvalidCertificate(
                 quinn::rustls::CertificateError::ApplicationVerificationFailure,
             ))
@@ -1006,6 +1012,7 @@ fn client_config(fingerprint: &str) -> Result<quinn::ClientConfig> {
         .with_custom_certificate_verifier(Arc::new(Pinned {
             fingerprint,
             provider,
+            mismatch: None,
         }))
         .with_no_client_auth();
     tls.alpn_protocols = alpns()?;

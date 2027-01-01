@@ -53,17 +53,37 @@ pub fn publish(outgoing: &moq_net::origin::Producer, refused: &Refused) -> Resul
 }
 
 /// Keep `published` until `gone` (the client left) or [`LINGER`].
+#[cfg(target_os = "linux")]
 pub async fn linger(published: Published, gone: impl std::future::Future<Output = ()>) {
-    linger_at_most(published, gone, LINGER).await;
+    linger_until(published, gone, deadline()).await;
 }
 
-async fn linger_at_most(
+/// The end of a refused connection's [`LINGER`], counted from now: the
+/// connection's handshake and the wait for the client to leave share it
+/// ([`linger_until`]), so a refusal never holds the host longer.
+pub fn deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + LINGER
+}
+
+/// Keep `published` until `gone` or `deadline` ([`deadline`]).
+pub async fn linger_until(
     published: Published,
     gone: impl std::future::Future<Output = ()>,
-    limit: Duration,
+    deadline: tokio::time::Instant,
 ) {
-    let _ = tokio::time::timeout(limit, gone).await;
+    let _ = tokio::time::timeout_at(deadline, gone).await;
     drop(published);
+}
+
+/// A connection attempt that `refused` ended, marked
+/// [`Failure::Refused`](crate::connection::Failure::Refused) so the card can
+/// say why and offer what fixes it (direct and relayed alike).
+pub fn error(refused: &Refused) -> anyhow::Error {
+    let reason = match &refused.text {
+        Some(text) => format!("{}: {text}", refused.refused),
+        None => refused.refused.to_string(),
+    };
+    anyhow::anyhow!(reason).context(crate::connection::Failure::Refused(refused.refused))
 }
 
 /// The [`Refusal`](crate::protocol::Refusal) a failed credential check carries (`access` marks
@@ -112,7 +132,23 @@ mod tests {
         );
         // The client leaving ends the linger: without that signal this
         // would wait a day.
-        linger_at_most(published, async {}, Duration::from_secs(86_400)).await;
+        linger_until(
+            published,
+            async {},
+            tokio::time::Instant::now() + Duration::from_secs(86_400),
+        )
+        .await;
+        Ok(())
+    }
+
+    /// The handshake used the linger up: nothing is left for the wait.
+    #[tokio::test]
+    async fn the_handshake_and_the_wait_share_one_linger() -> Result<()> {
+        let outgoing = moq_net::Origin::random().produce();
+        let published = publish(&outgoing, &Refused::new(Refusal::AuthRejected, None))?;
+        let spent = tokio::time::Instant::now();
+        linger_until(published, std::future::pending(), spent).await;
+        assert!(deadline() - tokio::time::Instant::now() <= LINGER);
         Ok(())
     }
 
@@ -121,7 +157,12 @@ mod tests {
         let outgoing = moq_net::Origin::random().produce();
         let published = publish(&outgoing, &Refused::new(Refusal::AuthRejected, None))?;
         // The bound applies without the client: with none left, at once.
-        linger_at_most(published, std::future::pending(), Duration::ZERO).await;
+        linger_until(
+            published,
+            std::future::pending(),
+            tokio::time::Instant::now(),
+        )
+        .await;
         Ok(())
     }
 
