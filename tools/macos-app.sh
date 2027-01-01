@@ -168,13 +168,26 @@ nix_dlopens() {
         sort -u | grep -vxF -f <(otool -l "$1" | awk '$1 == "name" || $1 == "path" { print $2 }'; echo /) || true
 }
 
+# Library names that may be bundled twice, from two different store paths.
+# nixpkgs' Darwin libiconv and GNU libiconv are both libiconv.2.dylib, with
+# different symbols, and different dependents need each. Any other name
+# seen twice is fatal: two copies of GLib, GStreamer or FFmpeg in one
+# process each keep their own type registry and globals, so the app would
+# break at run time (a GObject type registered twice, a plugin loaded
+# against the other copy) rather than at build time.
+duplicate_allowed() {
+    case "$1" in
+    libiconv.2.dylib) return 0 ;;
+    *) return 1 ;;
+    esac
+}
+
 # Copies a store library into Frameworks under the name it is referred to by,
-# then its dependencies, recursively. Two different libraries with one name
-# (nixpkgs' Darwin libiconv and GNU libiconv are both libiconv.2.dylib, with
-# different symbols) each get their own copy: the later one is bundled as
-# NAME-HASH.REST (libiconv-np8ldxal.2.dylib), and each dependent is pointed
-# at the copy of the library it was linked against when install names are
-# rewritten below.
+# then its dependencies, recursively. Two different libraries with an
+# allowed duplicate name (duplicate_allowed) each get their own copy: the
+# later one is bundled as NAME-HASH.REST (libiconv-np8ldxal.2.dylib), and
+# each dependent is pointed at the copy of the library it was linked
+# against when install names are rewritten below.
 bundle_lib() {
     local dep=$1 src name dest stem
     [ -f "$dep" ] || die "missing dependency $dep"
@@ -187,6 +200,10 @@ bundle_lib() {
         /nix/store/*) ;;
         *) die "$dep ($src) is named like the bundled $name but is not in /nix/store" ;;
         esac
+        duplicate_allowed "$name" ||
+            die "two different libraries named $name: $(bundled_source "$contents/Frameworks/$name")" \
+                "and $src (a second copy of one library must not ship; if both are really" \
+                "needed, add $name to duplicate_allowed with the reason)"
         stem=${name%%.*}
         dest=$contents/Frameworks/$stem-$(echo "${src#/nix/store/}" | cut -c 1-8)${name#"$stem"}
         if [ -e "$dest" ] || [ -L "$dest" ]; then
