@@ -294,6 +294,41 @@ pub enum AdminCommand {
 pub const SETUP_ADVICE: &str =
     "Set up an account to share this Mac: open Teleport → Settings → This Mac → Account.";
 
+/// The command as this user typed it: `teleport-desktop` when Homebrew
+/// linked it so, `teleport` from a Nix profile, the full path when run
+/// from inside the app.
+pub fn command_name() -> String {
+    command_name_from(std::env::args_os().next().as_deref().map(Path::new))
+}
+
+fn command_name_from(argv0: Option<&Path>) -> String {
+    let Some(path) = argv0 else {
+        return "teleport".into();
+    };
+    // Inside the app bundle the short name is not on PATH.
+    if path.to_string_lossy().contains(".app/Contents/MacOS/") {
+        return path.display().to_string();
+    }
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "teleport".into())
+}
+
+/// What to say when the service refused a change from this user: it
+/// needs an administrator, and where to get one.
+fn not_authorized(command: &str, changes: bool) -> String {
+    let again = if changes {
+        format!(" or run the same command with sudo (sudo {command} host-admin …)")
+    } else {
+        String::new()
+    };
+    format!(
+        "Not authorized: this change needs an administrator, and macOS did not accept one. \
+         No change was made. Open Teleport → Settings → This Mac and change it there (it asks \
+         for an administrator's password),{again}."
+    )
+}
+
 pub fn admin_command(options: AdminOptions) -> Result<()> {
     let call = match &options.command {
         AdminCommand::Service { action } => super::service_call(action),
@@ -301,9 +336,21 @@ pub fn admin_command(options: AdminOptions) -> Result<()> {
             super::config_call(key.as_deref(), value.as_deref(), *reset)?
         }
     };
-    let daemon = super::directory()
-        .context("the Teleport host service is not installed (sudo teleport daemon install)")?;
-    let reply = super::call(&daemon, &call)?;
+    let command = command_name();
+    let daemon = super::directory().with_context(|| {
+        format!(
+            "The Teleport sharing service is not installed. Open Teleport → Settings → \
+             This Mac, or run: sudo {command} daemon install"
+        )
+    })?;
+    let changes = !matches!(call, super::Call::State);
+    let reply = super::call(&daemon, &call).map_err(|error| {
+        if error.to_string().starts_with("Not authorized") {
+            anyhow::anyhow!("{}", not_authorized(&command, changes))
+        } else {
+            error
+        }
+    })?;
     println!("{}", serde_json::to_string_pretty(&reply.state)?);
     if reply.state.as_ref().is_some_and(|state| state.needs_setup) {
         eprintln!("{SETUP_ADVICE}");
@@ -628,12 +675,8 @@ fn daemon_plist(executable: &str) -> String {
   <key>Label</key><string>{DAEMON_LABEL}</string>
   <key>ProgramArguments</key>
   <array><string>{executable}</string><string>daemon</string></array>
-  <key>UserName</key><string>{ACCOUNT}</string>
-  <key>GroupName</key><string>{ACCOUNT}</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>{LOGS}/daemon.log</string>
-  <key>StandardErrorPath</key><string>{LOGS}/daemon.log</string>
 </dict>
 </plist>
 "#,
@@ -884,12 +927,23 @@ fn install(user: Option<String>, dry_run: bool) -> Result<()> {
     if !agent {
         println!("The agent starts when {user} next logs in to the desktop.");
     }
-    println!(
-        "Next, as {user}: open Teleport → Settings → This Mac. Create this Mac's \
-         Teleport account and choose who may connect (it starts with this Mac only).\n\
-         macOS asks once to let Teleport record the screen (System Settings → Privacy & Security)."
-    );
+    println!("{}", next_steps(&user, &command_name()));
     Ok(())
+}
+
+/// After an install: the app first, the same with commands after.
+fn next_steps(user: &str, command: &str) -> String {
+    format!(
+        "Next, as {user}: open Teleport → Settings → This Mac. Create this Mac's Teleport \
+         account, choose who may connect (it starts with this Mac only), and allow keyboard \
+         and mouse.\n\
+         macOS asks once to let Teleport record the screen (System Settings → Privacy & Security).\n\
+         Or with commands, as {user}:\n  \
+         {command} host --identity-dir \"$HOME/Library/Application Support/Teleport/host\" --set-password NAME\n    \
+         (once: this Mac's Teleport account; stop it with Ctrl-C afterwards)\n  \
+         sudo {command} host-admin config listen 0.0.0.0:4443    (it starts at 127.0.0.1:4443)\n  \
+         {command} host-admin service status"
+    )
 }
 
 /// The launchd jobs as installed (`None`: not there or unreadable), for
@@ -898,12 +952,16 @@ fn install(user: Option<String>, dry_run: bool) -> Result<()> {
 pub struct LaunchdJobs {
     pub daemon: Option<String>,
     pub agent: Option<String>,
+    /// How launchd has the daemon's job, asked when the daemon does not
+    /// answer ([`daemon_job`]).
+    pub daemon_job: Option<JobStatus>,
 }
 
 pub fn launchd_jobs() -> LaunchdJobs {
     LaunchdJobs {
         daemon: std::fs::read_to_string(DAEMON_PLIST).ok(),
         agent: std::fs::read_to_string(AGENT_PLIST).ok(),
+        daemon_job: None,
     }
 }
 
@@ -914,6 +972,7 @@ impl LaunchdJobs {
         Self {
             daemon: Some(daemon_plist(executable)),
             agent: Some(agent_plist(executable)),
+            daemon_job: None,
         }
     }
 }
@@ -1098,19 +1157,42 @@ fn uninstall(dry_run: bool) -> Result<()> {
     Ok(())
 }
 
-/// The agent under launchd has nowhere to log: append to the user's
-/// ~/Library/Logs/Teleport/agent.log (the host it starts inherits it).
-pub fn user_log() -> Result<()> {
-    use std::os::fd::AsRawFd;
-    let directory = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?)
-        .join("Library/Logs/Teleport");
-    std::fs::create_dir_all(&directory)?;
+/// A log this large at start is moved to `NAME.1` (replacing the one
+/// before), so logs do not grow without end.
+const LOG_LIMIT: u64 = 10 * 1024 * 1024;
+
+/// Open `directory/name` for appending, making the directory when it is
+/// missing (it may have been deleted since the install), and moving a
+/// log past [`LOG_LIMIT`] aside first.
+fn open_log(directory: &Path, name: &str) -> Result<std::fs::File> {
+    std::fs::create_dir_all(directory)
+        .with_context(|| format!("create {}", directory.display()))?;
+    let path = directory.join(name);
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > LOG_LIMIT) {
+        let _ = std::fs::rename(&path, directory.join(format!("{name}.1")));
+    }
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    // Not through a link: root opens the daemon's log in a folder the
+    // service account owns.
     let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(directory.join("agent.log"))?;
-    // Standard output and error now both append to the file; `file` itself
-    // closes at the end of this function, the duplicates stay.
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.nlink() == 1,
+        "{} is not a plain file",
+        path.display()
+    );
+    Ok(file)
+}
+
+/// Standard output and error append to `file` from now on (the host the
+/// agent starts inherits them). `file` itself may close; the copies stay.
+fn redirect(file: &std::fs::File) -> Result<()> {
+    use std::os::fd::AsRawFd;
     for descriptor in [1, 2] {
         ensure!(
             unsafe { libc::dup2(file.as_raw_fd(), descriptor) } >= 0,
@@ -1119,6 +1201,183 @@ pub fn user_log() -> Result<()> {
     }
     Ok(())
 }
+
+/// The agent logs to the user's ~/Library/Logs/Teleport/agent.log, which
+/// it makes when missing. Its launchd job names no log file, so a missing
+/// folder cannot stop launchd from starting it; without a log it still
+/// runs (and says why on its old standard error).
+pub fn user_log() {
+    let log = std::env::var_os("HOME")
+        .context("HOME is not set")
+        .and_then(|home| {
+            open_log(
+                &PathBuf::from(home).join("Library/Logs/Teleport"),
+                "agent.log",
+            )
+        })
+        .and_then(|file| redirect(&file));
+    if let Err(error) = log {
+        tracing::warn!("cannot log to ~/Library/Logs/Teleport: {error:#}");
+    }
+}
+
+/// The service account's user and group IDs.
+fn account_ids() -> Option<(libc::uid_t, libc::gid_t)> {
+    let name = CString::new(ACCOUNT).ok()?;
+    let mut buffer = vec![0u8; 16384];
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result = std::ptr::null_mut();
+    // getpwnam_r fills `entry` with pointers into `buffer`, both alive here.
+    let status = unsafe {
+        libc::getpwnam_r(
+            name.as_ptr(),
+            &mut entry,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    (status == 0 && !result.is_null()).then_some((entry.pw_uid, entry.pw_gid))
+}
+
+/// Make `path` a directory owned by `owner` with `mode`, whether it was
+/// there or not.
+fn own_directory(path: &Path, owner: (libc::uid_t, libc::gid_t), mode: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(path).with_context(|| format!("create {}", path.display()))?;
+    std::os::unix::fs::chown(path, Some(owner.0), Some(owner.1))
+        .with_context(|| format!("give {} to {ACCOUNT}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+/// Before the daemon serves: its folders and its log, whatever is left of
+/// them. launchd starts it as root (its job names no user and no log
+/// file, so nothing missing can stop the start): it makes the runtime,
+/// state and log folders with their owners and modes, opens
+/// /Library/Logs/Teleport/daemon.log, then becomes the `_teleport`
+/// account for good. A daemon started as `_teleport` (the jobs of 0.13.0
+/// and earlier) makes what it can and logs where it can.
+pub fn prepare_daemon(runtime: &Path, state: &Path) -> Result<()> {
+    if unsafe { libc::geteuid() } != 0 {
+        match open_log(Path::new(LOGS), "daemon.log") {
+            Ok(file) => redirect(&file)?,
+            Err(error) => tracing::warn!("cannot log to {LOGS}: {error:#}"),
+        }
+        return Ok(());
+    }
+    let owner = account_ids().with_context(|| {
+        format!("the service account {ACCOUNT} is missing: reinstall the sharing service")
+    })?;
+    own_directory(runtime, owner, 0o755)?;
+    own_directory(state, owner, 0o700)?;
+    own_directory(Path::new(LOGS), owner, 0o755)?;
+    let log = open_log(Path::new(LOGS), "daemon.log")?;
+    // The open file itself (no path to swap meanwhile).
+    std::os::unix::fs::fchown(&log, Some(owner.0), Some(owner.1))?;
+    redirect(&log)?;
+    drop_privileges(owner)
+}
+
+/// Become `owner` for good: its groups, group and user.
+fn drop_privileges((uid, gid): (libc::uid_t, libc::gid_t)) -> Result<()> {
+    let name = CString::new(ACCOUNT)?;
+    // macOS changes the credentials of the whole process.
+    ensure!(
+        unsafe { libc::initgroups(name.as_ptr(), gid as libc::c_int) } == 0,
+        "set {ACCOUNT}'s groups: {}",
+        std::io::Error::last_os_error()
+    );
+    ensure!(
+        unsafe { libc::setgid(gid) } == 0,
+        "become group {ACCOUNT}: {}",
+        std::io::Error::last_os_error()
+    );
+    ensure!(
+        unsafe { libc::setuid(uid) } == 0,
+        "become {ACCOUNT}: {}",
+        std::io::Error::last_os_error()
+    );
+    ensure!(
+        unsafe { libc::setuid(0) } != 0 && unsafe { libc::geteuid() } == uid,
+        "could not give up root"
+    );
+    tracing::info!("running as {ACCOUNT}");
+    Ok(())
+}
+
+/// What `launchctl print` says about a job: its state, how often it was
+/// started, how its last run ended, and where launchd sends its output.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JobStatus {
+    /// `running`, `spawn scheduled`, `not running`, …
+    pub state: String,
+    pub pid: Option<i32>,
+    pub runs: Option<u64>,
+    /// `last exit code = 78: EX_CONFIG`: 78.
+    pub last_exit: Option<i32>,
+    /// `stdout path` and `stderr path`.
+    pub output: Vec<String>,
+    /// A folder the job's output goes to is not there: launchd cannot
+    /// start it (it exits 78, EX_CONFIG, before the program runs).
+    pub missing_folder: bool,
+}
+
+/// [`JobStatus`] from `launchctl print` output.
+pub fn job_status(print: &str) -> JobStatus {
+    let mut status = JobStatus {
+        pid: job_pid(print),
+        ..JobStatus::default()
+    };
+    // Only the job's own lines (one tab in), not its nested sections.
+    for line in print
+        .lines()
+        .filter(|line| line.starts_with('\t') && !line.starts_with("\t\t"))
+    {
+        let Some((key, value)) = line.trim().split_once(" = ") else {
+            continue;
+        };
+        match key {
+            "state" => status.state = value.to_owned(),
+            "runs" => status.runs = value.parse().ok(),
+            "last exit code" => {
+                status.last_exit = value
+                    .split(':')
+                    .next()
+                    .and_then(|code| code.trim().parse().ok());
+            }
+            "stdout path" | "stderr path" => status.output.push(value.to_owned()),
+            _ => {}
+        }
+    }
+    status
+}
+
+/// The state of a job launchd does not have loaded.
+pub const NOT_LOADED: &str = "not loaded";
+
+/// How the daemon's job is, when it does not answer (state
+/// [`NOT_LOADED`] when launchd has no such job). Any user may ask.
+pub fn daemon_job() -> JobStatus {
+    let Ok(print) = output("launchctl", &["print", &format!("system/{DAEMON_LABEL}")]) else {
+        return JobStatus {
+            state: NOT_LOADED.into(),
+            ..JobStatus::default()
+        };
+    };
+    let mut status = job_status(&print);
+    status.missing_folder = status.last_exit == Some(EX_CONFIG)
+        || status.output.iter().any(|path| {
+            Path::new(path)
+                .parent()
+                .is_some_and(|folder| !folder.exists())
+        });
+    status
+}
+
+/// sysexits' EX_CONFIG: what launchd reports when it cannot set a job up
+/// (such as opening its log file in a missing folder).
+pub const EX_CONFIG: i32 = 78;
 
 #[cfg(test)]
 mod tests {
@@ -1153,10 +1412,14 @@ mod tests {
                 "<string>/Applications/A &amp; B/teleport</string><string>daemon</string>"
             )
         );
-        assert!(daemon.contains("<key>UserName</key><string>_teleport</string>"));
+        // launchd starts it as root and it becomes _teleport itself; no log
+        // file for launchd to open (a missing folder would stop the start).
+        assert!(!daemon.contains("UserName") && !daemon.contains("StandardOutPath"));
+        assert!(!daemon.contains("StandardErrorPath"));
         let agent = agent_plist("/Applications/Teleport.app/Contents/MacOS/teleport");
         assert!(agent.contains("<string>agent</string><string>--user-log</string>"));
         assert!(agent.contains("<key>LimitLoadToSessionType</key><string>Aqua</string>"));
+        assert!(!agent.contains("StandardOutPath") && !agent.contains("StandardErrorPath"));
     }
 
     #[test]
@@ -1171,6 +1434,86 @@ mod tests {
         assert!(script[3].contains("quoted form of item 1 of argv"));
         assert!(script[3].contains("quoted form of item 2 of argv"));
         assert!(script[3].ends_with("with administrator privileges"));
+    }
+
+    /// The daemon that launchd could not start: spawn scheduled again and
+    /// again, last exit EX_CONFIG (its log folder was gone).
+    #[test]
+    fn a_job_launchd_cannot_start_is_recognised() {
+        let print = "system/dev.teleport.daemon = {\n\tactive count = 0\n\tpath = /Library/LaunchDaemons/dev.teleport.daemon.plist\n\ttype = LaunchDaemon\n\tstate = spawn scheduled\n\n\tprogram = /Applications/Teleport.app/Contents/MacOS/teleport\n\tstdout path = /Library/Logs/Teleport/daemon.log\n\tstderr path = /Library/Logs/Teleport/daemon.log\n\tenvironment = {\n\t\tstate = nested\n\t}\n\truns = 719\n\tlast exit code = 78: EX_CONFIG\n\tspawn type = daemon (3)\n}\n";
+        let status = job_status(print);
+        assert_eq!(status.state, "spawn scheduled");
+        assert_eq!(status.runs, Some(719));
+        assert_eq!(status.last_exit, Some(EX_CONFIG));
+        assert_eq!(status.pid, None);
+        assert_eq!(status.output.len(), 2);
+        let running = job_status(
+            "x = {\n\tstate = running\n\tpid = 86115\n\tlast exit code = (never exited)\n}",
+        );
+        assert_eq!((running.pid, running.last_exit), (Some(86115), None));
+    }
+
+    /// Logs are opened whether or not their folder is still there.
+    #[test]
+    fn a_missing_log_folder_is_made_again() {
+        use std::io::Write;
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("Logs/Teleport");
+        let mut log = open_log(&folder, "agent.log").unwrap();
+        log.write_all(b"one\n").unwrap();
+        std::fs::remove_dir_all(root.path().join("Logs")).unwrap();
+        let mut log = open_log(&folder, "agent.log").unwrap();
+        log.write_all(b"two\n").unwrap();
+        assert_eq!(std::fs::read(folder.join("agent.log")).unwrap(), b"two\n");
+        // A log past the limit is moved aside at the next start.
+        std::fs::File::options()
+            .write(true)
+            .open(folder.join("agent.log"))
+            .unwrap()
+            .set_len(LOG_LIMIT + 1)
+            .unwrap();
+        open_log(&folder, "agent.log").unwrap();
+        assert!(folder.join("agent.log.1").exists());
+        assert_eq!(
+            std::fs::metadata(folder.join("agent.log")).unwrap().len(),
+            0
+        );
+        // Never through a link, nor into a file linked elsewhere.
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::write(&elsewhere, b"keep").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, folder.join("link.log")).unwrap();
+        assert!(open_log(&folder, "link.log").is_err());
+        std::fs::hard_link(&elsewhere, folder.join("hard.log")).unwrap();
+        assert!(open_log(&folder, "hard.log").is_err());
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), b"keep");
+    }
+
+    /// Hints name the command the user has: Homebrew links it as
+    /// teleport-desktop.
+    #[test]
+    fn hints_name_the_command_as_typed() {
+        let name = |path: &str| command_name_from(Some(Path::new(path)));
+        assert_eq!(name("teleport-desktop"), "teleport-desktop");
+        assert_eq!(
+            name("/opt/homebrew/bin/teleport-desktop"),
+            "teleport-desktop"
+        );
+        assert_eq!(name("/run/current-system/sw/bin/teleport"), "teleport");
+        assert_eq!(
+            name("/Applications/Teleport.app/Contents/MacOS/teleport"),
+            "/Applications/Teleport.app/Contents/MacOS/teleport"
+        );
+        assert_eq!(command_name_from(None), "teleport");
+        let steps = next_steps("ej", "teleport-desktop");
+        assert!(steps.starts_with("Next, as ej: open Teleport → Settings → This Mac."));
+        assert!(steps.contains("  teleport-desktop host --identity-dir"));
+        assert!(steps.contains("sudo teleport-desktop host-admin config listen"));
+        assert!(!steps.contains(" teleport host"));
+        let denied = not_authorized("teleport-desktop", true);
+        assert!(denied.starts_with("Not authorized"), "the app matches this");
+        assert!(denied.contains("administrator") && denied.contains("Settings → This Mac"));
+        assert!(denied.contains("sudo teleport-desktop host-admin"));
+        assert!(!not_authorized("teleport", false).contains("sudo"));
     }
 
     #[test]

@@ -111,9 +111,11 @@ impl App {
 /// banner and of Settings depend on it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::launcher) enum Fix {
-    /// The jobs are there but no daemon answers (an upgrade unloaded it
-    /// and nothing loaded it again, or it keeps failing).
+    /// The jobs are there but no daemon answers, and launchd does not say
+    /// why (it may be starting).
     NotRunning,
+    /// The jobs are there and launchd cannot keep the daemon running.
+    CannotStart(StartCause),
     /// The jobs run another copy of Teleport (this path).
     OtherCopy(String),
     /// One of the two jobs is missing.
@@ -129,6 +131,7 @@ impl Fix {
             Self::Version(_) => "Teleport was updated — update the sharing service",
             Self::OtherCopy(_) => "Sharing uses another copy of Teleport — switch it to this one",
             Self::NotRunning => "Sharing is off — the sharing service is not running",
+            Self::CannotStart(_) => "Sharing is off — the sharing service can't start",
             Self::PartMissing => "Sharing is off — part of the sharing service is missing",
         }
     }
@@ -137,12 +140,22 @@ impl Fix {
         match self {
             Self::Version(_) | Self::OtherCopy(_) => "Update",
             Self::NotRunning | Self::PartMissing => "Reinstall",
+            Self::CannotStart(_) => "Repair",
         }
     }
     /// Why, in a sentence, for `app` (this app's version).
     pub(in crate::launcher) fn reason(&self, app: &str) -> String {
         match self {
             Self::NotRunning => "The sharing service is installed but not running.".into(),
+            Self::CannotStart(StartCause::MissingFolder) => {
+                "The sharing service can't start: a folder it needs is missing.".into()
+            }
+            Self::CannotStart(StartCause::NotLoaded) => {
+                "The sharing service is installed, but macOS has not loaded it.".into()
+            }
+            Self::CannotStart(StartCause::Exit(code)) => format!(
+                "The sharing service can't start: it stops as soon as it starts (exit code {code})."
+            ),
             Self::OtherCopy(program) => {
                 format!("The sharing service runs another copy of Teleport ({program}).")
             }
@@ -154,6 +167,32 @@ impl Fix {
                 format!("The sharing service is Teleport {version}; this is {app}.")
             }
         }
+    }
+}
+
+/// Why launchd cannot keep the daemon running (`launchctl print`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::launcher) enum StartCause {
+    /// Its log or another folder is gone: launchd gives up before the
+    /// program runs (exit 78, EX_CONFIG). Jobs of 0.13.0 and earlier.
+    MissingFolder,
+    /// The jobs' files are there but launchd has not loaded the job.
+    NotLoaded,
+    /// It exits with this code each time launchd starts it.
+    Exit(i32),
+}
+
+/// What launchd's view of the daemon's job says is wrong, if anything.
+fn start_cause(job: &crate::daemon::JobStatus) -> Option<StartCause> {
+    if job.state == crate::daemon::NOT_LOADED {
+        return Some(StartCause::NotLoaded);
+    }
+    if job.missing_folder {
+        return Some(StartCause::MissingFolder);
+    }
+    match job.last_exit {
+        Some(code) if code != 0 && job.pid.is_none() => Some(StartCause::Exit(code)),
+        _ => None,
     }
 }
 
@@ -195,7 +234,10 @@ pub(in crate::launcher) fn health(
         }
     }
     let Some(state) = state else {
-        return Health::Update(Fix::NotRunning);
+        return Health::Update(match jobs.daemon_job.as_ref().and_then(start_cause) {
+            Some(cause) => Fix::CannotStart(cause),
+            None => Fix::NotRunning,
+        });
     };
     match &state.version {
         Some(version) if *version == app.version => Health::Current,
@@ -412,10 +454,15 @@ fn follow_daemon(send: impl Fn(Event) -> bool) {
                 .is_some_and(|state| state.user.is_none())
                 .then(crate::daemon::agent_job)
                 .flatten();
+            let mut jobs = crate::daemon::launchd_jobs();
+            // No answer from an installed daemon: ask launchd why.
+            if state.is_none() && jobs.daemon.is_some() {
+                jobs.daemon_job = Some(crate::daemon::daemon_job());
+            }
             if !send(Event::Daemon {
                 installed: directory.is_some(),
                 state: state.clone(),
-                jobs: crate::daemon::launchd_jobs(),
+                jobs,
                 agent,
             }) {
                 return;
@@ -1782,6 +1829,40 @@ mod tests {
         };
         assert!(!fix.title().contains("updated") && fix.button() == "Reinstall");
         assert!(fix.reason("0.13.0").contains("not running"));
+        // launchd cannot start it: its log folder is gone (spawn scheduled,
+        // EX_CONFIG again and again). Repair installs it again.
+        let print = "system/dev.teleport.daemon = {\n\tstate = spawn scheduled\n\tstdout path = /Library/Logs/Teleport/daemon.log\n\truns = 719\n\tlast exit code = 78: EX_CONFIG\n}\n";
+        let mut broken = jobs.clone();
+        let mut job = crate::daemon::job_status(print);
+        job.missing_folder = job.last_exit == Some(78);
+        broken.daemon_job = Some(job);
+        let fix = Fix::CannotStart(StartCause::MissingFolder);
+        assert_eq!(health(&broken, None, &app), Health::Update(fix.clone()));
+        assert_eq!(fix.button(), "Repair");
+        assert_eq!(
+            fix.reason("0.13.0"),
+            "The sharing service can't start: a folder it needs is missing."
+        );
+        broken.daemon_job = Some(crate::daemon::job_status(
+            "x = {\n\tstate = spawn scheduled\n\tlast exit code = 1\n}",
+        ));
+        assert_eq!(
+            health(&broken, None, &app),
+            Health::Update(Fix::CannotStart(StartCause::Exit(1)))
+        );
+        broken.daemon_job = Some(crate::daemon::JobStatus {
+            state: crate::daemon::NOT_LOADED.into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            health(&broken, None, &app),
+            Health::Update(Fix::CannotStart(StartCause::NotLoaded))
+        );
+        // Running, just not answering yet: no cause.
+        broken.daemon_job = Some(crate::daemon::job_status(
+            "x = {\n\tstate = running\n\tpid = 5\n}",
+        ));
+        assert_eq!(health(&broken, None, &app), Health::Update(Fix::NotRunning));
         // A daemon of 0.12, whose state has no version at all.
         let mut old = serde_json::to_value(&state).unwrap();
         old.as_object_mut().unwrap().remove("version");
