@@ -200,6 +200,10 @@ pub struct Response {
     #[serde(default)]
     pub audio_available: bool,
     pub pairing_open: bool,
+    /// The enrollment TCP port is open (a code, an account, the system
+    /// service or an open invite keeps it open).
+    #[serde(default)]
+    pub enrollment_open: bool,
     pub code: Option<String>,
     /// With a relay: the pairing link (rendezvous and code; as secret as the code).
     #[serde(default)]
@@ -921,6 +925,16 @@ impl Control {
         // Before the status: a change after this is seen by the next wait.
         let generation = self.hub.generation();
         let status = self.access.status();
+        // One lock for both: the guard lives to the end of a statement.
+        let (pairing_open, enrollment_open) = {
+            let network = self.network.lock().await;
+            let pairing_open = network.code.as_ref().is_some_and(|c| {
+                c.deadline > tokio::time::Instant::now()
+                    && c.attempts > 0
+                    && c.generation == self.epoch.load(Ordering::SeqCst)
+            });
+            (pairing_open, network.listener.is_some())
+        };
         Ok(Response {
             error: None,
             listen: self.address.to_string(),
@@ -941,11 +955,8 @@ impl Control {
             input_available: self.hub.policy.support_channels.keyboard_mouse,
             clipboard_available: self.hub.policy.support_channels.clipboard,
             audio_available: self.hub.policy.support_channels.audio,
-            pairing_open: self.network.lock().await.code.as_ref().is_some_and(|c| {
-                c.deadline > tokio::time::Instant::now()
-                    && c.attempts > 0
-                    && c.generation == self.epoch.load(Ordering::SeqCst)
-            }),
+            pairing_open,
+            enrollment_open,
             code,
             relay_pairing,
             relay_host: self
@@ -976,9 +987,13 @@ impl Control {
                     && self.system.is_none()
                     && self.access.invites().is_empty()
                 {
-                    network.listener = None;
-                } else {
+                    if network.listener.take().is_some() {
+                        // Status shows the port closed.
+                        self.hub.changed();
+                    }
+                } else if network.listener.is_none() {
                     self.bind(&mut network).await?;
+                    self.hub.changed();
                 }
                 network.listener.clone()
             };

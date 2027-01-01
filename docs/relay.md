@@ -127,6 +127,9 @@ within 30 s.
 From a terminal: `teleport presence <saved address>` or
 `teleport presence --relay <url> --relay-fingerprint <pin> --relay-key <key>
 --host-fingerprint <host pin>` prints `ONLINE`, `OFFLINE` or `UNKNOWN`.
+With `--until offline` (or `online`) it keeps following the host until it is
+in that state, for at most `--wait` seconds: a script can wait for a host to
+leave or come back without asking again and again.
 
 First-time account sign-in works through the relay, so the host needs no
 reachable port. [Quick Support](access.md#quick-support) requires a direct

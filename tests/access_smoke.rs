@@ -7,7 +7,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 struct Process(Child);
@@ -37,21 +37,15 @@ fn teleport() -> Command {
     command
 }
 /// Wait for `process` to exit, reading its stdout and stderr to the end
-/// (both at once, so that neither pipe can fill and stall it).
+/// (both at once, so that neither pipe can fill and stall it), within the
+/// support watchdog.
 fn finish(process: &mut Process) -> (ExitStatus, String, String) {
-    let stderr = process.0.stderr.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut text = String::new();
-            pipe.read_to_string(&mut text).unwrap();
-            text
-        })
-    });
-    let mut stdout = String::new();
-    if let Some(mut pipe) = process.0.stdout.take() {
-        pipe.read_to_string(&mut stdout).unwrap();
-    }
-    let stderr = stderr.map_or_else(String::new, |thread| thread.join().unwrap());
-    (process.0.wait().unwrap(), stdout, stderr)
+    let output = support::finish_output(&mut process.0, "client");
+    (
+        output.status,
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
 }
 fn admin(directory: &Path, request: Value) -> Value {
     let mut socket = std::os::unix::net::UnixStream::connect(directory.join("admin.sock")).unwrap();
@@ -237,22 +231,25 @@ fn managed_active_session_revokes_while_legacy_trust_survives() {
         active.0.try_wait().unwrap().is_none(),
         "managed session failed before administrative revocation"
     );
-    let revoked_at = Instant::now();
     admin(&directory, json!({"RevokeDevice": {"id": first_id}}));
+    // The host ends the session for the revocation, and the client ends
+    // because the host closed it: not a frame or QUIC idle timeout (its
+    // 100000 frames would take an hour).
+    host_output.expect("device access revoked", |line| {
+        line.contains("device access revoked")
+    });
     let (status, _, stderr) = finish(&mut active);
     let stdout = active_output.finish();
     assert!(
         !status.success(),
         "revoked active session continued successfully"
     );
-    assert!(revoked_at.elapsed() < Duration::from_secs(4));
     assert!(
-        !stdout.contains("SMOKE PASS") && !stderr.contains("timed out decoding"),
-        "client exited from unrelated frame timeout"
+        !stdout.contains("SMOKE PASS")
+            && stderr.contains("the connection was lost")
+            && !stderr.contains("timed out"),
+        "client exited for another reason than the host ending it: {stderr}"
     );
-    host_output.expect("device access revoked", |line| {
-        line.contains("device access revoked")
-    });
     assert_connects(&address, &second);
     assert_connects(&address, &legacy);
 
