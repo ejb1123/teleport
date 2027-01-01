@@ -177,7 +177,9 @@ impl Host {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        writeln!(child.stdin.take().unwrap(), "{secret}").unwrap();
+        // A client that fails before it reads the secret closes its
+        // stdin: its exit status and stderr say why, not this write.
+        let _ = writeln!(child.stdin.take().unwrap(), "{secret}");
         let output = support::finish_output(&mut child, "teleport pair");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(!stdout.contains(secret.trim()), "client echoed the secret");
@@ -542,7 +544,8 @@ fn invites_are_limited_to_their_uses_and_lifetime() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap();
     std::thread::sleep(Duration::from_secs(expires).saturating_sub(now));
-    assert!(host.pair("late", &link).is_err());
+    let error = host.pair("late", &link).unwrap_err();
+    assert!(error.contains("invite"), "{error}");
     // Revoked.
     let link = host.invite("Gone", 1, 600, json!({}));
     let invites = host.admin(json!("Sessions"))["invites"].clone();
@@ -556,7 +559,8 @@ fn invites_are_limited_to_their_uses_and_lifetime() {
         .unwrap()
         .to_owned();
     host.admin(json!({ "RevokeInvite": { "id": id } }));
-    assert!(host.pair("revoked", &link).unwrap_err().contains("invite"));
+    let error = host.pair("revoked", &link).unwrap_err();
+    assert!(error.contains("invite"), "{error}");
     // A forged secret for a live invite.
     let link = host.invite("Real", 1, 600, json!({}));
     let forged = format!(
