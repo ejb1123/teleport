@@ -30,7 +30,9 @@ cask "teleport-desktop" do
   # The host service (docs/system-service.md, "On macOS"): installed, or on an
   # upgrade reloaded with the new app, after every install. It asks for an
   # administrator's password. A failure (no password, e.g. an unattended
-  # upgrade) leaves the app installed; the app then offers Update.
+  # upgrade) leaves the app installed; the app then offers Update, or
+  # Reinstall when the uninstall step below removed the jobs. It waits for
+  # an install the app runs at the same time (install.lock).
   # sudo sets SUDO_USER, which `daemon install` takes as the desktop's user.
   postflight_steps do
     run "Teleport.app/Contents/MacOS/teleport", args: ["daemon", "install"],
@@ -64,8 +66,9 @@ cask "teleport-desktop" do
     To share this Mac: open Teleport → Settings → This Mac (or click
     "Share this Mac"). Create its account there and choose who can connect.
     The host service is installed (and reloaded on every upgrade). If the
-    service step failed above, open Teleport and click Update (or Settings →
-    This Mac → Sharing). In Terminal instead:
+    service step failed above, open Teleport: it says "Sharing is off" or
+    "update the sharing service"; click Reinstall or Update there (or
+    Settings → This Mac → Sharing). In Terminal instead:
       sudo #{appdir}/Teleport.app/Contents/MacOS/teleport daemon install
   EOS
 end

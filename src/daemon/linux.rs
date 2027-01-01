@@ -196,10 +196,11 @@ const MANAGER: &str = "org.freedesktop.systemd1.Manager";
 /// the manager had then; each host start takes the manager's now.
 pub struct SessionEnvironment {
     connection: Option<zbus::Connection>,
-    /// The manager's signals: its job and unit changes, and property
+    /// Counts the manager's signals: its job and unit changes, and property
     /// changes. A session that imports its environment then starts units
-    /// (`graphical-session.target`), which these report.
-    signals: Option<zbus::MessageStream>,
+    /// (`graphical-session.target`), which these report. A task reads them
+    /// as they come (an unread stream would stall the connection).
+    signals: Option<tokio::sync::watch::Receiver<u64>>,
 }
 
 impl SessionEnvironment {
@@ -228,7 +229,15 @@ impl SessionEnvironment {
             .path(SYSTEMD_PATH)?
             .build();
         // Subscribed before the first read: no change after it is missed.
-        let signals = zbus::MessageStream::for_match_rule(rule, &connection, None).await?;
+        let mut stream = zbus::MessageStream::for_match_rule(rule, &connection, None).await?;
+        let (count, signals) = tokio::sync::watch::channel(0u64);
+        tokio::spawn(async move {
+            use futures_util::StreamExt;
+            while stream.next().await.is_some() {
+                count.send_modify(|seen| *seen = seen.wrapping_add(1));
+            }
+            // Dropping `count` tells `changed` the signals ended.
+        });
         // systemd sends its job and unit signals only to subscribers.
         connection
             .call_method(Some(SYSTEMD), SYSTEMD_PATH, Some(MANAGER), "Subscribe", &())
@@ -258,13 +267,12 @@ impl SessionEnvironment {
     /// told by the manager's signals. Never returns when they cannot be
     /// followed.
     pub async fn changed(&mut self, since: &[(String, String)]) {
-        use futures_util::StreamExt;
         loop {
             let (Some(connection), Some(signals)) = (&self.connection, self.signals.as_mut())
             else {
                 return std::future::pending().await;
             };
-            if signals.next().await.is_none() {
+            if signals.changed().await.is_err() {
                 tracing::warn!("the session bus closed; not following its environment");
                 self.signals = None;
                 continue;
@@ -323,21 +331,6 @@ pub fn own_host() -> bool {
         .is_ok_and(|own| std::os::unix::net::UnixStream::connect(own.join("admin.sock")).is_ok())
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn the_managers_environment_is_read_as_pairs() {
-        let entries = ["WAYLAND_DISPLAY=wayland-0", "EMPTY=", "=x", "junk"].map(String::from);
-        assert_eq!(
-            super::parse_environment(&entries),
-            [
-                ("WAYLAND_DISPLAY".to_owned(), "wayland-0".to_owned()),
-                ("EMPTY".to_owned(), String::new())
-            ]
-        );
-    }
-}
-
 pub fn client_token() -> Vec<u8> {
     Vec::new()
 }
@@ -391,4 +384,19 @@ async fn polkit(pid: u32, uid: u32, action: Action) -> Result<bool> {
     let (authorized, _challenge, _details): (bool, bool, HashMap<String, String>) =
         reply.body().deserialize()?;
     Ok(authorized)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_managers_environment_is_read_as_pairs() {
+        let entries = ["WAYLAND_DISPLAY=wayland-0", "EMPTY=", "=x", "junk"].map(String::from);
+        assert_eq!(
+            super::parse_environment(&entries),
+            [
+                ("WAYLAND_DISPLAY".to_owned(), "wayland-0".to_owned()),
+                ("EMPTY".to_owned(), String::new())
+            ]
+        );
+    }
 }

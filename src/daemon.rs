@@ -31,7 +31,7 @@ pub use platform::{
     service_command,
 };
 use platform::{KEYS, Request};
-pub use problem::{HostError, Permissions, Problem};
+pub use problem::{DEFAULT_PORT, HostError, Permissions, Problem};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{

@@ -56,6 +56,121 @@ pub(super) fn mono(ui: &mut Ui, text: &str) {
     );
 }
 
+/// A problem shown under the status line: plain words, the detail behind
+/// them, and the buttons that fix it.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(in crate::launcher) struct Notice {
+    pub text: String,
+    pub details: String,
+    pub actions: Vec<(String, NoticeAction)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(in crate::launcher) enum NoticeAction {
+    /// Change a setting to this value (`Use port 4444`).
+    Setting(String, serde_json::Value),
+    /// Set the damaged account aside and make it again.
+    RepairAccount,
+    /// Open a System Settings pane (an `x-apple.systempreferences:` URL).
+    Open(&'static str),
+    /// Start the host again (after a permission was granted).
+    Restart,
+    /// Reinstall the service.
+    Install,
+}
+
+/// System Settings → Privacy & Security → Screen & System Audio Recording.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(in crate::launcher) const SCREEN_RECORDING_PANE: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+/// System Settings → Privacy & Security → Accessibility.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(in crate::launcher) const ACCESSIBILITY_PANE: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+
+/// The listen address with the next port: what "Use port N" sets.
+pub(in crate::launcher) fn next_port(listen: &serde_json::Value, port: u16) -> Option<String> {
+    let next = port.checked_add(1)?;
+    let ip = listen
+        .as_str()
+        .and_then(|text| text.parse::<std::net::SocketAddr>().ok())
+        .map_or_else(|| "127.0.0.1".parse().unwrap(), |address| address.ip());
+    Some(std::net::SocketAddr::new(ip, next).to_string())
+}
+
+/// What to say about a failed start, and how to fix it.
+pub(in crate::launcher) fn failure_notice(state: &crate::daemon::State) -> Notice {
+    use crate::daemon::Problem;
+    let listen = setting(state, "listen");
+    let error = state.host_error.clone().unwrap_or_default();
+    let mut notice = Notice {
+        details: error.detail.clone(),
+        ..Notice::default()
+    };
+    match error.problem {
+        Problem::PortInUse { port } => {
+            let port = port.unwrap_or_else(|| {
+                listen
+                    .as_str()
+                    .and_then(|text| text.parse::<std::net::SocketAddr>().ok())
+                    .map_or(crate::daemon::DEFAULT_PORT, |address| address.port())
+            });
+            notice.text = format!(
+                "Sharing could not start: port {port} is used by another program on this Mac."
+            );
+            if let Some(address) = next_port(&listen, port) {
+                notice.actions.push((
+                    format!("Use port {}", port.saturating_add(1)),
+                    NoticeAction::Setting("listen".into(), address.into()),
+                ));
+            }
+        }
+        Problem::AccountDamaged => {
+            notice.text =
+                "Sharing could not start: this Mac's account file is damaged and cannot be read."
+                    .into();
+            notice
+                .actions
+                .push(("Repair account".into(), NoticeAction::RepairAccount));
+        }
+        Problem::AccountBusy => {
+            notice.text = "Another Teleport host (started in Terminal) is using this Mac's account. Sharing starts by itself when it quits.".into();
+        }
+        Problem::ScreenRecording => {
+            notice.text = "macOS does not let Teleport record the screen.".into();
+            notice.actions.push((
+                "Open Privacy & Security".into(),
+                NoticeAction::Open(SCREEN_RECORDING_PANE),
+            ));
+        }
+        Problem::ScreenSharingRefused => {
+            notice.text = "The desktop refused to share the screen.".into();
+        }
+        Problem::CrashLoop => {
+            notice.text = "Sharing stopped: it quit again and again right after it started.".into();
+        }
+        Problem::Other => {
+            notice.text = if error.detail.is_empty() {
+                "Sharing could not start.".into()
+            } else {
+                "Sharing could not start. The details say why.".into()
+            };
+        }
+    }
+    notice
+}
+
+/// A setting's value in `state` (null when it has none).
+pub(in crate::launcher) fn setting(state: &crate::daemon::State, key: &str) -> serde_json::Value {
+    state
+        .settings
+        .iter()
+        .find(|s| s.key == key)
+        .map(|s| s.value.clone())
+        .unwrap_or_default()
+}
+
 /// What the Prometheus row shows when it is on.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct MetricsRow {
@@ -84,12 +199,10 @@ pub(super) fn metrics_row(
             other_address: None,
         });
     }
-    let error = status.and_then(|s| s.error.as_deref()).unwrap_or_default();
-    let port = address
-        .rsplit_once(':')
-        .and_then(|(_, port)| port.parse::<u16>().ok());
-    Some(match port {
-        Some(port) if error.contains("already used") && port < u16::MAX - 100 => MetricsRow {
+    // Typed: the host says which port was taken.
+    let taken = status.and_then(|s| s.port_taken);
+    Some(match taken {
+        Some(port) if port < u16::MAX - 100 => MetricsRow {
             line: format!("Not running: port {port} is used by another program."),
             url: None,
             other_address: Some(format!("127.0.0.1:{}", port + 100)),
@@ -339,6 +452,7 @@ mod tests {
         let served = crate::prometheus::Status {
             url: Some("http://127.0.0.1:14480/metrics".into()),
             error: None,
+            port_taken: None,
         };
         let row = metrics_row(&json!(true), Some(&served)).unwrap();
         assert_eq!(row.url.as_deref(), Some("http://127.0.0.1:14480/metrics"));
@@ -353,6 +467,7 @@ mod tests {
         let taken = crate::prometheus::Status {
             url: None,
             error: Some("Prometheus metrics: port 14480 on this computer is already used by another program. Choose another port, for example 127.0.0.1:14580.".into()),
+            port_taken: Some(14480),
         };
         let row = metrics_row(&json!(true), Some(&taken)).unwrap();
         assert_eq!(row.url, None);

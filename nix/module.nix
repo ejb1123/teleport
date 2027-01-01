@@ -348,7 +348,8 @@ in
           !system
           || !lib.any (
             a:
-            lib.elem a [
+            # `--prometheus=ADDRESS` too: the option with its value.
+            lib.elem (lib.head (lib.splitString "=" a)) [
               "--audio-source"
               "--listen"
               "--clipboard"
@@ -363,6 +364,18 @@ in
             ]
           ) cfg.extraArgs;
         message = ''services.teleport-desktop.extraArgs must not repeat an option that mode = "system" manages as a setting (use audioSource, listen, sessions.*, virtualDisplay, privacyMode, microphone, prometheus.*, or set mode = "user").'';
+      }
+      {
+        assertion = !cfg.prometheus.enable || cfg.prometheus.port > 0;
+        message = "services.teleport-desktop.prometheus.port must be a port from 1 to 65535 (0 would let the system pick one nobody knows).";
+      }
+      {
+        # mode = "user" passes both prometheus.* and extraArgs to the host.
+        assertion =
+          system
+          || !cfg.prometheus.enable
+          || !lib.any (a: lib.head (lib.splitString "=" a) == "--prometheus") cfg.extraArgs;
+        message = ''services.teleport-desktop.extraArgs must not repeat --prometheus when prometheus.enable is set (the host would get it twice): use prometheus.port.'';
       }
       {
         assertion = cfg.users != [ ];

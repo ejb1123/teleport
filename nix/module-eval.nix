@@ -239,6 +239,28 @@ let
     (expect "Prometheus metrics are off by default" (
       !(has "--prometheus" plainHost) && !(daemonConfig.settings ? prometheus)
     ))
+    (expect "Prometheus metrics refuse port 0 and a second --prometheus" (
+      lib.any (has "prometheus.port must be a port") (
+        failed (evaluate {
+          prometheus = {
+            enable = true;
+            port = 0;
+          };
+        })
+      )
+      && lib.any (has "must not repeat --prometheus") (
+        failed (evaluate {
+          mode = "user";
+          prometheus.enable = true;
+          extraArgs = [ "--prometheus=127.0.0.1:9999" ];
+        })
+      )
+      && lib.any (has "must not repeat an option") (
+        failed (evaluate {
+          extraArgs = [ "--prometheus=127.0.0.1:9999" ];
+        })
+      )
+    ))
     (expect "Prometheus metrics reach the host on loopback" (
       has "--prometheus=127.0.0.1:14490" (hostCommand metricsUser)
       && metricsConfig.settings.prometheus == "127.0.0.1:14480"

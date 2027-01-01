@@ -73,7 +73,7 @@ impl Session {
     /// The session as `lookup` names its variables (the agent's own
     /// environment with the session's over it).
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
-        let text = |name| lookup(name).filter(|value| !value.is_empty());
+        let text = |name: &str| lookup(name).filter(|value| !value.is_empty());
         Self {
             runtime: lookup("XDG_RUNTIME_DIR").map(PathBuf::from),
             wayland: text("WAYLAND_DISPLAY"),

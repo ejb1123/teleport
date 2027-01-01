@@ -3,7 +3,12 @@
 //! user's own identity directory, as `teleport host --set-password` does;
 //! the sharing service's state and settings go through the system daemon,
 //! where macOS asks for an administrator's password.
-use super::host_parts::{capitalized, caption, heading, input, mono, settings_rows};
+#[cfg(test)]
+use super::host_parts::next_port;
+use super::host_parts::{
+    ACCESSIBILITY_PANE, Notice, NoticeAction, SCREEN_RECORDING_PANE, capitalized, caption,
+    failure_notice, heading, input, mono, setting, settings_rows,
+};
 use super::*;
 use crate::daemon::{Call, State};
 use crate::portable_identity::{self, Saved};
@@ -620,113 +625,6 @@ pub(in crate::launcher) enum Toggle {
     Stop,
     /// After a failed start: the same start again, no password.
     TryAgain,
-}
-
-/// A problem shown under the status line: plain words, the detail behind
-/// them, and the buttons that fix it.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub(in crate::launcher) struct Notice {
-    pub text: String,
-    pub details: String,
-    pub actions: Vec<(String, NoticeAction)>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::launcher) enum NoticeAction {
-    /// Change a setting to this value (`Use port 4444`).
-    Setting(String, serde_json::Value),
-    /// Set the damaged account aside and make it again.
-    RepairAccount,
-    /// Open a System Settings pane (an `x-apple.systempreferences:` URL).
-    Open(&'static str),
-    /// Start the host again (after a permission was granted).
-    Restart,
-    /// Reinstall the service.
-    Install,
-}
-
-/// System Settings → Privacy & Security → Screen & System Audio Recording.
-pub(in crate::launcher) const SCREEN_RECORDING_PANE: &str =
-    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
-/// System Settings → Privacy & Security → Accessibility.
-pub(in crate::launcher) const ACCESSIBILITY_PANE: &str =
-    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
-
-/// The listen address with the next port: what "Use port N" sets.
-fn next_port(listen: &serde_json::Value, port: u16) -> Option<String> {
-    let next = port.checked_add(1)?;
-    let ip = listen
-        .as_str()
-        .and_then(|text| text.parse::<std::net::SocketAddr>().ok())
-        .map_or_else(|| "127.0.0.1".parse().unwrap(), |address| address.ip());
-    Some(std::net::SocketAddr::new(ip, next).to_string())
-}
-
-/// What to say about a failed start, and how to fix it.
-pub(in crate::launcher) fn failure_notice(state: &State) -> Notice {
-    use crate::daemon::Problem;
-    let listen = setting(state, "listen");
-    let error = state.host_error.clone().unwrap_or_default();
-    let mut notice = Notice {
-        details: error.detail.clone(),
-        ..Notice::default()
-    };
-    match error.problem {
-        Problem::PortInUse { port } => {
-            let port = port.unwrap_or_else(|| reach(&listen).1);
-            notice.text = format!(
-                "Sharing could not start: port {port} is used by another program on this Mac."
-            );
-            if let Some(address) = next_port(&listen, port) {
-                notice.actions.push((
-                    format!("Use port {}", port.saturating_add(1)),
-                    NoticeAction::Setting("listen".into(), address.into()),
-                ));
-            }
-        }
-        Problem::AccountDamaged => {
-            notice.text =
-                "Sharing could not start: this Mac's account file is damaged and cannot be read."
-                    .into();
-            notice
-                .actions
-                .push(("Repair account".into(), NoticeAction::RepairAccount));
-        }
-        Problem::AccountBusy => {
-            notice.text = "Another Teleport host (started in Terminal) is using this Mac's account. Sharing starts by itself when it quits.".into();
-        }
-        Problem::ScreenRecording => {
-            notice.text = "macOS does not let Teleport record the screen.".into();
-            notice.actions.push((
-                "Open Privacy & Security".into(),
-                NoticeAction::Open(SCREEN_RECORDING_PANE),
-            ));
-        }
-        Problem::ScreenSharingRefused => {
-            notice.text = "The desktop refused to share the screen.".into();
-        }
-        Problem::CrashLoop => {
-            notice.text = "Sharing stopped: it quit again and again right after it started.".into();
-        }
-        Problem::Other => {
-            notice.text = if error.detail.is_empty() {
-                "Sharing could not start.".into()
-            } else {
-                "Sharing could not start. The details say why.".into()
-            };
-        }
-    }
-    notice
-}
-
-/// A setting's value in `state` (null when it has none).
-fn setting(state: &State, key: &str) -> serde_json::Value {
-    state
-        .settings
-        .iter()
-        .find(|s| s.key == key)
-        .map(|s| s.value.clone())
-        .unwrap_or_default()
 }
 
 pub(in crate::launcher) struct MacHost {

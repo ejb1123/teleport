@@ -1147,7 +1147,7 @@ fn bind(address: SocketAddr) -> std::io::Result<std::net::TcpListener> {
 /// given one to try when it is taken. Returns the page's address.
 pub fn start(role: Role, address: &str, spare: u16) -> Result<SocketAddr> {
     let addresses = loopback_addresses(address)?;
-    let mut taken = None;
+    let mut taken: Option<SocketAddr> = None;
     for offset in 0..=spare {
         let mut bound = Vec::new();
         for address in &addresses {
@@ -1189,12 +1189,12 @@ pub fn start(role: Role, address: &str, spare: u16) -> Result<SocketAddr> {
         return first.context("no address");
     }
     match taken {
-        Some(taken) => bail!(
+        Some(taken) => Err(anyhow::Error::new(PortTaken(taken.port())).context(format!(
             "Prometheus metrics: port {} on this computer is already used by another program. \
              Choose another port, for example 127.0.0.1:{}.",
             taken.port(),
             taken.port().wrapping_add(100)
-        ),
+        ))),
         None => bail!("Prometheus metrics: cannot listen on {address}"),
     }
 }
@@ -1216,19 +1216,23 @@ pub fn start_logged(
         }
         return None;
     };
-    let result = start(role, address, spare).map_err(|error| format!("{error:#}"));
+    let result = start(role, address, spare).map_err(|error| {
+        let taken = error.downcast_ref::<PortTaken>().map(|taken| taken.0);
+        (format!("{error:#}"), taken)
+    });
     match &result {
         Ok(local) => {
             let url = page(&local.to_string());
             tracing::info!(%url, "Prometheus metrics for this computer");
             println!("PROMETHEUS ADDRESS {url}");
         }
-        Err(error) => tracing::warn!(%error, "Prometheus metrics are not available"),
+        Err((error, _)) => tracing::warn!(%error, "Prometheus metrics are not available"),
     }
     if let Some(directory) = status {
         let status = Status {
             url: result.as_ref().ok().map(|a| page(&a.to_string())),
-            error: result.as_ref().err().cloned(),
+            error: result.as_ref().err().map(|(text, _)| text.clone()),
+            port_taken: result.as_ref().err().and_then(|(_, port)| *port),
         };
         if let Err(error) = write_status(directory, &status) {
             tracing::debug!(error = format!("{error:#}"), "Prometheus status not saved");
@@ -1243,7 +1247,21 @@ pub fn start_logged(
 pub struct Status {
     pub url: Option<String>,
     pub error: Option<String>,
+    /// The error was this port being taken by another program: the app
+    /// offers another (older hosts leave it out).
+    #[serde(default)]
+    pub port_taken: Option<u16>,
 }
+
+/// [`start`] failed because every port it tried was taken; the first.
+#[derive(Debug)]
+struct PortTaken(u16);
+impl std::fmt::Display for PortTaken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "port {} is in use", self.0)
+    }
+}
+impl std::error::Error for PortTaken {}
 
 fn status_file(directory: &Path) -> PathBuf {
     directory.join("prometheus.json")
@@ -1606,6 +1624,8 @@ t_gauge 0.25
         );
         let status = read_status(directory.path()).unwrap();
         assert!(status.url.is_none() && status.error.unwrap().contains("already used"));
+        // Typed, for the app's "Use port N".
+        assert_eq!(status.port_taken, Some(port));
         assert!(start_logged(Role::Host, Some("0.0.0.0:14480"), 0, None).is_none());
         // Off removes the old status.
         start_logged(Role::Host, None, 0, Some(directory.path()));
