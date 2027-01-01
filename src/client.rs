@@ -1371,7 +1371,7 @@ async fn desktop_metadata<E: std::fmt::Display>(
         anyhow::anyhow!("{error}")
             .context(Failure::Unreachable)
             .context(format!(
-                "the host closed the connection {when}, without a reason; trying again"
+                "the host closed the connection {when}; trying again"
             ))
     };
     let incoming_broadcasts = incoming.consume();
@@ -8393,5 +8393,64 @@ mod tests {
             session_error(&anyhow::anyhow!("gone").context(Lost)),
             Ended::Dropped
         );
+    }
+
+    /// A Mac that has not allowed Screen Recording: its refusal, as the
+    /// direct host sends it, reaches the card as "can't be shared yet",
+    /// with Try again and no retry on its own.
+    #[tokio::test]
+    async fn a_host_without_screen_recording_says_so() -> Result<()> {
+        use crate::connection::{
+            Action, Context as Card, Failure, Kind, Machine, Signal, State, failure,
+        };
+        let origin = moq_net::Origin::random().produce();
+        let mut desktop = origin.create_broadcast("desktop", moq_net::broadcast::Route::new())?;
+        let mut metadata = desktop.create_track("desktop", None)?;
+        let refused = protocol::Refused::new(
+            protocol::Refusal::HostPermission,
+            Some("This Mac does not let Teleport record its screen yet."),
+        );
+        crate::direct_host::refuse_session(async {}, &mut desktop, &mut metadata, &refused).await?;
+        let error = desktop_metadata(&origin, std::future::pending::<String>())
+            .await
+            .err()
+            .context("a refusal must fail the connection")?;
+        assert_eq!(
+            failure(&error),
+            Some(Failure::Refused(protocol::Refusal::HostPermission))
+        );
+        assert!(
+            format!("{error:#}").contains("record its screen"),
+            "{error:#}"
+        );
+        let now = Instant::now();
+        let (mut machine, _) = Machine::start(Kind {
+            auto: true,
+            single_use: false,
+            agent: false,
+        });
+        machine.failed(failure(&error), format!("{error:#}"), now);
+        assert_eq!(
+            machine.state(),
+            &State::Declined(protocol::Refusal::HostPermission)
+        );
+        assert_eq!(
+            machine.signal(Signal::NetworkChanged, now),
+            crate::connection::Command::Nothing
+        );
+        let view = machine.view(&Card {
+            name: "EJ's Mac".into(),
+            wake: false,
+            relay: false,
+        });
+        assert_eq!(view.title, "EJ's Mac can't be shared yet");
+        assert!(
+            view.body[0].contains("Screen Recording isn't allowed"),
+            "{}",
+            view.body[0]
+        );
+        assert!(view.body[0].contains("Teleport → Settings → This Mac"));
+        assert_eq!(view.primary(), Some(Action::Retry));
+        Ok(())
     }
 }

@@ -435,6 +435,7 @@ impl Machine {
                 refusal @ (Refusal::NotApproved
                 | Refusal::Full
                 | Refusal::PrivacyUnavailable
+                | Refusal::HostPermission
                 | Refusal::Other),
             ) => {
                 self.auto = false;
@@ -698,6 +699,15 @@ impl Machine {
                     format!("{name}'s identity changed"),
                     format!(
                         "Something answered at {name}'s address, but not with the identity this device approved. If {name} was reinstalled or reset, pair again to approve its new identity. Until then Teleport doesn't connect, to keep this device safe."
+                    ),
+                )
+            }
+            State::Declined(Refusal::HostPermission) => {
+                tone = Tone::Attention;
+                (
+                    format!("{name} can't be shared yet"),
+                    format!(
+                        "Screen Recording isn't allowed on {name}. Someone at {name} must allow it in Teleport → Settings → This Mac, then try again."
                     ),
                 )
             }
@@ -1303,6 +1313,11 @@ mod tests {
                 Some(Failure::Refused(Refusal::PrivacyUnavailable)),
                 AUTO,
                 State::Declined(Refusal::PrivacyUnavailable),
+            ),
+            (
+                Some(Failure::Refused(Refusal::HostPermission)),
+                AUTO,
+                State::Declined(Refusal::HostPermission),
             ),
             (
                 Some(Failure::Refused(Refusal::Other)),

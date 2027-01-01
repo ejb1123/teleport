@@ -164,7 +164,9 @@ pub fn start(fps: u32, bitrate: u32, mut output: Output) -> Result<Capture> {
         if !allowed {
             // The app shows it, with the button that opens the setting.
             report_permissions(false);
-            anyhow::bail!(screen_recording_refused());
+            // Typed, so the viewer is told how to fix it (direct_host).
+            return Err(anyhow::anyhow!(screen_recording_refused())
+                .context(protocol::Refusal::HostPermission));
         }
     }
     let (hardware, (pipeline, sink, sample)) = match pipeline(fps, bitrate, true) {

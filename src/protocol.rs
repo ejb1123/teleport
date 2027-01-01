@@ -1018,6 +1018,10 @@ pub enum Refusal {
     /// The host requires privacy mode (macOS `--privacy-mode always`) and
     /// could not blank its screen; `Refused::text` says why.
     PrivacyUnavailable,
+    /// The host's operating system does not let it share its screen yet
+    /// (macOS Screen Recording not allowed); `Refused::text` says how to
+    /// fix it at the host. Clients that predate it read it as `Other`.
+    HostPermission,
     /// A reason newer than this client.
     #[serde(other)]
     Other,
@@ -1035,6 +1039,7 @@ impl std::fmt::Display for Refusal {
             Self::PrivacyUnavailable => {
                 "the host requires privacy mode and could not blank its screen"
             }
+            Self::HostPermission => "the host does not allow its screen to be shared yet",
             Self::Other => "the host refused the connection",
         })
     }

@@ -323,7 +323,7 @@ async fn stream(
     request: moq_native::Request,
     options: &Options,
     blank: &mut Blank,
-    mut ending: Ending,
+    ending: Ending,
     streaming: &AtomicBool,
 ) -> Result<()> {
     let outgoing = moq_net::Origin::random().produce();
@@ -336,6 +336,98 @@ async fn stream(
             .ok(),
     )
     .await??;
+    let result = stream_session(
+        &session, outgoing, incoming, options, blank, ending, streaming,
+    )
+    .await;
+    // However the session failed, its client hears why: dropping the
+    // session would close it as "dropped (code 0)", which says nothing.
+    if let Err(error) = &result {
+        // As `session_close::close` does on Linux hosts: the QUIC close
+        // carries the reason; a session already closed keeps its first.
+        session.abort(moq_net::Error::Transport(close_reason(error)));
+    }
+    result
+}
+
+/// The close reason for a session that failed (the client shows it).
+fn close_reason(error: &anyhow::Error) -> String {
+    let reason = format!("host session failed: {error:#}");
+    reason.chars().take(protocol::MAX_END_TEXT).collect()
+}
+
+/// What to say in place of the desktop when it cannot be shared: a typed
+/// refusal for a failure the host marked with its [`protocol::Refusal`]
+/// (the text is the error's own words), `None` for anything else (the
+/// close reason then says it, and the client tries again).
+fn refusal_for(error: &anyhow::Error) -> Option<protocol::Refused> {
+    let refusal = *error.downcast_ref::<protocol::Refusal>()?;
+    Some(protocol::Refused::new(
+        refusal,
+        Some(&error.root_cause().to_string()),
+    ))
+}
+
+/// The notice for a session streamed view-only because input could not be
+/// set up (macOS: Accessibility not allowed).
+fn input_off_notice(error: &anyhow::Error) -> String {
+    if cfg!(target_os = "macos") {
+        "Keyboard and mouse are off: this Mac hasn't allowed Accessibility yet. Someone at the Mac can turn it on in Teleport → Settings → This Mac.".into()
+    } else {
+        let notice =
+            format!("Keyboard and mouse are off: the host could not take control ({error:#})");
+        notice.chars().take(160).collect()
+    }
+}
+
+/// Say `refused` where the desktop's metadata would be and keep it until
+/// the client has read it and left ([`crate::refusal::LINGER`] at most).
+pub(crate) async fn refuse_session<T>(
+    closed: impl std::future::Future<Output = T>,
+    desktop: &mut moq_net::broadcast::Producer,
+    metadata: &mut moq_net::track::Producer,
+    refused: &protocol::Refused,
+) -> Result<()> {
+    let mut group = metadata.append_group()?;
+    group.write_frame(moq_net::Timestamp::now(), serde_json::to_vec(refused)?)?;
+    group.finish()?;
+    desktop.set_route(moq_net::broadcast::Route::announced())?;
+    // Its close after reading is the signal; LINGER bounds a client that
+    // never closes (crate::refusal).
+    let _ = tokio::time::timeout(crate::refusal::LINGER, closed).await;
+    Ok(())
+}
+
+/// The session's keyboard and mouse, set up with `new` when `input` is on:
+/// without them (a permission not granted) the session is view-only, with
+/// the notice that says why.
+fn session_controls<C>(
+    input: bool,
+    new: impl FnOnce() -> Result<C>,
+) -> (Option<C>, Option<String>) {
+    match input.then(new) {
+        None => (None, None),
+        Some(Ok(controls)) => (Some(controls), None),
+        Some(Err(error)) => {
+            tracing::warn!(
+                error = format!("{error:#}"),
+                "keyboard and mouse unavailable; streaming view-only"
+            );
+            (None, Some(input_off_notice(&error)))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_session(
+    session: &moq_net::Session,
+    outgoing: moq_net::origin::Producer,
+    incoming: moq_net::origin::Producer,
+    options: &Options,
+    blank: &mut Blank,
+    mut ending: Ending,
+    streaming: &AtomicBool,
+) -> Result<()> {
     let mut desktop = outgoing.create_broadcast("desktop", moq_net::broadcast::Route::new())?;
     let video = desktop.create_track(
         VideoCodec::H264.track(),
@@ -357,11 +449,26 @@ async fn stream(
     // AVFoundation reads NSScreen on the main thread. On Windows, keep
     // encoder probing and first-frame wait off the runtime thread.
     #[cfg(not(windows))]
-    let capture = capture::start(options.fps, options.bitrate, output)?;
+    let capture = capture::start(options.fps, options.bitrate, output);
     #[cfg(windows)]
     let capture = {
         let (fps, bitrate) = (options.fps, options.bitrate);
-        tokio::task::spawn_blocking(move || capture::start(fps, bitrate, output)).await??
+        tokio::task::spawn_blocking(move || capture::start(fps, bitrate, output)).await?
+    };
+    let capture = match capture {
+        Ok(capture) => capture,
+        Err(error) => {
+            // Screen Recording not allowed: said as such, so the viewer
+            // shows how to fix it instead of retrying into the same wall.
+            if let Some(refused) = refusal_for(&error) {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    "cannot share the screen; refusing the session"
+                );
+                refuse_session(session.closed(), &mut desktop, &mut metadata, &refused).await?;
+            }
+            return Err(error);
+        }
     };
     let (width, height) = first
         .try_recv()
@@ -372,7 +479,10 @@ async fn stream(
     } else {
         None
     };
-    let controls = options.input.then(capture::Controls::new).transpose()?;
+    // Checked for every session, so a permission granted since the last
+    // one takes effect without restarting the host. Without it the
+    // session is view-only and says why, instead of failing.
+    let (controls, input_off) = session_controls(options.input, capture::Controls::new);
     let mut info = Desktop {
         version: protocol::VERSION,
         width,
@@ -437,13 +547,7 @@ async fn stream(
                     );
                     let refused =
                         protocol::Refused::new(protocol::Refusal::PrivacyUnavailable, Some(&text));
-                    let mut group = metadata.append_group()?;
-                    group.write_frame(moq_net::Timestamp::now(), serde_json::to_vec(&refused)?)?;
-                    group.finish()?;
-                    desktop.set_route(moq_net::broadcast::Route::announced())?;
-                    // Its close after reading is the signal; LINGER bounds a
-                    // client that never closes (crate::refusal).
-                    let _ = tokio::time::timeout(crate::refusal::LINGER, session.closed()).await;
+                    refuse_session(session.closed(), &mut desktop, &mut metadata, &refused).await?;
                     return Err(error.context("privacy mode (always) failed; session refused"));
                 }
             }
@@ -457,6 +561,9 @@ async fn stream(
     group.write_frame(moq_net::Timestamp::now(), serde_json::to_vec(&info)?)?;
     group.finish()?;
     desktop.set_route(moq_net::broadcast::Route::announced())?;
+    if let Some(text) = &input_off {
+        publish_notice(&mut end_updates, text)?;
+    }
     tracing::info!(
         width,
         height,
@@ -580,6 +687,17 @@ async fn end_session_within<T>(
     )?;
     group.finish()?;
     let _ = tokio::time::timeout(grace, closed).await;
+    Ok(())
+}
+
+/// Publish a notice on the session's updates track.
+fn publish_notice(updates: &mut moq_net::track::Producer, text: &str) -> Result<()> {
+    let mut group = updates.append_group()?;
+    group.write_frame(
+        moq_net::Timestamp::now(),
+        serde_json::to_vec(&notice(text))?,
+    )?;
+    group.finish()?;
     Ok(())
 }
 
@@ -964,6 +1082,60 @@ mod tests {
             .subscribe(None)
             .await?;
         Ok((broadcast, track, subscriber))
+    }
+
+    /// Accessibility not allowed: the session goes on view-only and says
+    /// why, instead of ending (checked per session, so a grant since the
+    /// last one takes effect without a restart).
+    #[test]
+    fn without_control_the_session_is_view_only_and_says_why() {
+        let (controls, notice) = session_controls::<()>(true, || {
+            anyhow::bail!("allow Accessibility for Teleport in macOS Privacy & Security")
+        });
+        assert!(controls.is_none());
+        let notice = notice.expect("the viewer is told");
+        assert!(notice.starts_with("Keyboard and mouse are off"), "{notice}");
+        if cfg!(target_os = "macos") {
+            assert!(
+                notice.contains("Teleport → Settings → This Mac"),
+                "{notice}"
+            );
+        }
+        assert_eq!(session_controls(true, || Ok(7)), (Some(7), None));
+        assert_eq!(
+            session_controls::<()>(false, || unreachable!()),
+            (None, None)
+        );
+        // The view-only session advertises no control.
+        let mut info = Desktop::default();
+        advertise_access(&mut info, controls.is_some(), false);
+        let access = info.access.unwrap();
+        assert!(!access.permissions.keyboard_mouse);
+        assert_eq!(access.control, protocol::ControlHolder::Host);
+    }
+
+    /// A failure the host marked with a refusal becomes that refusal, in
+    /// the host's own words; anything else is a close with its reason.
+    #[test]
+    fn marked_failures_are_refusals_and_others_close_with_their_reason() {
+        let error = anyhow::anyhow!("This Mac does not let Teleport record its screen yet.")
+            .context(protocol::Refusal::HostPermission);
+        let refused = refusal_for(&error).expect("typed");
+        assert_eq!(refused.refused, protocol::Refusal::HostPermission);
+        assert_eq!(
+            refused.text.as_deref(),
+            Some("This Mac does not let Teleport record its screen yet.")
+        );
+        let other = anyhow::anyhow!("no encoded keyframe from screen capture");
+        assert!(refusal_for(&other).is_none());
+        let reason = close_reason(&other);
+        assert!(reason.contains("no encoded keyframe"), "{reason}");
+        assert!(
+            close_reason(&anyhow::anyhow!("x".repeat(1000)))
+                .chars()
+                .count()
+                <= protocol::MAX_END_TEXT
+        );
     }
 
     #[tokio::test]

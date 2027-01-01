@@ -23,6 +23,7 @@ copies it for a bug report.
 | *Desktop* ended the session (sign in) | The host's Teleport account changed, or this device's access was removed, while connected. | Sign in…, Close |
 | Sign in to *desktop* again | The host said it does not accept the saved sign-in: unknown, removed, replaced, expired or already used. Only a host that says so leads here (see "Hosts" below). | Sign in…, Try again, Close |
 | *Desktop*'s identity changed | The desktop's address answered, but with another certificate than the one this device approved: the host was reinstalled or reset, or another computer answers there. Teleport does not connect to it and does not retry on its own; pairing again approves the new identity knowingly (see below). | Pair again…, Try again, Close |
+| *Desktop* can't be shared yet | The host's operating system does not let Teleport share its screen (macOS Screen Recording not allowed). Someone at the Mac allows it in Teleport → Settings → This Mac. Not retried on its own. | Try again, Close |
 | *Desktop* didn't let this device in | The host said no for now: someone at the host declined a guest or did not answer in time, or it has no room for another session. | Try again, Close |
 | This one-time session has ended | A session-only sign-in or ticket is used up; it cannot connect twice. | Sign in again…, Close |
 | SSH agent sharing paused | A session that shared your SSH agent stopped. Teleport never shares the agent with a new connection without asking. | Reconnect and share agent (this is the consent), Reconnect without it, Disconnect |
