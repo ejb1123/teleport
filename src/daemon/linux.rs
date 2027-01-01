@@ -162,18 +162,147 @@ pub fn needs_setup(_identity: &Path) -> Option<&'static str> {
 
 /// What a failed start waits for besides a change: the part of the desktop
 /// session the host said was missing (at login), for a host started with
-/// `arguments` in this agent's environment. Other failures: nothing.
+/// `arguments` in this agent's environment with `environment` over it.
+/// Other failures: nothing.
 pub fn released(
     _identity: &Path,
     missing: Option<super::Missing>,
     arguments: &[String],
+    environment: &[(String, String)],
 ) -> Option<tokio::task::JoinHandle<()>> {
     let missing = missing?;
     Some(tokio::spawn(super::dependency::available(
         missing,
-        super::dependency::Session::from_env(),
+        super::dependency::Session::from_lookup(|name| {
+            environment
+                .iter()
+                .rev()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+                .or_else(|| std::env::var(name).ok())
+        }),
         arguments.to_vec(),
     )))
+}
+
+const SYSTEMD: &str = "org.freedesktop.systemd1";
+const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
+const MANAGER: &str = "org.freedesktop.systemd1.Manager";
+
+/// The desktop session's environment as the systemd user manager holds it:
+/// what the session imported after this agent started (`systemctl --user
+/// import-environment`, `dbus-update-activation-environment --systemd`:
+/// `WAYLAND_DISPLAY`, `DISPLAY`, … at login). The agent started with what
+/// the manager had then; each host start takes the manager's now.
+pub struct SessionEnvironment {
+    connection: Option<zbus::Connection>,
+    /// The manager's signals: its job and unit changes, and property
+    /// changes. A session that imports its environment then starts units
+    /// (`graphical-session.target`), which these report.
+    signals: Option<zbus::MessageStream>,
+}
+
+impl SessionEnvironment {
+    pub async fn new() -> Self {
+        match Self::connect().await {
+            Ok(environment) => environment,
+            Err(error) => {
+                tracing::warn!(
+                    "cannot follow the session's environment (systemd user manager): {error:#}"
+                );
+                Self {
+                    connection: None,
+                    signals: None,
+                }
+            }
+        }
+    }
+
+    async fn connect() -> Result<Self> {
+        let connection = zbus::Connection::session()
+            .await
+            .context("connect to the session bus")?;
+        let rule = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender(SYSTEMD)?
+            .path(SYSTEMD_PATH)?
+            .build();
+        // Subscribed before the first read: no change after it is missed.
+        let signals = zbus::MessageStream::for_match_rule(rule, &connection, None).await?;
+        // systemd sends its job and unit signals only to subscribers.
+        connection
+            .call_method(Some(SYSTEMD), SYSTEMD_PATH, Some(MANAGER), "Subscribe", &())
+            .await
+            .context("subscribe to the systemd user manager")?;
+        Ok(Self {
+            connection: Some(connection),
+            signals: Some(signals),
+        })
+    }
+
+    /// The manager's environment now (empty when it cannot be read: the
+    /// agent's own then applies).
+    pub async fn current(&mut self) -> Vec<(String, String)> {
+        let Some(connection) = &self.connection else {
+            return Vec::new();
+        };
+        manager_environment(connection)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::debug!("cannot read the session's environment: {error:#}");
+                Vec::new()
+            })
+    }
+
+    /// Returns once the manager's environment differs from `since`, as
+    /// told by the manager's signals. Never returns when they cannot be
+    /// followed.
+    pub async fn changed(&mut self, since: &[(String, String)]) {
+        use futures_util::StreamExt;
+        loop {
+            let (Some(connection), Some(signals)) = (&self.connection, self.signals.as_mut())
+            else {
+                return std::future::pending().await;
+            };
+            if signals.next().await.is_none() {
+                tracing::warn!("the session bus closed; not following its environment");
+                self.signals = None;
+                continue;
+            }
+            if let Ok(now) = manager_environment(connection).await
+                && now != since
+            {
+                return;
+            }
+        }
+    }
+}
+
+/// The systemd user manager's `Environment`, as name and value.
+async fn manager_environment(connection: &zbus::Connection) -> Result<Vec<(String, String)>> {
+    let reply = connection
+        .call_method(
+            Some(SYSTEMD),
+            SYSTEMD_PATH,
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &(MANAGER, "Environment"),
+        )
+        .await?;
+    let value: zbus::zvariant::OwnedValue = reply.body().deserialize()?;
+    let entries = Vec::<String>::try_from(value)?;
+    Ok(parse_environment(&entries))
+}
+
+/// `NAME=value` entries as pairs; others are left out.
+fn parse_environment(entries: &[String]) -> Vec<(String, String)> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let (name, value) = entry.split_once('=')?;
+            (!name.is_empty()).then(|| (name.to_owned(), value.to_owned()))
+        })
+        .collect()
 }
 
 /// The agent's wake-up for `needs_setup`, which never holds on Linux.
@@ -192,6 +321,21 @@ impl SetupWatch {
 pub fn own_host() -> bool {
     default_identity()
         .is_ok_and(|own| std::os::unix::net::UnixStream::connect(own.join("admin.sock")).is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_managers_environment_is_read_as_pairs() {
+        let entries = ["WAYLAND_DISPLAY=wayland-0", "EMPTY=", "=x", "junk"].map(String::from);
+        assert_eq!(
+            super::parse_environment(&entries),
+            [
+                ("WAYLAND_DISPLAY".to_owned(), "wayland-0".to_owned()),
+                ("EMPTY".to_owned(), String::new())
+            ]
+        );
+    }
 }
 
 pub fn client_token() -> Vec<u8> {

@@ -1231,6 +1231,8 @@ impl HostSettings {
             needs_setup: false,
             host_failed: false,
             host_missing: None,
+            host_error: None,
+            permissions: None,
             generation: 0,
             version: Some(env!("CARGO_PKG_VERSION").into()),
             local_overrides: true,

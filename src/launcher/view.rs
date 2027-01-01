@@ -402,7 +402,7 @@ impl Launcher {
     /// finish setting up), when it shows.
     fn banner(&self) -> f32 {
         #[cfg(target_os = "macos")]
-        if self.mac.update_needed().is_some() || self.mac.reminder() {
+        if self.mac.banner().is_some() {
             return BANNER;
         }
         0.
@@ -444,6 +444,9 @@ impl Launcher {
                 .any(|e| matches!(e, egui::Event::WindowFocused(true)))
         }) {
             configure(root.ctx(), crate::appearance::dark_mode());
+            // Back from System Settings, perhaps: what macOS allows now.
+            #[cfg(target_os = "macos")]
+            self.mac.focused();
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(root.visuals().panel_fill))
@@ -521,10 +524,15 @@ impl Launcher {
         self.selected = Some(profile.clone());
         self.ephemeral = None;
     }
-    /// "Finish setting up sharing for this Mac", below the header: opens
-    /// This Mac → Account, or goes away for good.
+    /// The sharing banner below the header (`MacHost::banner`): finish
+    /// setting up, update or reinstall the service, an install's progress
+    /// and its result.
     #[cfg(target_os = "macos")]
     fn setup_banner(&mut self, ui: &mut Ui, w: f32) {
+        use mac_host::{BannerAction, BannerEnd};
+        let Some(banner) = self.mac.banner() else {
+            return;
+        };
         let strip = rect(0., HEADER, w, BANNER);
         ui.painter().rect_filled(
             strip,
@@ -537,55 +545,57 @@ impl Launcher {
         );
         line(ui, HEADER + BANNER, 0.);
         let y = HEADER + BANNER / 2.;
-        // After an upgrade whose service step failed (no Terminal for its
-        // password): one click reinstalls the service from this app.
-        if let Some(reason) = self.mac.update_needed() {
-            text(
-                ui,
-                23.,
-                y,
-                "Teleport was updated — update the sharing service",
-                15.,
-                ui.visuals().text_color(),
-            );
-            let update = button(ui, rect(w - 186., y - 16., 116., 32.), "Update", true)
-                .on_hover_text(reason);
-            if update.clicked() {
-                let ctx = ui.ctx().clone();
-                self.mac.install(&ctx);
-            }
-            if ui
-                .place(
-                    rect(w - 60., y - 16., 40., 32.),
-                    Button::new("⚙").frame(false),
-                )
-                .on_hover_text("Details in Settings → This Mac")
-                .clicked()
-            {
-                self.open_mac_settings(MacSection::Sharing);
-            }
-            return;
-        }
-        text(
-            ui,
-            23.,
-            y,
-            "Finish setting up sharing for this Mac",
-            15.,
+        // The line, shortened to the room left of the buttons.
+        let room = w - 23. - if banner.button.is_some() { 206. } else { 80. };
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            banner.text.clone(),
+            FontId::proportional(15.),
             ui.visuals().text_color(),
         );
-        if button(ui, rect(w - 186., y - 16., 116., 32.), "Set up", true).clicked() {
-            self.open_mac_settings(MacSection::Account);
+        job.wrap.max_width = room;
+        job.wrap.max_rows = 1;
+        let galley = ui.painter().layout_job(job);
+        let shown = rect(23., y - galley.size().y / 2., room, galley.size().y);
+        ui.painter()
+            .galley(shown.min, galley, ui.visuals().text_color());
+        if banner.text.len() > 60 || banner.hover.is_some() {
+            let hover = banner.hover.as_ref().map_or(banner.text.clone(), |more| {
+                format!("{}\n\n{more}", banner.text)
+            });
+            ui.interact(shown, egui::Id::new("banner-text"), Sense::hover())
+                .on_hover_text(hover);
         }
+        if let Some((label, action)) = &banner.button {
+            let clicked = button(ui, rect(w - 186., y - 16., 116., 32.), label, true)
+                .on_hover_text(banner.hover.clone().unwrap_or_default())
+                .clicked();
+            if clicked {
+                let ctx = ui.ctx().clone();
+                match action {
+                    BannerAction::Install => self.mac.install(&ctx),
+                    BannerAction::SetUp => self.open_mac_settings(MacSection::Account),
+                    BannerAction::Reveal(path) => self.mac.reveal(path),
+                }
+            }
+        }
+        let (symbol, hint) = match banner.end {
+            BannerEnd::Details => ("⚙", "Details in Settings → This Mac"),
+            BannerEnd::Dismiss => ("✕", "Don't show this again"),
+            BannerEnd::Clear => ("✕", "Close"),
+        };
         if ui
             .place(
                 rect(w - 60., y - 16., 40., 32.),
-                Button::new("✕").frame(false),
+                Button::new(symbol).frame(false),
             )
-            .on_hover_text("Don't show this again")
+            .on_hover_text(hint)
             .clicked()
         {
-            self.mac.dismiss();
+            match banner.end {
+                BannerEnd::Details => self.open_mac_settings(MacSection::Sharing),
+                BannerEnd::Dismiss => self.mac.dismiss(),
+                BannerEnd::Clear => self.mac.clear_result(),
+            }
         }
     }
     fn home(&mut self, ui: &mut Ui) {

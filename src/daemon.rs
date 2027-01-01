@@ -16,17 +16,22 @@ mod dependency;
 #[cfg_attr(target_os = "linux", path = "daemon/linux.rs")]
 #[cfg_attr(target_os = "macos", path = "daemon/macos.rs")]
 mod platform;
+mod problem;
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 pub use dependency::Missing;
 #[cfg(target_os = "linux")]
 pub use dependency::missing as missing_dependency;
+#[cfg(all(test, target_os = "macos"))]
+pub use platform::install_error;
 #[cfg(target_os = "macos")]
 pub use platform::{
-    AdminOptions, LaunchdJobs, ServiceCommand, admin_command, default_identity, install_from_app,
-    job_program, launchd_jobs, service_command,
+    AdminOptions, InstallError, LaunchdJobs, ServiceCommand, admin_command, agent_job,
+    default_identity, install_from_app, installable_app, job_program, launchd_jobs,
+    service_command,
 };
 use platform::{KEYS, Request};
+pub use problem::{HostError, Permissions, Problem};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -136,6 +141,13 @@ pub enum Call {
     /// The desktop user set up this computer (macOS: saved the account):
     /// the agent looks again at once.
     AccountReady,
+    /// Start the host again with the same settings: after a failed start
+    /// ("Try again"), or so that it picks up a permission granted in System
+    /// Settings. The desktop's own user needs no password for it (they can
+    /// end their own host anyway); anybody else needs `Action::Service`.
+    /// Daemons from before it close the connection unanswered; callers then
+    /// send `SetAccepting(true)`.
+    Restart,
 }
 impl Call {
     /// The authorization a call needs. `owner`: the caller is the user
@@ -143,6 +155,8 @@ impl Call {
     pub fn action(&self, owner: bool) -> Action {
         match self {
             Self::State | Self::WaitChange { .. } | Self::AccountReady => Action::Status,
+            Self::Restart if owner => Action::Status,
+            Self::Restart => Action::Service,
             Self::SetAccepting(_) | Self::StopForAccount => Action::Service,
             Self::SetConfig { .. } => Action::Configure,
             Self::Host(request) => platform::host_action(request, owner),
@@ -188,6 +202,15 @@ pub struct State {
     /// there yet (at login); the host starts when it appears.
     #[serde(default)]
     pub host_missing: Option<Missing>,
+    /// Why the host last stopped or failed to start, when it said so: for
+    /// plain words and the action that fixes it. Cleared by a start that
+    /// gets ready.
+    #[serde(default)]
+    pub host_error: Option<HostError>,
+    /// What macOS lets the running host do, as the host sees it (`None`:
+    /// not reported, as by Linux hosts and agents before 0.13).
+    #[serde(default)]
+    pub permissions: Option<Permissions>,
     /// Changes with every change of this state (`Call::WaitChange`).
     #[serde(default)]
     pub generation: u64,
@@ -474,6 +497,12 @@ enum FromAgent {
         /// What the failed start waits for.
         #[serde(default)]
         missing: Option<Missing>,
+        /// Why the host last stopped, when it said so.
+        #[serde(default)]
+        error: Option<HostError>,
+        /// What macOS lets the host do.
+        #[serde(default)]
+        permissions: Option<Permissions>,
     },
     Admin {
         id: u64,
@@ -494,8 +523,16 @@ struct AgentLink {
     needs_setup: bool,
     failed: bool,
     missing: Option<Missing>,
+    error: Option<HostError>,
+    permissions: Option<Permissions>,
     waiting: HashMap<u64, oneshot::Sender<Result<Value, String>>>,
 }
+
+/// `Call::WaitChange` connections held open at once, per user and in all:
+/// each holds a socket and a task, and a local user must not be able to
+/// use up the daemon's. A launcher holds one or two.
+const WATCHERS_PER_USER: usize = 8;
+const WATCHERS: usize = 64;
 
 struct Daemon {
     private: bool,
@@ -503,13 +540,61 @@ struct Daemon {
     config: Config,
     agent: Option<AgentLink>,
     next: u64,
-    /// The state's generation; bumped by `changed`.
+    /// The state's generation; bumped by `changed`. It starts at a random
+    /// value: a launcher still waiting on a daemon that restarted (and so
+    /// counts from the start again) gets the new state at once, instead of
+    /// waiting for a generation it has seen.
     changes: tokio::sync::watch::Sender<u64>,
+    /// Open `WaitChange` connections, by user.
+    watchers: Arc<std::sync::Mutex<HashMap<u32, usize>>>,
+}
+
+/// Generations stay below `u64::MAX`, which callers may use as one never
+/// seen.
+const GENERATIONS: u64 = u64::MAX;
+
+/// The first generation of a daemon's state: random (see `Daemon::changes`).
+fn first_generation() -> u64 {
+    rand::random::<u64>() % GENERATIONS
+}
+
+/// One open `WaitChange` connection; gives its place back when dropped.
+struct Watcher {
+    watchers: Arc<std::sync::Mutex<HashMap<u32, usize>>>,
+    uid: u32,
+}
+impl Watcher {
+    /// A place for `uid`, unless that user or everyone together hold
+    /// the most allowed.
+    fn take(watchers: &Arc<std::sync::Mutex<HashMap<u32, usize>>>, uid: u32) -> Option<Self> {
+        let mut open = watchers.lock().unwrap_or_else(|p| p.into_inner());
+        let total: usize = open.values().sum();
+        if open.get(&uid).copied().unwrap_or(0) >= WATCHERS_PER_USER || total >= WATCHERS {
+            return None;
+        }
+        *open.entry(uid).or_default() += 1;
+        Some(Self {
+            watchers: watchers.clone(),
+            uid,
+        })
+    }
+}
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        let mut open = self.watchers.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(count) = open.get_mut(&self.uid) {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(&self.uid);
+            }
+        }
+    }
 }
 impl Daemon {
     /// The state changed: wake `Call::WaitChange`.
     fn changed(&self) {
-        self.changes.send_modify(|generation| *generation += 1);
+        self.changes
+            .send_modify(|generation| *generation = generation.wrapping_add(1) % GENERATIONS);
     }
     fn state(&self) -> State {
         State {
@@ -519,6 +604,8 @@ impl Daemon {
             needs_setup: self.agent.as_ref().is_some_and(|a| a.needs_setup),
             host_failed: self.agent.as_ref().is_some_and(|a| a.failed),
             host_missing: self.agent.as_ref().and_then(|a| a.missing),
+            host_error: self.agent.as_ref().and_then(|a| a.error.clone()),
+            permissions: self.agent.as_ref().and_then(|a| a.permissions),
             generation: *self.changes.borrow(),
             version: Some(env!("CARGO_PKG_VERSION").into()),
             local_overrides: self.config.local_overrides(),
@@ -544,7 +631,7 @@ impl Daemon {
     }
 }
 
-fn username(uid: u32) -> Option<String> {
+pub(crate) fn username(uid: u32) -> Option<String> {
     let mut buffer = vec![0u8; 16384];
     let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
     let mut result = std::ptr::null_mut();
@@ -689,7 +776,7 @@ async fn admin(daemon: Arc<Mutex<Daemon>>, mut stream: UnixStream) -> Result<()>
         Vec::new()
     };
     let mut reply = Reply::default();
-    let (private, owner) = {
+    let (private, owner, watchers) = {
         let daemon = daemon.lock().await;
         (
             daemon.private,
@@ -697,7 +784,19 @@ async fn admin(daemon: Arc<Mutex<Daemon>>, mut stream: UnixStream) -> Result<()>
                 .agent
                 .as_ref()
                 .is_some_and(|a| a.uid == credentials.uid()),
+            daemon.watchers.clone(),
         )
+    };
+    // Held until this connection ends.
+    let _watcher = match call {
+        Call::WaitChange { .. } => match Watcher::take(&watchers, credentials.uid()) {
+            Some(watcher) => Some(watcher),
+            None => {
+                reply.error = Some("Too many windows are following the sharing service.".into());
+                return write_frame(&mut stream, &serde_json::to_vec(&reply)?).await;
+            }
+        },
+        _ => None,
     };
     let action = call.action(owner);
     match authorized(private, credentials.pid(), credentials.uid(), token, action).await {
@@ -761,6 +860,24 @@ async fn handle(daemon: &Arc<Mutex<Daemon>>, call: &mut Call) -> Result<Reply> {
             save_local(&daemon.local_path, &daemon.config.local)?;
             daemon.push_for(true).await;
             daemon.changed();
+        }
+        Call::Restart => {
+            let daemon = daemon.lock().await;
+            ensure!(
+                daemon.config.local.accepting,
+                "Sharing is off. Start it first."
+            );
+            let agent = daemon.agent.as_ref().context(
+                "Nobody is logged in to a desktop on this computer, so there is nothing to restart.",
+            )?;
+            // A stop and a start, as agents of every version know them.
+            let stop = Zeroizing::new(serde_json::to_vec(&ToAgent::Configure {
+                accepting: false,
+                args: daemon.config.args(),
+                account_changed: false,
+            })?);
+            let _ = agent.sender.send(stop).await;
+            daemon.push().await;
         }
         Call::SetConfig { key, value } => {
             let mut daemon = daemon.lock().await;
@@ -863,6 +980,8 @@ async fn agent_link(daemon: Arc<Mutex<Daemon>>, stream: UnixStream) -> Result<()
             needs_setup: false,
             failed: false,
             missing: None,
+            error: None,
+            permissions: None,
             waiting: HashMap::new(),
         });
         daemon.changed();
@@ -883,6 +1002,8 @@ async fn agent_link(daemon: Arc<Mutex<Daemon>>, stream: UnixStream) -> Result<()
                     needs_setup,
                     failed,
                     missing,
+                    error,
+                    permissions,
                 } => {
                     let mut daemon = daemon.lock().await;
                     if let Some(agent) =
@@ -892,6 +1013,8 @@ async fn agent_link(daemon: Arc<Mutex<Daemon>>, stream: UnixStream) -> Result<()
                         agent.needs_setup = needs_setup;
                         agent.failed = failed;
                         agent.missing = missing;
+                        agent.error = error;
+                        agent.permissions = permissions;
                         daemon.changed();
                     }
                 }
@@ -969,7 +1092,8 @@ pub async fn run(options: Options) -> Result<()> {
         local_path,
         agent: None,
         next: 0,
-        changes: tokio::sync::watch::channel(0).0,
+        changes: tokio::sync::watch::channel(first_generation()).0,
+        watchers: Default::default(),
     }));
     tracing::info!(
         runtime = %options.runtime_dir.display(),
@@ -1005,26 +1129,43 @@ pub async fn run(options: Options) -> Result<()> {
 
 // ------------------------------------------------------------------- agent
 
-/// The agent passes the host the writing end of a pipe in this variable;
-/// the host writes one byte to it once it accepts connections
-/// (`signal_ready`).
+/// The agent passes the host the writing end of a pipe in this variable.
+/// What the host writes to it, each a byte and what follows it:
+///
+/// - `r`: it accepts connections (`signal_ready`);
+/// - `p`, `w`, `d`: a failed start for a part of the session that is not
+///   there yet ([`Missing::byte`]), then the pipe closes;
+/// - `c` and two bytes (0 or 1): what macOS lets it do, screen recording
+///   and control ([`Permissions`]); again whenever it learns otherwise;
+/// - `e`, a 4-byte big-endian length, and that much JSON: the error it
+///   stops with ([`HostError`]), then the pipe closes.
+///
+/// Agents of 0.12 read only the first byte: `r` comes before `c` and `e`
+/// after a failed start reads to them as a failure without a reason.
 const READY_FD: &str = "TELEPORT_READY_FD";
+const PERMISSIONS: u8 = b'c';
+const FAILED: u8 = b'e';
+/// The longest `e` message read.
+const MAX_ERROR: usize = 8192;
 
-/// For the host: tell the agent that started it that it is ready. Nothing
-/// when no agent started it.
-pub fn signal_ready() {
-    signal(b'r');
+/// The host's end of the pipe, once taken from the environment.
+struct HostPipe {
+    file: Option<std::fs::File>,
+    /// `r` was written.
+    ready: bool,
+    /// Messages for after `r` (which older agents must read first).
+    after_ready: Vec<u8>,
 }
+static PIPE: std::sync::Mutex<HostPipe> = std::sync::Mutex::new(HostPipe {
+    file: None,
+    ready: false,
+    after_ready: Vec::new(),
+});
 
-/// In the host, before it exits with a failed start: the part of the
-/// desktop session that was missing. The agent waits for it.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn signal_missing(missing: Missing) {
-    signal(missing.byte());
-}
-
-/// Write the one byte the agent waits for (ready, or why not).
-fn signal(byte: u8) {
+/// For the host, first thing: take the agent's pipe, so the programs the
+/// host starts do not inherit it (and keep it open after the host exits).
+/// Nothing when no agent started it.
+pub fn claim_pipe() {
     use std::os::fd::FromRawFd;
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -1041,10 +1182,148 @@ fn signal(byte: u8) {
         {
             return;
         }
-        // The agent's pipe, inherited for this; closed after the byte.
-        let mut pipe = std::fs::File::from(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
-        let _ = std::io::Write::write_all(&mut pipe, &[byte]);
+        // Closed on exec from now on: only this process writes to it.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        // The agent's pipe, inherited for this.
+        let file = std::fs::File::from(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
+        PIPE.lock().unwrap_or_else(|p| p.into_inner()).file = Some(file);
     });
+}
+
+/// Whether the sharing service's agent started this process (and still
+/// listens).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn under_agent() -> bool {
+    claim_pipe();
+    PIPE.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .file
+        .is_some()
+}
+
+/// When a message may be written.
+#[derive(PartialEq)]
+enum Timing {
+    Now,
+    /// After `r` (at once when it was written).
+    AfterReady,
+    /// Now, and close the pipe: the last message.
+    Last,
+}
+
+/// Write `message` to the agent.
+fn tell_agent(message: &[u8], when: Timing) {
+    claim_pipe();
+    let mut pipe = PIPE.lock().unwrap_or_else(|p| p.into_inner());
+    if when == Timing::AfterReady && !pipe.ready {
+        pipe.after_ready.extend_from_slice(message);
+        return;
+    }
+    let mut data = message.to_vec();
+    if message == b"r" {
+        pipe.ready = true;
+        data.append(&mut pipe.after_ready);
+    }
+    if let Some(file) = pipe.file.as_mut()
+        && std::io::Write::write_all(file, &data).is_err()
+    {
+        // The agent stopped reading (one of 0.12 after the ready byte).
+        pipe.file = None;
+    }
+    if when == Timing::Last {
+        pipe.file = None;
+    }
+}
+
+/// For the host: tell the agent that started it that it is ready. Nothing
+/// when no agent started it.
+pub fn signal_ready() {
+    tell_agent(b"r", Timing::Now);
+}
+
+/// In the host, before it exits with a failed start: the part of the
+/// desktop session that was missing. The agent waits for it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn signal_missing(missing: Missing) {
+    tell_agent(&[missing.byte()], Timing::Last);
+}
+
+/// In the host: what macOS lets it do, at start and when it learns more.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn signal_permissions(permissions: Permissions) {
+    tell_agent(
+        &[
+            PERMISSIONS,
+            u8::from(permissions.screen_recording),
+            u8::from(permissions.control),
+        ],
+        Timing::AfterReady,
+    );
+}
+
+/// In the host, as it exits with `error`: why, for the app.
+pub fn signal_failed(error: &anyhow::Error) {
+    let Ok(json) = serde_json::to_vec(&HostError::from_error(error)) else {
+        return;
+    };
+    let mut message = vec![FAILED];
+    message.extend((json.len() as u32).to_be_bytes());
+    message.extend(json);
+    tell_agent(&message, Timing::Last);
+}
+
+/// What the agent read from the host's pipe.
+#[derive(Debug, PartialEq)]
+enum FromHost {
+    Ready,
+    Missing(Option<Missing>),
+    Permissions(Permissions),
+    Failed(HostError),
+}
+
+/// The first whole message at the start of `buffer`, and its length;
+/// `None` until all of it is there.
+fn parse_from_host(buffer: &[u8]) -> Option<(FromHost, usize)> {
+    match *buffer.first()? {
+        b'r' => Some((FromHost::Ready, 1)),
+        PERMISSIONS => {
+            let bytes = buffer.get(1..3)?;
+            Some((
+                FromHost::Permissions(Permissions {
+                    screen_recording: bytes[0] != 0,
+                    control: bytes[1] != 0,
+                }),
+                3,
+            ))
+        }
+        FAILED => {
+            let length = u32::from_be_bytes(buffer.get(1..5)?.try_into().ok()?) as usize;
+            if length > MAX_ERROR {
+                // Not from a host of ours: a reason without words.
+                return Some((FromHost::Failed(HostError::default()), buffer.len()));
+            }
+            let json = buffer.get(5..5 + length)?;
+            let error = serde_json::from_slice(json).unwrap_or_default();
+            Some((FromHost::Failed(error), 5 + length))
+        }
+        byte => Some((FromHost::Missing(Missing::from_byte(byte)), 1)),
+    }
+}
+
+/// `teleport agent` restarts a host that exited after it was ready, at
+/// once. One that does so this many times in a row, each within
+/// [`QUICK_EXIT`] of its start, is treated as a failed start: it waits for
+/// a change or Try again, and the app shows its error. A failure bound, not
+/// a schedule: nothing else tells a crash loop from bad luck.
+const QUICK_EXITS: u32 = 5;
+const QUICK_EXIT: Duration = Duration::from_secs(30);
+
+/// A task that ends with its handle: dropping the handle aborts it.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 #[derive(Default)]
@@ -1056,17 +1335,31 @@ struct Host {
     needs_setup: bool,
     /// The running host said it is ready.
     ready: bool,
-    /// Where it says so.
+    /// Where it says so, and more (`READY_FD`).
     ready_pipe: Option<tokio::net::unix::pipe::Receiver>,
+    /// What was read from it and not yet understood (a partial message).
+    from_host: Vec<u8>,
     /// The host exited before it was ready (or could not be started). It is
     /// started again when something changes, not on a timer: a start that
     /// failed fails the same way until then.
     failed: bool,
     /// After a failed start, the end of another process's hold on the
-    /// identity (`platform::released`).
-    released: Option<tokio::task::JoinHandle<()>>,
+    /// identity or the part of the session it waits for
+    /// (`platform::released`). Aborted when replaced or dropped.
+    released: Option<AbortOnDrop>,
     /// The failed start's reason: a part of the session not there yet.
     missing: Option<Missing>,
+    /// Why the host last stopped, as it said.
+    error: Option<HostError>,
+    /// What macOS lets the host do, as it said.
+    permissions: Option<Permissions>,
+    /// When the running host was started.
+    started: Option<std::time::Instant>,
+    /// Exits in a row soon after a start ([`QUICK_EXITS`]).
+    quick_exits: u32,
+    /// The desktop session's environment for the next start, over this
+    /// agent's own (Linux: the systemd user manager's).
+    environment: Vec<(String, String)>,
 }
 
 /// The signal that stops the host for an account change: the macOS host
@@ -1098,7 +1391,18 @@ impl Host {
             }
         }
         self.ready_pipe = None;
+        self.from_host.clear();
         self.ready = false;
+        self.started = None;
+    }
+    /// Forget a failure and what it waited for (a change, or sharing off).
+    fn forget_failure(&mut self) {
+        self.needs_setup = false;
+        self.failed = false;
+        self.released = None;
+        self.missing = None;
+        self.error = None;
+        self.quick_exits = 0;
     }
     fn start(&mut self, identity: &Path) -> Result<()> {
         use std::os::fd::{AsRawFd, OwnedFd};
@@ -1116,6 +1420,12 @@ impl Host {
         );
         let child = tokio::process::Command::new(crate::self_exe()?)
             .args(platform::host_arguments(&self.args, identity))
+            .envs(
+                self.environment
+                    .iter()
+                    .filter(|(name, _)| name != READY_FD)
+                    .cloned(),
+            )
             .env(READY_FD, writer.as_raw_fd().to_string())
             .kill_on_drop(true)
             .spawn()
@@ -1124,7 +1434,9 @@ impl Host {
         self.ready_pipe = Some(tokio::net::unix::pipe::Receiver::from_owned_fd(
             OwnedFd::from(reader),
         )?);
+        self.from_host.clear();
         self.child = Some(child);
+        self.started = Some(std::time::Instant::now());
         self.ready = false;
         self.failed = false;
         self.released = None;
@@ -1147,6 +1459,7 @@ impl Host {
         }
         if let Err(error) = self.start(identity) {
             tracing::error!("{error:#}");
+            self.error = Some(HostError::from_error(&error));
             self.fail(identity);
         }
     }
@@ -1154,68 +1467,135 @@ impl Host {
     fn fail(&mut self, identity: &Path) {
         self.failed = true;
         if self.released.is_none() {
-            self.released = platform::released(identity, self.missing, &self.args);
+            self.released =
+                platform::released(identity, self.missing, &self.args, &self.environment)
+                    .map(AbortOnDrop);
         }
     }
-    /// Read the ready byte, if it is there. `direct`: ask the pipe itself,
+    /// Read what the host wrote, if anything. `direct`: ask the pipe itself,
     /// not tokio's record of its readiness (which only a wait updates): for
-    /// a byte written just before the exit, when nothing waited for it.
-    fn take_ready(&mut self, direct: bool) {
+    /// bytes written just before the exit, when nothing waited for them.
+    /// Whether the report to the daemon changed.
+    fn take_ready(&mut self, direct: bool) -> bool {
         use std::os::fd::AsRawFd;
-        let Some(pipe) = &self.ready_pipe else {
-            return;
-        };
-        let mut byte = [0u8];
-        let read = if direct {
-            // A non-blocking pipe this agent owns; `byte` outlives the call.
-            let count = unsafe { libc::read(pipe.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
-            if count < 0 {
-                Err(std::io::Error::last_os_error())
+        let mut changed = false;
+        loop {
+            let Some(pipe) = &self.ready_pipe else {
+                return changed;
+            };
+            let mut bytes = [0u8; 1024];
+            let read = if direct {
+                // A non-blocking pipe this agent owns; `bytes` outlives the call.
+                let count =
+                    unsafe { libc::read(pipe.as_raw_fd(), bytes.as_mut_ptr().cast(), bytes.len()) };
+                if count < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(count as usize)
+                }
             } else {
-                Ok(count as usize)
+                pipe.try_read(&mut bytes)
+            };
+            match read {
+                Ok(0) => {
+                    // Closed: nothing more to learn.
+                    self.ready_pipe = None;
+                }
+                Ok(count) => {
+                    self.from_host.extend_from_slice(&bytes[..count]);
+                    changed |= self.understand();
+                    if self.from_host.len() > MAX_ERROR + 8 {
+                        self.ready_pipe = None;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return changed,
+                Err(_) => self.ready_pipe = None,
             }
-        } else {
-            pipe.try_read(&mut byte)
-        };
-        match read {
-            Ok(1) if byte[0] == b'r' => {
-                self.ready = true;
-                self.ready_pipe = None;
-            }
-            Ok(1) => {
-                self.missing = Missing::from_byte(byte[0]);
-                self.ready_pipe = None;
-            }
-            // Closed without a byte, or broken: nothing more to learn.
-            Ok(_) => self.ready_pipe = None,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(_) => self.ready_pipe = None,
         }
+    }
+    /// Act on the whole messages read so far. Whether the report changed.
+    fn understand(&mut self) -> bool {
+        let mut changed = false;
+        while let Some((message, length)) = parse_from_host(&self.from_host) {
+            self.from_host.drain(..length);
+            match message {
+                FromHost::Ready => {
+                    self.ready = true;
+                    // It starts: an old error no longer applies.
+                    changed |= self.error.take().is_some();
+                }
+                FromHost::Missing(missing) => {
+                    self.missing = missing;
+                    self.ready_pipe = None;
+                }
+                FromHost::Permissions(permissions) => {
+                    changed |= self.permissions != Some(permissions);
+                    self.permissions = Some(permissions);
+                }
+                FromHost::Failed(error) => {
+                    self.error = Some(error.with_port_from(&self.args));
+                    self.ready_pipe = None;
+                    changed = true;
+                }
+            }
+            if self.ready_pipe.is_none() {
+                break;
+            }
+        }
+        changed
     }
     /// The host exited. Whether to start it again now: yes when it had been
-    /// ready (it ran, and may run again); after a failed start, no.
+    /// ready (it ran, and may run again), unless it keeps exiting right
+    /// after its start ([`QUICK_EXITS`]); after a failed start, no.
     fn exited(&mut self, identity: &Path) -> bool {
         self.child = None;
         // It may have said so just before it exited.
         self.take_ready(true);
         self.ready_pipe = None;
+        self.from_host.clear();
         let ran = std::mem::take(&mut self.ready);
+        let quick = self
+            .started
+            .take()
+            .is_some_and(|started| started.elapsed() < QUICK_EXIT);
+        self.permissions = None;
         if !self.accepting {
             return false;
         }
-        if let (false, Some(missing)) = (ran, self.missing) {
+        if ran {
+            self.quick_exits = if quick { self.quick_exits + 1 } else { 0 };
+            if self.quick_exits < QUICK_EXITS {
+                return true;
+            }
+            tracing::warn!(
+                "the host exited {QUICK_EXITS} times in a row soon after it started; it starts again when its settings change, or on Try again"
+            );
+            if self
+                .error
+                .as_ref()
+                .is_none_or(|e| e.problem == Problem::Other)
+            {
+                let detail = self.error.take().map(|e| e.detail).unwrap_or_default();
+                self.error = Some(HostError {
+                    problem: Problem::CrashLoop,
+                    detail,
+                });
+            }
+            self.fail(identity);
+            return false;
+        }
+        if let Some(missing) = self.missing {
             tracing::warn!(
                 "the host exited before it was ready: {} is not there yet; it starts when it is",
                 missing.label()
             );
-            self.fail(identity);
-        } else if !ran {
+        } else {
             tracing::warn!(
                 "the host exited before it was ready; it starts again when its settings or this computer's setup change, or on service start"
             );
-            self.fail(identity);
         }
-        ran
+        self.fail(identity);
+        false
     }
     fn report(&self) -> Result<Vec<u8>> {
         Ok(serde_json::to_vec(&FromAgent::Host {
@@ -1223,6 +1603,8 @@ impl Host {
             needs_setup: self.needs_setup,
             failed: self.failed,
             missing: self.missing.filter(|_| self.failed),
+            error: self.error.clone(),
+            permissions: self.permissions.filter(|_| self.child.is_some()),
         })?)
     }
 }
@@ -1252,13 +1634,15 @@ pub async fn agent(options: AgentOptions) -> Result<()> {
     let mut host = Host::default();
     // Armed before the first look at the setup, so no change is missed.
     let mut setup = platform::SetupWatch::new(&identity);
+    // The desktop session's environment, and its changes (Linux).
+    let mut environment = platform::SessionEnvironment::new().await;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
         let link = async {
             let stream = UnixStream::connect(&socket)
                 .await
                 .with_context(|| format!("connect to {}", socket.display()))?;
-            serve_daemon(stream, &identity, &mut host, &mut setup).await
+            serve_daemon(stream, &identity, &mut host, &mut setup, &mut environment).await
         };
         tokio::select! {
             result = link => {
@@ -1285,11 +1669,18 @@ pub async fn agent(options: AgentOptions) -> Result<()> {
     Ok(())
 }
 
+/// [`Host::launch`] with the desktop session's environment as it is now.
+async fn launch(host: &mut Host, identity: &Path, environment: &mut platform::SessionEnvironment) {
+    host.environment = environment.current().await;
+    host.launch(identity);
+}
+
 async fn serve_daemon(
     stream: UnixStream,
     identity: &Path,
     host: &mut Host,
     setup: &mut platform::SetupWatch,
+    environment: &mut platform::SessionEnvironment,
 ) -> Result<()> {
     let (mut reader, mut writer) = stream.into_split();
     let (sender, mut outgoing) = mpsc::channel::<Vec<u8>>(16);
@@ -1299,7 +1690,7 @@ async fn serve_daemon(
         let released = async {
             match host.released.as_mut() {
                 Some(handle) => {
-                    let _ = handle.await;
+                    let _ = (&mut handle.0).await;
                 }
                 None => std::future::pending().await,
             }
@@ -1316,6 +1707,10 @@ async fn serve_daemon(
                 None => std::future::pending().await,
             }
         };
+        // The session's environment changed since the host was started
+        // with it (Linux: `systemctl --user import-environment` at login).
+        let since = host.environment.clone();
+        let session_changed = environment.changed(&since);
         tokio::select! {
             frame = read_frame(&mut reader) => {
                 let frame = frame?;
@@ -1328,21 +1723,22 @@ async fn serve_daemon(
                         if !accepting || restart {
                             host.stop_with(if account_changed { ACCOUNT_CHANGED } else { libc::SIGTERM }).await;
                         }
-                        if !accepting {
-                            host.needs_setup = false;
-                            host.failed = false;
-                            host.released = None;
-                            host.missing = None;
+                        // A change, a stop or a start: an old failure and the
+                        // crash count no longer apply.
+                        host.quick_exits = 0;
+                        if !accepting || restart {
+                            host.forget_failure();
                         }
                         // Also a failed host: this is a change, or a start.
                         if accepting && host.child.is_none() {
-                            host.launch(identity);
+                            launch(host, identity, environment).await;
                         }
                         sender.send(host.report()?).await.ok();
                     }
                     ToAgent::Recheck => {
                         if host.accepting && host.child.is_none() {
-                            host.launch(identity);
+                            host.quick_exits = 0;
+                            launch(host, identity, environment).await;
                             sender.send(host.report()?).await.ok();
                         }
                     }
@@ -1376,15 +1772,19 @@ async fn serve_daemon(
                 }
             }
             _ = ready => {
-                host.take_ready(false);
-                if host.ready {
+                let was_ready = host.ready;
+                let changed = host.take_ready(false);
+                if host.ready && !was_ready {
                     tracing::info!("the host is ready");
+                }
+                if changed {
+                    sender.send(host.report()?).await.ok();
                 }
             }
             status = exited => {
                 tracing::warn!("the host exited: {status:?}");
                 if host.exited(identity) {
-                    host.launch(identity);
+                    launch(host, identity, environment).await;
                 }
                 sender.send(host.report()?).await.ok();
             }
@@ -1392,16 +1792,21 @@ async fn serve_daemon(
                 host.released = None;
                 if waiting {
                     tracing::info!("what the host waited for is there; starting it");
-                    host.launch(identity);
+                    launch(host, identity, environment).await;
                     sender.send(host.report()?).await.ok();
                 }
             }
             () = setup.changed(), if waiting => {
                 let before = (host.needs_setup, host.failed);
-                host.launch(identity);
+                launch(host, identity, environment).await;
                 if before != (host.needs_setup, host.failed) || host.child.is_some() {
                     sender.send(host.report()?).await.ok();
                 }
+            }
+            () = session_changed, if waiting && host.failed => {
+                tracing::info!("the desktop session's environment changed; starting the host again");
+                launch(host, identity, environment).await;
+                sender.send(host.report()?).await.ok();
             }
         }
     }
@@ -1565,7 +1970,8 @@ mod agent_tests {
         writer.write_all(b"r").unwrap();
         host.ready_pipe.as_ref().unwrap().readable().await.unwrap();
         host.take_ready(false);
-        assert!(host.ready && host.ready_pipe.is_none());
+        // It stays open for what the host says later.
+        assert!(host.ready && host.ready_pipe.is_some());
         // A byte written just before the exit still counts.
         let (reader, mut writer) = std::io::pipe().unwrap();
         writer.write_all(b"r").unwrap();
@@ -1644,10 +2050,188 @@ mod agent_tests {
                 needs_setup: true,
                 failed: false,
                 missing: None,
+                ..
             }
         ));
         host.launch(&identity);
         assert!(host.child.is_none() && host.needs_setup);
+    }
+
+    fn pipe_host() -> (Host, std::io::PipeWriter) {
+        let (reader, writer) = std::io::pipe().unwrap();
+        let host = Host {
+            accepting: true,
+            ready_pipe: Some(
+                tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into()).unwrap(),
+            ),
+            ..Host::default()
+        };
+        (host, writer)
+    }
+
+    /// After `r` the host says what macOS allows, and as it exits why;
+    /// the agent passes both on. A message split over reads waits for its
+    /// rest.
+    #[tokio::test]
+    async fn the_host_says_what_it_may_do_and_why_it_stopped() {
+        use std::io::Write;
+        let (mut host, mut writer) = pipe_host();
+        host.args = vec!["--listen".into(), "0.0.0.0:5000".into()];
+        writer.write_all(&[b'r', PERMISSIONS, 0, 1]).unwrap();
+        host.ready_pipe.as_ref().unwrap().readable().await.unwrap();
+        assert!(host.take_ready(false));
+        assert!(host.ready);
+        assert_eq!(
+            host.permissions,
+            Some(Permissions {
+                screen_recording: false,
+                control: true
+            })
+        );
+        let json = serde_json::to_vec(&HostError::from_error(&anyhow::anyhow!(
+            "bind: Address already in use (os error 48)"
+        )))
+        .unwrap();
+        let mut message = vec![FAILED];
+        message.extend((json.len() as u32).to_be_bytes());
+        message.extend(&json);
+        // Half of it: nothing yet.
+        writer.write_all(&message[..4]).unwrap();
+        host.ready_pipe.as_ref().unwrap().readable().await.unwrap();
+        assert!(!host.take_ready(false));
+        assert!(host.error.is_none());
+        writer.write_all(&message[4..]).unwrap();
+        drop(writer);
+        let report: FromAgent = {
+            host.exited(Path::new("/nonexistent"));
+            serde_json::from_slice(&host.report().unwrap()).unwrap()
+        };
+        let FromAgent::Host {
+            error: Some(error), ..
+        } = report
+        else {
+            panic!("no error passed on");
+        };
+        assert_eq!(error.problem, Problem::PortInUse { port: Some(5000) });
+        // The next start that gets ready clears it.
+        let (mut host2, mut writer) = pipe_host();
+        host2.error = Some(error);
+        writer.write_all(b"r").unwrap();
+        host2.ready_pipe.as_ref().unwrap().readable().await.unwrap();
+        assert!(host2.take_ready(false));
+        assert!(host2.error.is_none());
+    }
+
+    #[test]
+    fn messages_from_the_host_are_read_whole() {
+        assert_eq!(parse_from_host(b""), None);
+        assert_eq!(parse_from_host(b"r"), Some((FromHost::Ready, 1)));
+        assert_eq!(parse_from_host(&[PERMISSIONS, 1]), None);
+        assert_eq!(
+            parse_from_host(&[PERMISSIONS, 1, 0, b'r']),
+            Some((
+                FromHost::Permissions(Permissions {
+                    screen_recording: true,
+                    control: false
+                }),
+                3
+            ))
+        );
+        assert_eq!(
+            parse_from_host(b"w"),
+            Some((FromHost::Missing(Some(Missing::PipeWire)), 1))
+        );
+        // Words a newer host sends that this agent does not know: a reason
+        // without words, not a lost message.
+        let mut odd = vec![FAILED];
+        odd.extend(2u32.to_be_bytes());
+        odd.extend(b"{}");
+        assert_eq!(
+            parse_from_host(&odd),
+            Some((FromHost::Failed(HostError::default()), 7))
+        );
+    }
+
+    /// A host that crashes right after each start is started again a few
+    /// times, then waits for a change or Try again, with a reason.
+    #[test]
+    fn a_host_crashing_right_after_its_start_stops_being_restarted() {
+        let mut host = Host {
+            accepting: true,
+            ..Host::default()
+        };
+        for attempt in 1..=QUICK_EXITS {
+            host.ready = true;
+            host.started = Some(std::time::Instant::now());
+            let again = host.exited(Path::new("/nonexistent"));
+            assert_eq!(again, attempt < QUICK_EXITS, "attempt {attempt}");
+        }
+        assert!(host.failed);
+        assert_eq!(host.error.as_ref().unwrap().problem, Problem::CrashLoop);
+        // A host that ran a while resets the count.
+        let mut host = Host {
+            accepting: true,
+            quick_exits: QUICK_EXITS - 1,
+            ready: true,
+            started: std::time::Instant::now().checked_sub(QUICK_EXIT * 2),
+            ..Host::default()
+        };
+        assert!(host.exited(Path::new("/nonexistent")));
+        assert_eq!(host.quick_exits, 0);
+    }
+
+    /// The wait for what a failed start needs ends with it: replacing or
+    /// dropping it aborts the task (and its bus connection), so Start
+    /// clicks do not pile them up.
+    #[tokio::test]
+    async fn a_dropped_wait_is_aborted() {
+        let (sender, receiver) = oneshot::channel::<()>();
+        let wait = AbortOnDrop(tokio::spawn(async move {
+            let _sender = sender;
+            std::future::pending::<()>().await
+        }));
+        drop(wait);
+        // The aborted task drops the sender: the receiver hears of it.
+        assert!(receiver.await.is_err());
+    }
+
+    /// Try again restarts the host as a stop and a start, which agents of
+    /// every version know; the desktop's own user needs no password.
+    #[tokio::test]
+    async fn restarting_is_a_stop_and_a_start() {
+        let (daemon, mut receiver) = test_daemon(false);
+        handle(&daemon, &mut Call::Restart).await.unwrap();
+        let configure = |message: Zeroizing<Vec<u8>>| match serde_json::from_slice(&message) {
+            Ok(ToAgent::Configure { accepting, .. }) => accepting,
+            _ => panic!("not a Configure"),
+        };
+        assert!(!configure(receiver.try_recv().unwrap()));
+        assert!(configure(receiver.try_recv().unwrap()));
+        assert_eq!(Call::Restart.action(true), Action::Status);
+        assert_eq!(Call::Restart.action(false), Action::Service);
+        // Sharing off: nothing to restart.
+        daemon.lock().await.config.local.accepting = false;
+        assert!(handle(&daemon, &mut Call::Restart).await.is_err());
+    }
+
+    #[test]
+    fn open_waits_for_changes_are_limited() {
+        let watchers = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let mine: Vec<_> = (0..WATCHERS_PER_USER)
+            .map(|_| Watcher::take(&watchers, 501).unwrap())
+            .collect();
+        assert!(Watcher::take(&watchers, 501).is_none(), "one user's limit");
+        let other = Watcher::take(&watchers, 502).unwrap();
+        drop(mine);
+        assert!(Watcher::take(&watchers, 501).is_some());
+        drop(other);
+        let all: Vec<_> = (0..WATCHERS)
+            .map(|uid| Watcher::take(&watchers, uid as u32).unwrap())
+            .collect();
+        assert!(Watcher::take(&watchers, 9999).is_none(), "everyone's limit");
+        drop(all);
+        assert!(watchers.lock().unwrap().is_empty());
+        assert!(first_generation() < GENERATIONS);
     }
 
     fn test_daemon(needs_setup: bool) -> (Arc<Mutex<Daemon>>, mpsc::Receiver<Zeroizing<Vec<u8>>>) {
@@ -1668,10 +2252,13 @@ mod agent_tests {
                 needs_setup,
                 failed: false,
                 missing: None,
+                error: None,
+                permissions: None,
                 waiting: HashMap::new(),
             }),
             next: 0,
             changes: tokio::sync::watch::channel(0).0,
+            watchers: Default::default(),
         };
         (Arc::new(Mutex::new(daemon)), receiver)
     }
@@ -1690,6 +2277,7 @@ mod agent_tests {
                 needs_setup: false,
                 failed: false,
                 missing: None,
+                ..
             }
         ));
         let mut json = serde_json::to_value(&state).unwrap();

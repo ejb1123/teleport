@@ -3,7 +3,7 @@
 //! user's own identity directory, as `teleport host --set-password` does;
 //! the sharing service's state and settings go through the system daemon,
 //! where macOS asks for an administrator's password.
-use super::host_parts::{caption, heading, input, mono, settings_rows};
+use super::host_parts::{capitalized, caption, heading, input, mono, settings_rows};
 use super::*;
 use crate::daemon::{Call, State};
 use crate::portable_identity::{self, Saved};
@@ -95,6 +95,61 @@ impl App {
             version: env!("CARGO_PKG_VERSION").into(),
         }
     }
+    /// Whether the service may be installed from this copy: Teleport.app
+    /// in /Applications, not a disk image or a translocated copy.
+    pub(in crate::launcher) fn installable(&self) -> bool {
+        crate::daemon::installable_app(&self.executable)
+    }
+}
+
+/// What reinstalling the service fixes, by its cause: the words of the
+/// banner and of Settings depend on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::launcher) enum Fix {
+    /// The jobs are there but no daemon answers (an upgrade unloaded it
+    /// and nothing loaded it again, or it keeps failing).
+    NotRunning,
+    /// The jobs run another copy of Teleport (this path).
+    OtherCopy(String),
+    /// One of the two jobs is missing.
+    PartMissing,
+    /// The daemon is another version (`None`: 0.12 or earlier).
+    Version(Option<String>),
+}
+
+impl Fix {
+    /// The banner's line.
+    pub(in crate::launcher) fn title(&self) -> &'static str {
+        match self {
+            Self::Version(_) => "Teleport was updated — update the sharing service",
+            Self::OtherCopy(_) => "Sharing uses another copy of Teleport — switch it to this one",
+            Self::NotRunning => "Sharing is off — the sharing service is not running",
+            Self::PartMissing => "Sharing is off — part of the sharing service is missing",
+        }
+    }
+    /// The button that fixes it.
+    pub(in crate::launcher) fn button(&self) -> &'static str {
+        match self {
+            Self::Version(_) | Self::OtherCopy(_) => "Update",
+            Self::NotRunning | Self::PartMissing => "Reinstall",
+        }
+    }
+    /// Why, in a sentence, for `app` (this app's version).
+    pub(in crate::launcher) fn reason(&self, app: &str) -> String {
+        match self {
+            Self::NotRunning => "The sharing service is installed but not running.".into(),
+            Self::OtherCopy(program) => {
+                format!("The sharing service runs another copy of Teleport ({program}).")
+            }
+            Self::PartMissing => "Part of the sharing service is missing.".into(),
+            Self::Version(None) => {
+                format!("The sharing service is from Teleport 0.12 or earlier; this is {app}.")
+            }
+            Self::Version(Some(version)) => {
+                format!("The sharing service is Teleport {version}; this is {app}.")
+            }
+        }
+    }
 }
 
 /// The sharing service compared with this app.
@@ -102,10 +157,12 @@ impl App {
 pub(in crate::launcher) enum Health {
     /// Its launchd jobs are not there: Install.
     NotInstalled,
-    /// It runs this app's program and version.
+    /// It runs this app's program and version, or this copy cannot be
+    /// the service's (a disk image, a home folder: [`App::installable`])
+    /// and so has nothing to offer.
     Current,
     /// `daemon install` again fixes it; why.
-    Update(String),
+    Update(Fix),
 }
 
 /// Compare the service (its launchd jobs, and its state when it answers)
@@ -118,34 +175,99 @@ pub(in crate::launcher) fn health(
     let Some(daemon) = &jobs.daemon else {
         return Health::NotInstalled;
     };
-    // A copy in a home folder cannot be the service's (the installer
-    // refuses it): no point asking to switch to it.
-    if !app.executable.is_empty() && !app.executable.starts_with("/Users/") {
-        for plist in [Some(daemon), jobs.agent.as_ref()] {
-            let program = plist.and_then(|plist| crate::daemon::job_program(plist));
-            if program.as_deref() != Some(app.executable.as_str()) {
-                return Health::Update(match program {
-                    Some(program) => {
-                        format!("The sharing service runs another copy of Teleport ({program}).")
-                    }
-                    None => "Part of the sharing service is missing.".into(),
-                });
-            }
+    // A copy that cannot be the service's (the installer refuses it, as
+    // from a disk image): no point asking to switch to it.
+    if !app.installable() {
+        return Health::Current;
+    }
+    for plist in [Some(daemon), jobs.agent.as_ref()] {
+        let program = plist.and_then(|plist| crate::daemon::job_program(plist));
+        if program.as_deref() != Some(app.executable.as_str()) {
+            return Health::Update(match program {
+                Some(program) => Fix::OtherCopy(program),
+                None => Fix::PartMissing,
+            });
         }
     }
     let Some(state) = state else {
-        return Health::Update("The sharing service is installed but not running.".into());
+        return Health::Update(Fix::NotRunning);
     };
     match &state.version {
-        None => Health::Update(format!(
-            "The sharing service is from Teleport 0.12 or earlier; this is {}.",
-            app.version
-        )),
-        Some(version) if *version != app.version => Health::Update(format!(
-            "The sharing service is Teleport {version}; this is {}.",
-            app.version
-        )),
-        Some(_) => Health::Current,
+        Some(version) if *version == app.version => Health::Current,
+        version => Health::Update(Fix::Version(version.clone())),
+    }
+}
+
+/// A failed job, in plain words: what to say, the raw text behind it (for
+/// "Details"), and a copy of Teleport to show in Finder, when moving it is
+/// the fix.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(in crate::launcher) struct Failure {
+    pub text: String,
+    pub details: String,
+    pub reveal: Option<PathBuf>,
+}
+
+/// The Teleport.app holding `executable` (…/Teleport.app/Contents/MacOS/teleport).
+fn bundle_of(executable: &str) -> PathBuf {
+    let path = Path::new(executable);
+    path.ancestors()
+        .find(|a| a.extension().is_some_and(|e| e == "app"))
+        .unwrap_or(path)
+        .to_owned()
+}
+
+/// An error as the user should read it, with its raw text as details.
+pub(in crate::launcher) fn plain(error: &anyhow::Error) -> Failure {
+    let raw = format!("{error:#}");
+    if let Some(install) = error.downcast_ref::<crate::daemon::InstallError>() {
+        use crate::daemon::InstallError;
+        return Failure {
+            text: install.to_string(),
+            details: match install {
+                InstallError::Failed { detail, .. } => detail.clone(),
+                _ => String::new(),
+            },
+            reveal: match install {
+                InstallError::MoveToApplications { executable } => Some(bundle_of(executable)),
+                _ => None,
+            },
+        };
+    }
+    let io = |kinds: &[std::io::ErrorKind]| {
+        error
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .any(|cause| kinds.contains(&cause.kind()))
+    };
+    let text = if io(&[
+        std::io::ErrorKind::ConnectionRefused,
+        std::io::ErrorKind::NotFound,
+    ]) {
+        "The sharing service is not running. Reinstall it under Sharing.".to_owned()
+    } else if older_service(error) {
+        "The sharing service closed the connection. It may be restarting; try again.".to_owned()
+    } else if raw.starts_with("Not authorized") {
+        "macOS did not accept the password, or it was cancelled. Nothing was changed.".to_owned()
+    } else {
+        // The first part: the sharing service's and this app's own
+        // messages are sentences; what follows a colon is detail.
+        let first = error.to_string();
+        if first.ends_with('.') {
+            first
+        } else {
+            format!("{}.", capitalized(&first))
+        }
+    };
+    let details = if raw == text || raw.trim_end_matches('.') == text.trim_end_matches('.') {
+        String::new()
+    } else {
+        raw
+    };
+    Failure {
+        text,
+        details,
+        reveal: None,
     }
 }
 
@@ -218,10 +340,14 @@ enum Job {
         value: Option<serde_json::Value>,
     },
     Service(bool),
+    /// Start the host again, same settings (Try again, Restart sharing).
+    Restart,
     /// `daemon install`; `update`: it was there, older or elsewhere.
     Install {
         update: bool,
     },
+    /// Set a damaged account database aside, so a new account can be made.
+    RepairAccount,
 }
 
 /// What the launcher learns, from a finished job or a watch.
@@ -231,6 +357,8 @@ enum Event {
         installed: bool,
         state: Option<State>,
         jobs: crate::daemon::LaunchdJobs,
+        /// This user's agent job: loaded, running (`None`: not asked).
+        agent: Option<(bool, bool)>,
     },
     /// This app's program was replaced on disk by this version.
     App { version: String },
@@ -241,10 +369,13 @@ enum Event {
         fingerprint: Option<String>,
         metrics: Option<crate::prometheus::Status>,
     },
-    /// A job finished: what to say, and whether it saved the account.
+    /// A job finished: what to say, and what it was.
     Done {
-        result: Result<String, String>,
+        result: Result<String, Failure>,
         saved_account: bool,
+        install: bool,
+        /// Show this section next.
+        go_to: Option<MacSection>,
     },
 }
 
@@ -269,10 +400,18 @@ fn follow_daemon(send: impl Fn(Event) -> bool) {
             .and_then(|directory| crate::daemon::call(directory, &Call::State).ok())
             .and_then(|reply| reply.state);
         loop {
+            // Without this user's agent connected, whether launchd still
+            // has its job (this launcher runs in the session it serves).
+            let agent = state
+                .as_ref()
+                .is_some_and(|state| state.user.is_none())
+                .then(crate::daemon::agent_job)
+                .flatten();
             if !send(Event::Daemon {
                 installed: directory.is_some(),
                 state: state.clone(),
                 jobs: crate::daemon::launchd_jobs(),
+                agent,
             }) {
                 return;
             }
@@ -362,20 +501,52 @@ fn older_service(error: &anyhow::Error) -> bool {
         .is_some_and(|error| error.kind() == std::io::ErrorKind::UnexpectedEof)
 }
 
+/// Start the host again with its settings: no password for this desktop's
+/// own user. A sharing service from before `Call::Restart` closes the
+/// connection unanswered; a plain start then does it (with the password).
+fn restart(directory: &Path) -> anyhow::Result<()> {
+    match crate::daemon::call(directory, &Call::Restart) {
+        Ok(_) => Ok(()),
+        Err(error) if older_service(&error) => {
+            crate::daemon::call(directory, &Call::SetAccepting(true)).map(|_| ())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Move a damaged `access.json` aside (kept, numbered, for whoever wants
+/// to look at it), so the account can be made again.
+fn repair_account(identity: &Path) -> anyhow::Result<String> {
+    let database = identity.join("access.json");
+    let mut aside = identity.join("access.json.damaged");
+    let mut number = 1;
+    while aside.exists() {
+        number += 1;
+        aside = identity.join(format!("access.json.damaged-{number}"));
+    }
+    std::fs::rename(&database, &aside)
+        .with_context(|| format!("move {} aside", database.display()))?;
+    Ok(format!(
+        "The damaged account was set aside ({}). Create the account again; devices sign in with the new one.",
+        aside.file_name().unwrap_or_default().to_string_lossy()
+    ))
+}
+
 fn run(identity: &Path, job: Job) -> Event {
     let mut saved_account = false;
+    let mut go_to = None;
+    let install = matches!(job, Job::Install { .. });
+    let service = || crate::daemon::directory().context("The sharing service is not installed.");
     let result = match job {
         Job::Account { username, password } => {
             let result = save_account(identity, &username, &password);
             saved_account = result.is_ok();
             result
         }
-        Job::Setting { key, value } => crate::daemon::directory()
-            .context("The sharing service is not installed.")
+        Job::Setting { key, value } => service()
             .and_then(|directory| crate::daemon::call(&directory, &Call::SetConfig { key, value }))
             .map(|_| "Saved. Sharing restarts with the new setting.".into()),
-        Job::Service(on) => crate::daemon::directory()
-            .context("The sharing service is not installed.")
+        Job::Service(on) => service()
             .and_then(|directory| crate::daemon::call(&directory, &Call::SetAccepting(on)))
             .map(|_| {
                 if on {
@@ -384,6 +555,9 @@ fn run(identity: &Path, job: Job) -> Event {
                     "Sharing is off.".into()
                 }
             }),
+        Job::Restart => service()
+            .and_then(|directory| restart(&directory))
+            .map(|()| "Starting sharing again…".into()),
         Job::Install { update } => crate::daemon::install_from_app().map(|_| {
             if update {
                 "Updated. Waiting for the sharing service to start…".into()
@@ -391,11 +565,168 @@ fn run(identity: &Path, job: Job) -> Event {
                 "The sharing service is installed.".into()
             }
         }),
+        Job::RepairAccount => {
+            let result = repair_account(identity);
+            if result.is_ok() {
+                go_to = Some(MacSection::Account);
+            }
+            result
+        }
     };
     Event::Done {
-        result: result.map_err(|e| format!("{e:#}")),
+        result: result.map_err(|error| plain(&error)),
         saved_account,
+        install,
+        go_to,
     }
+}
+
+/// The home screen's banner: one line, and what its buttons do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::launcher) struct Banner {
+    pub text: String,
+    /// The main button, if any.
+    pub button: Option<(&'static str, BannerAction)>,
+    /// The small button at the end.
+    pub end: BannerEnd,
+    /// Shown when hovering the main button.
+    pub hover: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::launcher) enum BannerAction {
+    /// Install or update the service.
+    Install,
+    /// Open This Mac → Account.
+    SetUp,
+    /// Show this copy of Teleport in Finder (to move it).
+    Reveal(PathBuf),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::launcher) enum BannerEnd {
+    /// ⚙: details in Settings.
+    Details,
+    /// ✕: put the setup reminder away for good.
+    Dismiss,
+    /// ✕: put a finished install's result away.
+    Clear,
+}
+
+/// The status line's button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::launcher) enum Toggle {
+    Start,
+    Stop,
+    /// After a failed start: the same start again, no password.
+    TryAgain,
+}
+
+/// A problem shown under the status line: plain words, the detail behind
+/// them, and the buttons that fix it.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(in crate::launcher) struct Notice {
+    pub text: String,
+    pub details: String,
+    pub actions: Vec<(String, NoticeAction)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::launcher) enum NoticeAction {
+    /// Change a setting to this value (`Use port 4444`).
+    Setting(String, serde_json::Value),
+    /// Set the damaged account aside and make it again.
+    RepairAccount,
+    /// Open a System Settings pane (an `x-apple.systempreferences:` URL).
+    Open(&'static str),
+    /// Start the host again (after a permission was granted).
+    Restart,
+    /// Reinstall the service.
+    Install,
+}
+
+/// System Settings → Privacy & Security → Screen & System Audio Recording.
+pub(in crate::launcher) const SCREEN_RECORDING_PANE: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+/// System Settings → Privacy & Security → Accessibility.
+pub(in crate::launcher) const ACCESSIBILITY_PANE: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+
+/// The listen address with the next port: what "Use port N" sets.
+fn next_port(listen: &serde_json::Value, port: u16) -> Option<String> {
+    let next = port.checked_add(1)?;
+    let ip = listen
+        .as_str()
+        .and_then(|text| text.parse::<std::net::SocketAddr>().ok())
+        .map_or_else(|| "127.0.0.1".parse().unwrap(), |address| address.ip());
+    Some(std::net::SocketAddr::new(ip, next).to_string())
+}
+
+/// What to say about a failed start, and how to fix it.
+pub(in crate::launcher) fn failure_notice(state: &State) -> Notice {
+    use crate::daemon::Problem;
+    let listen = setting(state, "listen");
+    let error = state.host_error.clone().unwrap_or_default();
+    let mut notice = Notice {
+        details: error.detail.clone(),
+        ..Notice::default()
+    };
+    match error.problem {
+        Problem::PortInUse { port } => {
+            let port = port.unwrap_or_else(|| reach(&listen).1);
+            notice.text = format!(
+                "Sharing could not start: port {port} is used by another program on this Mac."
+            );
+            if let Some(address) = next_port(&listen, port) {
+                notice.actions.push((
+                    format!("Use port {}", port.saturating_add(1)),
+                    NoticeAction::Setting("listen".into(), address.into()),
+                ));
+            }
+        }
+        Problem::AccountDamaged => {
+            notice.text =
+                "Sharing could not start: this Mac's account file is damaged and cannot be read."
+                    .into();
+            notice
+                .actions
+                .push(("Repair account".into(), NoticeAction::RepairAccount));
+        }
+        Problem::AccountBusy => {
+            notice.text = "Another Teleport host (started in Terminal) is using this Mac's account. Sharing starts by itself when it quits.".into();
+        }
+        Problem::ScreenRecording => {
+            notice.text = "macOS does not let Teleport record the screen.".into();
+            notice.actions.push((
+                "Open Privacy & Security".into(),
+                NoticeAction::Open(SCREEN_RECORDING_PANE),
+            ));
+        }
+        Problem::ScreenSharingRefused => {
+            notice.text = "The desktop refused to share the screen.".into();
+        }
+        Problem::CrashLoop => {
+            notice.text = "Sharing stopped: it quit again and again right after it started.".into();
+        }
+        Problem::Other => {
+            notice.text = if error.detail.is_empty() {
+                "Sharing could not start.".into()
+            } else {
+                "Sharing could not start. The details say why.".into()
+            };
+        }
+    }
+    notice
+}
+
+/// A setting's value in `state` (null when it has none).
+fn setting(state: &State, key: &str) -> serde_json::Value {
+    state
+        .settings
+        .iter()
+        .find(|s| s.key == key)
+        .map(|s| s.value.clone())
+        .unwrap_or_default()
 }
 
 pub(in crate::launcher) struct MacHost {
@@ -417,10 +748,16 @@ pub(in crate::launcher) struct MacHost {
     /// another button, or leaving the section.
     confirm: Option<&'static str>,
     message: String,
+    /// The raw text behind `message`, under "Details".
+    details: String,
     /// What the watches and jobs report.
     events: Option<(mpsc::Sender<Event>, mpsc::Receiver<Event>)>,
     /// A job runs.
     pending: bool,
+    /// The job that runs is an install (the banner shows it).
+    installing: bool,
+    /// How the last install went, for the banner until it is put away.
+    install_result: Option<Result<String, Failure>>,
     /// The section to show next (after saving the account).
     go_to: Option<MacSection>,
     edits: std::collections::BTreeMap<String, String>,
@@ -428,10 +765,18 @@ pub(in crate::launcher) struct MacHost {
     dismissed: bool,
     /// The service's launchd jobs as installed.
     jobs: crate::daemon::LaunchdJobs,
+    /// This user's agent job, when no agent is connected: loaded, running.
+    agent: Option<(bool, bool)>,
     /// This app, which the service should run.
     app: App,
     /// An update ran: say so when the service answers as this app.
     updating: bool,
+    /// Who runs this launcher.
+    me: String,
+    /// What macOS lets this launcher do: the stand-in for the host's own
+    /// report, from agents that do not send one. Checked again when the
+    /// window comes back to the front (after System Settings).
+    own_permissions: Option<crate::daemon::Permissions>,
 }
 
 impl MacHost {
@@ -441,6 +786,11 @@ impl MacHost {
             crate::daemon::default_identity().map_err(|e| format!("{e:#}"))
         } else {
             Err("test".into())
+        };
+        let me = if probe {
+            crate::daemon::username(unsafe { libc::getuid() }).unwrap_or_default()
+        } else {
+            "ej".into()
         };
         let mut host = Self {
             dismissed: false,
@@ -455,16 +805,31 @@ impl MacHost {
             account_edited: false,
             confirm: None,
             message: String::new(),
+            details: String::new(),
             events: None,
             pending: false,
+            installing: false,
+            install_result: None,
             go_to: None,
             edits: Default::default(),
             jobs: Default::default(),
+            agent: None,
             app: App::this(),
             updating: false,
+            me,
+            own_permissions: None,
         };
         host.dismissed = host.dismissed_file().is_some_and(|file| file.exists());
+        host.focused();
         host
+    }
+
+    /// The window came to the front: look again at what macOS allows
+    /// (the user may be back from System Settings).
+    pub(in crate::launcher) fn focused(&mut self) {
+        if self.probe {
+            self.own_permissions = Some(crate::mac_host::permissions());
+        }
     }
 
     /// Where putting the home reminder away is remembered.
@@ -481,10 +846,22 @@ impl MacHost {
         self.confirm = None;
     }
 
+    /// Another user's desktop is the one shared (one desktop at a time):
+    /// that user's, when it is not this launcher's.
+    pub(in crate::launcher) fn other_user(&self) -> Option<&str> {
+        self.state
+            .as_ref()
+            .and_then(|state| state.user.as_deref())
+            .filter(|user| *user != self.me)
+    }
+
     /// Whether the home screen asks to finish setting up: the service is
     /// installed, but this Mac has no account yet.
     pub(in crate::launcher) fn reminder(&self) -> bool {
-        !self.dismissed && self.installed && matches!(self.account, Ok(None))
+        !self.dismissed
+            && self.installed
+            && matches!(self.account, Ok(None))
+            && self.other_user().is_none()
     }
 
     pub(in crate::launcher) fn dismiss(&mut self) {
@@ -538,16 +915,22 @@ impl MacHost {
                 installed,
                 state,
                 jobs,
+                agent,
             } => {
                 self.installed = installed;
                 self.state = state;
                 self.jobs = jobs;
-                if self.updating && self.health() == Health::Current {
+                self.agent = agent;
+                if self.updating && self.health() == Health::Current && self.state.is_some() {
                     self.updating = false;
                     self.message = format!(
                         "The sharing service is updated to Teleport {}.",
                         self.app.version
                     );
+                    self.details.clear();
+                    if self.install_result.as_ref().is_some_and(Result::is_ok) {
+                        self.install_result = Some(Ok(self.message.clone()));
+                    }
                 }
             }
             Event::App { version } => self.app.version = version,
@@ -563,12 +946,24 @@ impl MacHost {
             Event::Done {
                 result,
                 saved_account,
+                install,
+                go_to,
             } => {
                 self.pending = false;
+                self.installing = false;
                 if result.is_err() {
                     self.updating = false;
                 }
-                self.message = result.unwrap_or_else(|error| error);
+                if install {
+                    self.install_result = Some(result.clone());
+                }
+                (self.message, self.details) = match result {
+                    Ok(text) => (text, String::new()),
+                    Err(failure) => (failure.text, failure.details),
+                };
+                if go_to.is_some() {
+                    self.go_to = go_to;
+                }
                 if saved_account {
                     self.account_edited = false;
                     self.go_to = Some(MacSection::Sharing);
@@ -587,10 +982,17 @@ impl MacHost {
         let sender = sender.clone();
         let ctx = ctx.clone();
         self.pending = true;
+        self.installing = matches!(job, Job::Install { .. });
         std::thread::spawn(move || {
             let _ = sender.send(run(&identity, job));
             ctx.request_repaint();
         });
+    }
+
+    /// Say `message`, with no details.
+    fn say(&mut self, message: impl Into<String>) {
+        self.message = message.into();
+        self.details.clear();
     }
 
     /// A risky button needs a second click.
@@ -600,7 +1002,7 @@ impl MacHost {
             return true;
         }
         self.confirm = Some(button);
-        self.message = warning.into();
+        self.say(warning);
         false
     }
 
@@ -620,18 +1022,18 @@ impl MacHost {
         self.confirm = None;
         match account_values(&mut self.values) {
             Ok((username, password)) => {
-                self.message = "Saving…".into();
+                self.say("Saving…");
                 self.start(Job::Account { username, password }, ctx);
             }
-            Err(error) => self.message = format!("{error:#}"),
+            Err(error) => self.say(format!("{error:#}")),
         }
     }
 
-    fn service(&mut self, on: bool, ctx: &egui::Context) {
+    fn service(&mut self, toggle: Toggle, ctx: &egui::Context) {
         if self.pending {
             return;
         }
-        if !on
+        if toggle == Toggle::Stop
             && !self.confirmed(
                 "stop",
                 "Stop sharing and end connected sessions? Click again to confirm.",
@@ -640,8 +1042,16 @@ impl MacHost {
             return;
         }
         self.confirm = None;
-        self.message = "Waiting for macOS…".into();
-        self.start(Job::Service(on), ctx);
+        match toggle {
+            Toggle::TryAgain => {
+                self.say("Starting sharing again…");
+                self.start(Job::Restart, ctx);
+            }
+            Toggle::Start | Toggle::Stop => {
+                self.say("Waiting for macOS…");
+                self.start(Job::Service(toggle == Toggle::Start), ctx);
+            }
+        }
     }
 
     fn setting(&mut self, key: String, value: Option<serde_json::Value>, ctx: &egui::Context) {
@@ -650,18 +1060,70 @@ impl MacHost {
         }
         self.confirm = None;
         self.edits.remove(&key);
-        self.message = "Waiting for macOS…".into();
+        self.say("Waiting for macOS…");
         self.start(Job::Setting { key, value }, ctx);
+    }
+
+    fn notice_action(&mut self, action: NoticeAction, ctx: &egui::Context) {
+        match action {
+            NoticeAction::Setting(key, value) => self.setting(key, Some(value), ctx),
+            NoticeAction::RepairAccount => {
+                if self.pending
+                    || !self.confirmed(
+                        "repair",
+                        "Repairing sets the damaged account aside: every device signs in again with the new one. Click again to confirm.",
+                    )
+                {
+                    return;
+                }
+                self.say("Repairing…");
+                self.start(Job::RepairAccount, ctx);
+            }
+            NoticeAction::Open(url) => {
+                self.confirm = None;
+                if self.probe {
+                    let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
+                }
+                self.say(
+                    "In System Settings, turn Teleport on. Then come back and click Restart sharing.",
+                );
+            }
+            NoticeAction::Restart => self.service(Toggle::TryAgain, ctx),
+            NoticeAction::Install => self.install(ctx),
+        }
+    }
+
+    /// Show this copy of Teleport in Finder, to move it.
+    pub(in crate::launcher) fn reveal(&mut self, path: &Path) {
+        if self.probe {
+            let _ = std::process::Command::new("/usr/bin/open")
+                .arg("-R")
+                .arg(path)
+                .spawn();
+        }
+        self.say("Drag Teleport into the Applications folder, then open it from there.");
     }
 
     pub(in crate::launcher) fn install(&mut self, ctx: &egui::Context) {
         if self.pending {
             return;
         }
-        let update = matches!(self.health(), Health::Update(_));
         self.confirm = None;
+        if !self.app.installable() {
+            let failure = plain(
+                &crate::daemon::InstallError::MoveToApplications {
+                    executable: self.app.executable.clone(),
+                }
+                .into(),
+            );
+            self.say(failure.text.clone());
+            self.install_result = Some(Err(failure));
+            return;
+        }
+        let update = matches!(self.health(), Health::Update(_));
         self.updating = update;
-        self.message = "Waiting for macOS…".into();
+        self.install_result = None;
+        self.say("Waiting for macOS…");
         self.start(Job::Install { update }, ctx);
     }
 
@@ -671,53 +1133,249 @@ impl MacHost {
 
     /// Why the home screen asks to update the service, if it does: not
     /// while an install runs.
-    pub(in crate::launcher) fn update_needed(&self) -> Option<String> {
+    pub(in crate::launcher) fn update_needed(&self) -> Option<Fix> {
         match self.health() {
-            Health::Update(reason) if !self.pending => Some(reason),
+            Health::Update(fix) if !self.pending => Some(fix),
             _ => None,
         }
     }
 
-    /// The status line: a dot, what is going on, and whether Stop (true)
-    /// or Start (false) applies, if either.
-    fn status(&self) -> (Color32, String, Option<bool>) {
+    /// Sharing was set up (this Mac has an account) but the service is not
+    /// there any more (an upgrade removed it and could not put it back).
+    fn lost(&self) -> bool {
+        matches!(self.account, Ok(Some(_))) && self.health() == Health::NotInstalled
+    }
+
+    /// The service runs, this user's desktop has no agent connected, and
+    /// launchd says its job is not loaded or not running here: removed by
+    /// an upgrade, or stopped for good.
+    fn agent_missing(&self) -> bool {
+        self.state
+            .as_ref()
+            .is_some_and(|state| state.user.is_none())
+            && matches!(self.agent, Some((false, _)) | Some((true, false)))
+    }
+
+    /// What macOS lets the host do: its own report, or this launcher's
+    /// (the same app) from agents that do not send one.
+    fn permissions(&self) -> Option<crate::daemon::Permissions> {
+        self.state
+            .as_ref()
+            .filter(|state| state.host_running)
+            .and_then(|state| state.permissions.or(self.own_permissions))
+    }
+
+    /// Whether keyboard and mouse control is on.
+    fn input_on(&self) -> bool {
+        self.state
+            .as_ref()
+            .is_some_and(|state| setting(state, "input").as_bool() == Some(true))
+    }
+
+    /// The home screen's banner, if it shows one.
+    pub(in crate::launcher) fn banner(&self) -> Option<Banner> {
+        let line = |text: &str, button: Option<(&'static str, BannerAction)>, end| Banner {
+            text: text.to_owned(),
+            button,
+            end,
+            hover: None,
+        };
+        // An install from here: its progress, then how it went.
+        if self.installing {
+            return Some(line(
+                "Installing the sharing service… macOS asks for an administrator's password",
+                None,
+                BannerEnd::Details,
+            ));
+        }
+        match &self.install_result {
+            Some(Err(failure)) => {
+                let button = match &failure.reveal {
+                    Some(path) => ("Show in Finder", BannerAction::Reveal(path.clone())),
+                    None => ("Try again", BannerAction::Install),
+                };
+                return Some(Banner {
+                    hover: (!failure.details.is_empty()).then(|| failure.details.clone()),
+                    ..line(&failure.text, Some(button), BannerEnd::Clear)
+                });
+            }
+            Some(Ok(_)) if self.updating => {
+                return Some(line(
+                    "Updated. Waiting for the sharing service to start…",
+                    None,
+                    BannerEnd::Details,
+                ));
+            }
+            Some(Ok(text)) => return Some(line(text, None, BannerEnd::Clear)),
+            None => {}
+        }
+        // Another user's desktop is shared: nothing here is theirs to do.
+        if self.other_user().is_some() {
+            return None;
+        }
+        if let Some(fix) = self.update_needed() {
+            return Some(Banner {
+                hover: Some(fix.reason(&self.app.version)),
+                ..line(
+                    fix.title(),
+                    Some((fix.button(), BannerAction::Install)),
+                    BannerEnd::Details,
+                )
+            });
+        }
+        if self.lost() || self.agent_missing() {
+            let button = if self.app.installable() {
+                ("Reinstall", BannerAction::Install)
+            } else {
+                (
+                    "Show in Finder",
+                    BannerAction::Reveal(bundle_of(&self.app.executable)),
+                )
+            };
+            return Some(line(
+                "Sharing is off — reinstall the sharing service",
+                Some(button),
+                BannerEnd::Details,
+            ));
+        }
+        if self.reminder() {
+            return Some(line(
+                "Finish setting up sharing for this Mac",
+                Some(("Set up", BannerAction::SetUp)),
+                BannerEnd::Dismiss,
+            ));
+        }
+        None
+    }
+
+    /// Put a finished install's result away.
+    pub(in crate::launcher) fn clear_result(&mut self) {
+        self.install_result = None;
+    }
+
+    /// The status line: a dot, what is going on, and its button, if any.
+    fn status(&self) -> (Color32, String, Option<Toggle>) {
         let grey = Color32::from_gray(141);
         let account = matches!(&self.account, Ok(Some(_)));
+        let open_to = |state: &State| match reach(&setting(state, "listen")).0 {
+            Reach::ThisMac => "this Mac only",
+            Reach::Network => "other computers",
+            Reach::Other => "one address",
+        };
+        let other = self.other_user();
         match &self.state {
+            _ if self.health() == Health::NotInstalled && account => (
+                AMBER,
+                "Sharing is off: the sharing service is not installed".into(),
+                None,
+            ),
             _ if !self.installed => (grey, "The sharing service is not installed".into(), None),
+            None if self.jobs.daemon.is_some() => (
+                AMBER,
+                "The sharing service is installed but not running".into(),
+                None,
+            ),
             None => (grey, "The sharing service is not answering".into(), None),
-            Some(state) if !state.accepting => (grey, "Sharing is off".into(), Some(false)),
+            // One desktop at a time: another user's is shared.
+            Some(state) if other.is_some() => {
+                let user = other.unwrap_or_default();
+                let toggle = state.accepting.then_some(Toggle::Stop);
+                if state.host_running {
+                    (
+                        GREEN,
+                        format!("Sharing {user}'s desktop · open to {}", open_to(state)),
+                        toggle,
+                    )
+                } else {
+                    (grey, format!("Sharing {user}'s desktop (starting)"), toggle)
+                }
+            }
+            Some(state) if !state.accepting => (grey, "Sharing is off".into(), Some(Toggle::Start)),
             Some(state) if state.needs_setup || !account => (
                 AMBER,
                 "Set up an account to share this Mac".into(),
-                Some(true),
+                Some(Toggle::Stop),
             ),
             Some(state) if state.host_failed => (
                 AMBER,
-                "Sharing could not start (see ~/Library/Logs/Teleport/agent.log)".into(),
-                Some(false),
+                "Sharing could not start".into(),
+                Some(Toggle::TryAgain),
+            ),
+            Some(state) if state.user.is_none() && self.agent_missing() => (
+                AMBER,
+                "Sharing is off: its helper is not running in your session".into(),
+                None,
             ),
             Some(state) if state.user.is_none() => (
                 AMBER,
-                "Waiting for you to log in to the desktop".into(),
-                Some(true),
+                "Starting sharing in your session…".into(),
+                Some(Toggle::Stop),
             ),
-            Some(state) if state.host_running => {
-                let listen = state
-                    .settings
-                    .iter()
-                    .find(|s| s.key == "listen")
-                    .map(|s| s.value.clone())
-                    .unwrap_or_default();
-                let to = match reach(&listen).0 {
-                    Reach::ThisMac => "this Mac only",
-                    Reach::Network => "other computers",
-                    Reach::Other => "one address",
-                };
-                (GREEN, format!("Sharing is on · open to {to}"), Some(true))
-            }
-            Some(_) => (AMBER, "Sharing is starting".into(), Some(true)),
+            Some(state) if state.host_running => match self.permissions() {
+                Some(permissions) if !permissions.screen_recording => (
+                    AMBER,
+                    "Sharing is on, but macOS blocks screen recording".into(),
+                    Some(Toggle::Stop),
+                ),
+                _ => (
+                    GREEN,
+                    format!("Sharing is on · open to {}", open_to(state)),
+                    Some(Toggle::Stop),
+                ),
+            },
+            Some(_) => (AMBER, "Sharing is starting".into(), Some(Toggle::Stop)),
         }
+    }
+
+    /// The problem under the status line, if there is one to fix.
+    pub(in crate::launcher) fn notice(&self) -> Option<Notice> {
+        if self.lost() || self.agent_missing() {
+            return Some(Notice {
+                text: "Teleport's background service is not there any more, so nobody can connect. Reinstall it to turn sharing back on; macOS asks for an administrator's password.".into(),
+                actions: vec![("Reinstall sharing service".into(), NoticeAction::Install)],
+                ..Notice::default()
+            });
+        }
+        if let Err(error) = &self.account {
+            return Some(Notice {
+                text: "This Mac's account file is damaged and cannot be read.".into(),
+                details: error.clone(),
+                actions: vec![("Repair account".into(), NoticeAction::RepairAccount)],
+            });
+        }
+        let state = self.state.as_ref()?;
+        if self.other_user().is_some() || !state.accepting {
+            return None;
+        }
+        if state.host_failed && !state.needs_setup {
+            return Some(failure_notice(state));
+        }
+        let permissions = self.permissions()?;
+        let restart = ("Restart sharing".into(), NoticeAction::Restart);
+        if !permissions.screen_recording {
+            return Some(Notice {
+                text: "macOS does not let Teleport record the screen, so devices that connect see nothing. Allow it in System Settings, then restart sharing.".into(),
+                actions: vec![
+                    (
+                        "Allow screen recording".into(),
+                        NoticeAction::Open(SCREEN_RECORDING_PANE),
+                    ),
+                    restart,
+                ],
+                ..Notice::default()
+            });
+        }
+        if !permissions.control && self.input_on() {
+            return Some(Notice {
+                text: "macOS does not let Teleport control the keyboard and mouse. Allow it in System Settings, then restart sharing.".into(),
+                actions: vec![
+                    ("Allow control".into(), NoticeAction::Open(ACCESSIBILITY_PANE)),
+                    restart,
+                ],
+                ..Notice::default()
+            });
+        }
+        None
     }
 }
 
@@ -756,10 +1414,53 @@ fn fingerprint(ui: &mut Ui, host: &MacHost) {
 /// What a click in a section asks for.
 enum Click {
     Account,
-    Service(bool),
+    Service(Toggle),
     Setting(String, Option<serde_json::Value>),
     Install,
     Section(MacSection),
+    Notice(NoticeAction),
+    Reveal(PathBuf),
+}
+
+/// Raw text behind a plain message, folded away until asked for.
+pub(super) fn details(ui: &mut Ui, id: &str, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    egui::CollapsingHeader::new(RichText::new("Details").color(muted(ui)))
+        .id_salt(id)
+        .show(ui, |ui| mono(ui, text));
+}
+
+/// The problem panel under the status line: what is wrong, the details,
+/// and the buttons that fix it. The first button is the main one.
+fn notice_panel(ui: &mut Ui, host: &MacHost, notice: &Notice) -> Option<Click> {
+    let mut click = None;
+    egui::Frame::NONE
+        .fill(ui.visuals().faint_bg_color)
+        .corner_radius(8)
+        .inner_margin(12)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(&notice.text);
+            if !notice.actions.is_empty() {
+                ui.add_space(8.);
+                ui.horizontal_wrapped(|ui| {
+                    for (index, (label, action_)) in notice.actions.iter().enumerate() {
+                        let id = match action_ {
+                            NoticeAction::RepairAccount => "repair",
+                            _ => "notice",
+                        };
+                        if action(ui, host, id, label, index == 0) {
+                            click = Some(Click::Notice(action_.clone()));
+                        }
+                    }
+                });
+            }
+            details(ui, "notice-details", &notice.details);
+        });
+    ui.add_space(12.);
+    click
 }
 
 impl Launcher {
@@ -777,11 +1478,14 @@ impl Launcher {
             ui.with_layout(
                 egui::Layout::right_to_left(egui::Align::Center),
                 |ui| match toggle {
-                    Some(true) if action(ui, host, "stop", "Stop", false) => {
-                        click = Some(Click::Service(false));
+                    Some(Toggle::Stop) if action(ui, host, "stop", "Stop", false) => {
+                        click = Some(Click::Service(Toggle::Stop));
                     }
-                    Some(false) if action(ui, host, "start", "Start", true) => {
-                        click = Some(Click::Service(true));
+                    Some(Toggle::Start) if action(ui, host, "start", "Start", true) => {
+                        click = Some(Click::Service(Toggle::Start));
+                    }
+                    Some(Toggle::TryAgain) if action(ui, host, "retry", "Try again", true) => {
+                        click = Some(Click::Service(Toggle::TryAgain));
                     }
                     _ => {}
                 },
@@ -790,6 +1494,11 @@ impl Launcher {
         ui.add_space(10.);
         ui.separator();
         ui.add_space(12.);
+        if let Some(notice) = host.notice()
+            && let Some(clicked) = notice_panel(ui, host, &notice)
+        {
+            click = Some(clicked);
+        }
         let account = host.account.clone();
         match section {
             MacSection::Sharing => {
@@ -798,43 +1507,48 @@ impl Launcher {
                     "Share this Mac",
                     "Let your other devices connect to this Mac's screen.",
                 );
-                if let Health::Update(reason) = host.health() {
-                    caption(ui, "TELEPORT WAS UPDATED");
+                if let Some(user) = host.other_user() {
                     ui.label(format!(
-                        "{reason} Update the sharing service to match this app. \
-                         macOS asks for an administrator's password."
+                        "{user}'s desktop is shared now: one desktop at a time. Sharing yours starts when {user} logs out."
                     ));
-                    ui.add_space(10.);
-                    if action(ui, host, "install", "Update sharing service", true) {
-                        click = Some(Click::Install);
-                    }
-                    ui.add_space(10.);
-                    ui.label(RichText::new("Or in Terminal:").color(muted(ui)));
-                    mono(
-                        ui,
-                        &format!("sudo '{}' daemon install", host.app.executable),
-                    );
                     ui.add_space(16.);
                 }
-                if !host.installed && host.health() == Health::NotInstalled {
-                    ui.label(
-                        "Sharing needs Teleport's service, which runs in the background. \
-                         Installing it changes the system, so macOS asks for an administrator's password.",
-                    );
+                if let Health::Update(fix) = host.health() {
+                    caption(ui, &fix.title().to_uppercase());
+                    ui.label(format!(
+                        "{} {} the sharing service to match this app. \
+                         macOS asks for an administrator's password.",
+                        fix.reason(&host.app.version),
+                        fix.button()
+                    ));
                     ui.add_space(10.);
-                    if action(ui, host, "install", "Install sharing service", true) {
+                    let label = format!("{} sharing service", fix.button());
+                    if action(ui, host, "install", &label, true) {
                         click = Some(Click::Install);
                     }
-                    ui.add_space(10.);
-                    ui.label(RichText::new("Or in Terminal:").color(muted(ui)));
-                    let program = crate::self_exe()
-                        .ok()
-                        .and_then(|p| std::fs::canonicalize(p).ok())
-                        .map_or_else(
-                            || "/Applications/Teleport.app/Contents/MacOS/teleport".to_owned(),
-                            |p| p.display().to_string(),
+                    ui.add_space(16.);
+                }
+                if host.health() == Health::NotInstalled {
+                    if host.app.installable() {
+                        ui.label(
+                            "Sharing needs Teleport's service, which runs in the background. \
+                             Installing it changes the system, so macOS asks for an administrator's password.",
                         );
-                    mono(ui, &format!("sudo '{program}' daemon install"));
+                        ui.add_space(10.);
+                        if action(ui, host, "install", "Install sharing service", true) {
+                            click = Some(Click::Install);
+                        }
+                    } else {
+                        ui.label(
+                            "Move Teleport to Applications first: this copy runs from a place that \
+                             goes away (a disk image, or where it was downloaded), so the sharing \
+                             service cannot use it. Then open Teleport from Applications.",
+                        );
+                        ui.add_space(10.);
+                        if action(ui, host, "reveal", "Show in Finder", true) {
+                            click = Some(Click::Reveal(bundle_of(&host.app.executable)));
+                        }
+                    }
                 } else {
                     // 1. The account.
                     caption(ui, "1  ACCOUNT");
@@ -844,7 +1558,7 @@ impl Launcher {
                             "Devices sign in with this Mac's Teleport account. It has none yet."
                                 .into()
                         }
-                        Err(error) => format!("The account cannot be read: {error}"),
+                        Err(_) => "This Mac's account file is damaged (see above).".into(),
                     });
                     ui.add_space(6.);
                     let (label, primary) = match &account {
@@ -866,12 +1580,7 @@ impl Launcher {
                             );
                         }
                         Some(state) => {
-                            let listen = state
-                                .settings
-                                .iter()
-                                .find(|s| s.key == "listen")
-                                .map(|s| s.value.clone())
-                                .unwrap_or_default();
+                            let listen = setting(state, "listen");
                             let (now, port) = reach(&listen);
                             let editable = state.local_overrides && !host.pending;
                             ui.add_enabled_ui(editable, |ui| {
@@ -973,7 +1682,7 @@ impl Launcher {
                 ui.label(match &account {
                     Ok(Some(name)) => format!("Current account: {name}"),
                     Ok(None) => "No account yet.".into(),
-                    Err(error) => format!("The account cannot be read: {error}"),
+                    Err(_) => "The account file is damaged: repair it above, then create the account again.".into(),
                 });
                 ui.add_space(12.);
                 if !host.account_edited
@@ -1042,15 +1751,18 @@ impl Launcher {
         }
         match click {
             Some(Click::Account) => host.save_account(ui.ctx()),
-            Some(Click::Service(on)) => host.service(on, ui.ctx()),
+            Some(Click::Service(toggle)) => host.service(toggle, ui.ctx()),
             Some(Click::Setting(key, value)) => host.setting(key, value, ui.ctx()),
             Some(Click::Install) => host.install(ui.ctx()),
             Some(Click::Section(section)) => host.go_to = Some(section),
+            Some(Click::Notice(action)) => host.notice_action(action, ui.ctx()),
+            Some(Click::Reveal(path)) => host.reveal(&path),
             None => {}
         }
         if !host.message.is_empty() {
             ui.add_space(14.);
             ui.label(RichText::new(&host.message).color(muted(ui)));
+            details(ui, "message-details", &host.details);
         }
         if let Some(next) = host.go_to.take() {
             host.clear_secrets();
@@ -1073,6 +1785,8 @@ impl MacHost {
             needs_setup: true,
             host_failed: false,
             host_missing: None,
+            host_error: None,
+            permissions: None,
             generation: 0,
             version: Some(env!("CARGO_PKG_VERSION").into()),
             local_overrides: true,
@@ -1083,6 +1797,11 @@ impl MacHost {
             ]))
             .unwrap(),
         });
+        host.app = App {
+            executable: APP.into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+        };
+        host.jobs = crate::daemon::LaunchdJobs::for_executable(APP);
         host
     }
     pub(in crate::launcher) fn set_account(&mut self, name: Option<&str>) {
@@ -1110,6 +1829,25 @@ impl MacHost {
     pub(in crate::launcher) fn confirming(&self) -> bool {
         self.confirm.is_some()
     }
+    /// A sharing service that runs and reports `state` (and this user's
+    /// agent job as `agent`).
+    fn report(&mut self, state: State, agent: Option<(bool, bool)>) {
+        let jobs = self.jobs.clone();
+        self.apply(Event::Daemon {
+            installed: true,
+            state: Some(state),
+            jobs,
+            agent,
+        });
+    }
+    fn done(&mut self, result: Result<&str, Failure>, install: bool) {
+        self.apply(Event::Done {
+            result: result.map(str::to_owned),
+            saved_account: false,
+            install,
+            go_to: None,
+        });
+    }
 }
 
 #[cfg(test)]
@@ -1118,10 +1856,11 @@ pub(in crate::launcher) const APP: &str = "/Applications/Teleport.app/Contents/M
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::{HostError, Permissions, Problem};
 
     /// The service matches this app only when its jobs run this app's
     /// program and the daemon says it is this app's version. A 0.12
-    /// daemon says nothing, so it is older.
+    /// daemon says nothing, so it is older. Each cause has its own words.
     #[test]
     fn the_service_is_compared_with_this_app() {
         use crate::daemon::LaunchdJobs;
@@ -1137,26 +1876,41 @@ mod tests {
             Health::NotInstalled
         );
         assert_eq!(health(&jobs, Some(&state), &app), Health::Current);
-        // Installed but not loaded: no daemon answers.
-        assert!(
-            matches!(health(&jobs, None, &app), Health::Update(r) if r.contains("not running"))
-        );
+        // Installed but not loaded: no daemon answers. Not "was updated".
+        let not_running = health(&jobs, None, &app);
+        assert_eq!(not_running, Health::Update(Fix::NotRunning));
+        let Health::Update(fix) = not_running else {
+            unreachable!()
+        };
+        assert!(!fix.title().contains("updated") && fix.button() == "Reinstall");
+        assert!(fix.reason("0.13.0").contains("not running"));
         // A daemon of 0.12, whose state has no version at all.
         let mut old = serde_json::to_value(&state).unwrap();
         old.as_object_mut().unwrap().remove("version");
         let old: State = serde_json::from_value(old).unwrap();
-        assert!(matches!(health(&jobs, Some(&old), &app), Health::Update(r) if r.contains("0.12")));
+        assert_eq!(
+            health(&jobs, Some(&old), &app),
+            Health::Update(Fix::Version(None))
+        );
+        assert!(Fix::Version(None).reason("0.13.0").contains("0.12"));
+        assert!(
+            Fix::Version(None)
+                .title()
+                .starts_with("Teleport was updated")
+        );
         // Another version.
         state.version = Some("0.12.5".into());
-        assert!(
-            matches!(health(&jobs, Some(&state), &app), Health::Update(r) if r.contains("0.12.5"))
+        assert_eq!(
+            health(&jobs, Some(&state), &app),
+            Health::Update(Fix::Version(Some("0.12.5".into())))
         );
         state.version = Some("0.13.0".into());
         // Jobs that run another copy (an old Teleport.app moved elsewhere).
-        let elsewhere =
-            LaunchdJobs::for_executable("/Applications/Old/Teleport.app/Contents/MacOS/teleport");
-        assert!(
-            matches!(health(&elsewhere, Some(&state), &app), Health::Update(r) if r.contains("/Applications/Old/"))
+        let other = "/Applications/Old/Teleport.app/Contents/MacOS/teleport";
+        let elsewhere = LaunchdJobs::for_executable(other);
+        assert_eq!(
+            health(&elsewhere, Some(&state), &app),
+            Health::Update(Fix::OtherCopy(other.into()))
         );
         // Only the agent's job runs another copy.
         let mixed = LaunchdJobs {
@@ -1165,27 +1919,34 @@ mod tests {
         };
         assert!(matches!(
             health(&mixed, Some(&state), &app),
-            Health::Update(_)
+            Health::Update(Fix::OtherCopy(_))
         ));
         let no_agent = LaunchdJobs {
             agent: None,
             ..jobs.clone()
         };
-        assert!(
-            matches!(health(&no_agent, Some(&state), &app), Health::Update(r) if r.contains("missing"))
+        assert_eq!(
+            health(&no_agent, Some(&state), &app),
+            Health::Update(Fix::PartMissing)
         );
-        // A copy in a home folder (a build) cannot be the service's: only
-        // the version counts.
-        let build = App {
-            executable: "/Users/ej/teleport/target/debug/teleport".into(),
-            ..app.clone()
-        };
-        assert_eq!(health(&elsewhere, Some(&state), &build), Health::Current);
+        // A copy that cannot be the service's (a disk image, a build in a
+        // home folder): it offers no update, whatever the service is.
+        for executable in [
+            "/Volumes/Teleport/Teleport.app/Contents/MacOS/teleport",
+            "/Users/ej/teleport/target/debug/teleport",
+        ] {
+            let copy = App {
+                executable: executable.into(),
+                version: "0.14.0".into(),
+            };
+            assert_eq!(health(&elsewhere, Some(&state), &copy), Health::Current);
+            assert_eq!(health(&jobs, None, &copy), Health::Current);
+        }
     }
 
     /// The program was replaced on disk by a newer version: the service is
     /// now older than the app. After Update, the service answering as this
-    /// version says it is done.
+    /// version says it is done; the banner shows the progress and result.
     #[test]
     fn an_upgrade_on_disk_asks_for_an_update_until_the_service_matches() {
         let mut host = MacHost::sample();
@@ -1194,39 +1955,417 @@ mod tests {
         host.apply(Event::App {
             version: "0.13.1".into(),
         });
-        assert!(host.update_needed().unwrap().contains("0.13.1"));
+        assert!(
+            host.update_needed()
+                .unwrap()
+                .reason(&host.app.version)
+                .contains("0.13.1")
+        );
         let ctx = egui::Context::default();
         host.install(&ctx);
         assert!(host.updating);
-        host.apply(Event::Done {
-            result: Ok("Updated. Waiting for the sharing service to start…".into()),
-            saved_account: false,
-        });
+        // The job runs (set here, as no thread runs in tests): the banner
+        // says so instead of going away.
+        host.pending = true;
+        host.installing = true;
+        assert!(host.banner().unwrap().text.starts_with("Installing"));
+        assert!(host.banner().unwrap().button.is_none());
+        host.done(
+            Ok("Updated. Waiting for the sharing service to start…"),
+            true,
+        );
         assert!(host.updating);
+        assert!(host.banner().unwrap().text.contains("Waiting"));
         let mut state = host.state.clone().unwrap();
         state.version = Some("0.13.1".into());
-        host.apply(Event::Daemon {
-            installed: true,
-            state: Some(state),
-            jobs: crate::daemon::LaunchdJobs::for_executable(APP),
-        });
+        host.report(state, None);
         assert!(!host.updating && host.update_needed().is_none());
         assert!(host.message.contains("updated to Teleport 0.13.1"));
-        // A failed or cancelled dialog says why and stops waiting.
+        // The result stays in the banner until it is put away.
+        let banner = host.banner().unwrap();
+        assert!(banner.text.contains("updated to Teleport 0.13.1"));
+        assert_eq!(banner.end, BannerEnd::Clear);
+        host.clear_result();
+        // A cancelled dialog says so, in the banner, with Try again.
         host.apply(Event::App {
             version: "0.13.2".into(),
         });
         host.install(&ctx);
-        host.apply(Event::Done {
-            result: Err("Cancelled. Nothing was installed.".into()),
-            saved_account: false,
-        });
+        host.done(
+            Err(plain(&crate::daemon::install_error("x (-128)").into())),
+            true,
+        );
         assert!(!host.updating && host.message.starts_with("Cancelled"));
+        let banner = host.banner().unwrap();
+        assert!(banner.text.starts_with("Cancelled"));
+        assert_eq!(banner.button, Some(("Try again", BannerAction::Install)));
+        host.clear_result();
         assert!(host.update_needed().is_some());
+        assert!(
+            host.banner()
+                .unwrap()
+                .text
+                .starts_with("Teleport was updated")
+        );
     }
 
-    /// Homebrew's upgrade: the old bundle moves out of the folder and the
-    /// new one in. The launcher hears of it and asks the new program.
+    /// A copy run from a disk image or where it was downloaded is not
+    /// installed from: the app says to move it, and shows it in Finder.
+    #[test]
+    fn a_copy_that_goes_away_is_not_installed() {
+        let ctx = egui::Context::default();
+        let mut host = MacHost::sample();
+        host.app.executable = "/Volumes/Teleport/Teleport.app/Contents/MacOS/teleport".into();
+        host.jobs = Default::default();
+        host.install(&ctx);
+        assert!(!host.pending);
+        assert!(
+            host.message
+                .starts_with("Move Teleport to Applications first")
+        );
+        let banner = host.banner().unwrap();
+        assert_eq!(
+            banner.button,
+            Some((
+                "Show in Finder",
+                BannerAction::Reveal("/Volumes/Teleport/Teleport.app".into())
+            ))
+        );
+    }
+
+    #[test]
+    fn errors_read_as_plain_words_with_the_details_behind_them() {
+        let refused =
+            anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+                .context("the teleport daemon is not running");
+        let failure = plain(&refused);
+        assert!(
+            failure
+                .text
+                .starts_with("The sharing service is not running")
+        );
+        assert!(
+            failure
+                .details
+                .contains("the teleport daemon is not running")
+        );
+        let denied = plain(&anyhow::anyhow!("Not authorized. No change was made."));
+        assert!(denied.text.starts_with("macOS did not accept the password"));
+        let sentence = plain(&anyhow::anyhow!("Sharing is off. Start it first."));
+        assert_eq!(sentence.text, "Sharing is off. Start it first.");
+        assert!(sentence.details.is_empty());
+        let install = plain(
+            &crate::daemon::install_error(
+                "0:301: execution error: Error: launchctl bootstrap failed: 5: Input/output error (1)",
+            )
+            .into(),
+        );
+        assert!(
+            !install.text.contains("execution error"),
+            "{}",
+            install.text
+        );
+        assert!(install.details.contains("0:301"));
+    }
+
+    /// A failed start says why in plain words, with the fix: another port,
+    /// repairing the account, System Settings; Try again needs no password.
+    #[test]
+    fn a_failed_start_says_why_and_offers_the_fix() {
+        let ctx = egui::Context::default();
+        let mut host = MacHost::sample();
+        host.set_account(Some("ej"));
+        let mut state = host.state.clone().unwrap();
+        state.host_running = false;
+        state.host_failed = true;
+        state.host_error = Some(HostError {
+            problem: Problem::PortInUse { port: Some(4443) },
+            detail: "Address already in use (os error 48)".into(),
+        });
+        host.report(state.clone(), None);
+        let (_, line, toggle) = host.status();
+        assert_eq!(line, "Sharing could not start");
+        assert_eq!(toggle, Some(Toggle::TryAgain));
+        let notice = host.notice().unwrap();
+        assert!(notice.text.contains("port 4443 is used by another program"));
+        assert_eq!(
+            notice.actions,
+            [(
+                "Use port 4444".to_owned(),
+                NoticeAction::Setting("listen".into(), "127.0.0.1:4444".into())
+            )]
+        );
+        assert!(notice.details.contains("os error 48"));
+        host.service(Toggle::TryAgain, &ctx);
+        assert_eq!(host.message, "Starting sharing again…");
+        // Keeps the address, changes the port.
+        assert_eq!(
+            next_port(&serde_json::json!("0.0.0.0:5000"), 5000).as_deref(),
+            Some("0.0.0.0:5001")
+        );
+        for (problem, first) in [
+            (Problem::AccountDamaged, Some("Repair account")),
+            (Problem::ScreenRecording, Some("Open Privacy & Security")),
+            (Problem::AccountBusy, None),
+            (Problem::CrashLoop, None),
+            (Problem::Other, None),
+        ] {
+            state.host_error = Some(HostError {
+                problem,
+                detail: "why".into(),
+            });
+            host.report(state.clone(), None);
+            let notice = host.notice().unwrap();
+            assert_eq!(
+                notice.actions.first().map(|(label, _)| label.as_str()),
+                first
+            );
+            assert!(!notice.text.is_empty() && notice.details == "why");
+        }
+        // Repairing needs a second click.
+        host.notice_action(NoticeAction::RepairAccount, &ctx);
+        assert_eq!(host.confirm, Some("repair"));
+    }
+
+    #[test]
+    fn repairing_sets_the_damaged_account_aside() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("access.json"), b"not json").unwrap();
+        std::fs::write(root.path().join("access.json.damaged"), b"older").unwrap();
+        let message = repair_account(root.path()).unwrap();
+        assert!(message.contains("access.json.damaged-2"), "{message}");
+        assert!(!root.path().join("access.json").exists());
+        assert_eq!(
+            std::fs::read(root.path().join("access.json.damaged-2")).unwrap(),
+            b"not json"
+        );
+        // Without an account the host waits for a new one.
+        assert!(crate::daemon::default_identity().is_ok());
+        assert!(matches!(
+            portable_identity::stored_account(root.path()),
+            Ok(None)
+        ));
+    }
+
+    /// While macOS blocks screen recording the status does not say
+    /// sharing is on, and the buttons open System Settings and restart it.
+    #[test]
+    fn blocked_permissions_are_shown_with_the_setting_that_fixes_them() {
+        let mut host = MacHost::sample();
+        host.set_account(Some("ej"));
+        let mut state = host.state.clone().unwrap();
+        state.permissions = Some(Permissions {
+            screen_recording: false,
+            control: true,
+        });
+        host.report(state.clone(), None);
+        let (dot, line, _) = host.status();
+        assert_eq!(dot, AMBER);
+        assert!(!line.starts_with("Sharing is on ·"), "{line}");
+        let notice = host.notice().unwrap();
+        assert_eq!(
+            notice.actions,
+            [
+                (
+                    "Allow screen recording".to_owned(),
+                    NoticeAction::Open(SCREEN_RECORDING_PANE)
+                ),
+                ("Restart sharing".to_owned(), NoticeAction::Restart),
+            ]
+        );
+        // Control matters only when keyboard and mouse control is on.
+        state.permissions = Some(Permissions {
+            screen_recording: true,
+            control: false,
+        });
+        host.report(state.clone(), None);
+        assert!(host.notice().is_none());
+        assert!(host.status().1.starts_with("Sharing is on ·"));
+        state.settings[1].value = true.into();
+        host.report(state, None);
+        assert_eq!(
+            host.notice().unwrap().actions[0],
+            (
+                "Allow control".to_owned(),
+                NoticeAction::Open(ACCESSIBILITY_PANE)
+            )
+        );
+    }
+
+    /// Another user's desktop is the one shared: the status says whose,
+    /// and this user's setup prompts stay away.
+    #[test]
+    fn another_users_sharing_is_named_and_their_prompts_hidden() {
+        let mut host = MacHost::sample();
+        let mut state = host.state.clone().unwrap();
+        state.user = Some("alex".into());
+        state.host_running = true;
+        state.needs_setup = false;
+        host.report(state.clone(), None);
+        assert_eq!(host.other_user(), Some("alex"));
+        assert!(host.status().1.starts_with("Sharing alex's desktop"));
+        assert!(!host.reminder() && host.banner().is_none() && host.notice().is_none());
+        // Even with a service older than this app.
+        state.version = Some("0.1.0".into());
+        host.report(state, None);
+        assert!(host.banner().is_none());
+    }
+
+    /// An upgrade that removed the service (Homebrew's `uninstall
+    /// launchctl:`) and could not put it back, or removed this user's
+    /// agent: sharing was set up, so the home screen offers the fix.
+    #[test]
+    fn a_removed_service_is_offered_back() {
+        let mut host = MacHost::sample();
+        host.set_account(Some("ej"));
+        assert!(host.banner().is_none());
+        host.apply(Event::Daemon {
+            installed: false,
+            state: None,
+            jobs: Default::default(),
+            agent: None,
+        });
+        let banner = host.banner().unwrap();
+        assert!(banner.text.starts_with("Sharing is off"));
+        assert_eq!(banner.button, Some(("Reinstall", BannerAction::Install)));
+        assert!(host.status().1.contains("not installed"));
+        assert_eq!(host.notice().unwrap().actions[0].1, NoticeAction::Install);
+        // The daemon runs, but this session's agent job is gone.
+        let mut host = MacHost::sample();
+        host.set_account(Some("ej"));
+        let mut state = host.state.clone().unwrap();
+        state.user = None;
+        state.host_running = false;
+        host.report(state.clone(), Some((true, true)));
+        assert!(host.banner().is_none(), "loaded and running: it connects");
+        assert!(host.status().1.starts_with("Starting sharing"));
+        host.report(state.clone(), Some((false, false)));
+        assert!(host.banner().unwrap().text.starts_with("Sharing is off"));
+        assert!(host.status().1.contains("helper is not running"));
+        // Without an account it was never set up: the setup reminder.
+        let mut host = MacHost::sample();
+        host.apply(Event::Daemon {
+            installed: false,
+            state: None,
+            jobs: Default::default(),
+            agent: None,
+        });
+        assert!(host.banner().is_none());
+    }
+
+    /// What the watches and jobs report replaces what is shown.
+    #[test]
+    fn reports_update_the_view() {
+        let mut host = MacHost::sample();
+        assert!(host.reminder());
+        host.apply(Event::Account {
+            account: Ok(Some("ej".into())),
+            fingerprint: Some("ab".repeat(32)),
+            metrics: None,
+        });
+        assert!(!host.reminder());
+        host.pending = true;
+        host.apply(Event::Done {
+            result: Ok("Account saved.".into()),
+            saved_account: true,
+            install: false,
+            go_to: None,
+        });
+        assert!(!host.pending);
+        assert_eq!(host.go_to, Some(MacSection::Sharing));
+        assert_eq!(
+            host.message(),
+            "Account saved. Next, choose who can connect."
+        );
+        host.apply(Event::Daemon {
+            installed: false,
+            state: None,
+            jobs: Default::default(),
+            agent: None,
+        });
+        assert_eq!(
+            host.status().1,
+            "Sharing is off: the sharing service is not installed"
+        );
+        let mut state = MacHost::sample().state.unwrap();
+        state.host_failed = true;
+        state.needs_setup = false;
+        host.apply(Event::Daemon {
+            installed: true,
+            state: Some(state),
+            jobs: crate::daemon::LaunchdJobs::for_executable(APP),
+            agent: None,
+        });
+        assert_eq!(host.status().2, Some(Toggle::TryAgain));
+        // A damaged account file: plain words and Repair, details behind.
+        host.apply(Event::Account {
+            account: Err("invalid access database /x/access.json: expected value".into()),
+            fingerprint: None,
+            metrics: None,
+        });
+        let notice = host.notice().unwrap();
+        assert!(notice.text.contains("damaged") && notice.details.contains("expected value"));
+    }
+
+    #[test]
+    fn the_status_says_what_to_do_next() {
+        let mut host = MacHost::sample();
+        assert_eq!(
+            host.status().1,
+            "Set up an account to share this Mac",
+            "installed, no account"
+        );
+        assert!(host.reminder());
+        host.set_account(Some("ej"));
+        assert!(
+            host.status()
+                .1
+                .starts_with("Sharing is on · open to this Mac only")
+        );
+        assert!(!host.reminder());
+        host.state.as_mut().unwrap().accepting = false;
+        assert_eq!(
+            host.status(),
+            (
+                Color32::from_gray(141),
+                "Sharing is off".into(),
+                Some(Toggle::Start)
+            )
+        );
+        host.installed = false;
+        assert_eq!(host.status().2, None);
+        assert!(!host.reminder());
+        let mut host = MacHost::sample();
+        host.dismiss();
+        assert!(!host.reminder());
+        // Installed, the daemon not answering: said as it is.
+        let mut host = MacHost::sample();
+        host.state = None;
+        assert_eq!(
+            host.status().1,
+            "The sharing service is installed but not running"
+        );
+    }
+
+    /// A confirmation waits for the user, however long: it ends with the
+    /// second click, another button, or leaving the section.
+    #[test]
+    fn a_confirmation_waits_for_the_user_not_a_timer() {
+        let ctx = egui::Context::default();
+        let mut host = MacHost::sample();
+        host.service(Toggle::Stop, &ctx);
+        assert_eq!(host.confirm, Some("stop"));
+        host.setting("fps".into(), None, &ctx);
+        assert_eq!(host.confirm, None, "another button");
+        host.service(Toggle::Stop, &ctx);
+        host.clear_secrets();
+        assert_eq!(host.confirm, None, "left the section");
+        host.service(Toggle::Stop, &ctx);
+        host.service(Toggle::Stop, &ctx);
+        assert_eq!(host.confirm, None, "confirmed");
+        assert_eq!(host.message(), "Waiting for macOS…");
+    }
+
     #[test]
     fn a_replaced_bundle_reports_its_version() {
         use std::os::unix::fs::PermissionsExt;
@@ -1338,97 +2477,6 @@ mod tests {
         // Leaving the page forgets both.
         host.clear_secrets();
         assert!(host.values[1].is_empty() && host.values[2].is_empty());
-    }
-
-    /// A confirmation waits for the user, however long: it ends with the
-    /// second click, another button, or leaving the section.
-    #[test]
-    fn a_confirmation_waits_for_the_user_not_a_timer() {
-        let ctx = egui::Context::default();
-        let mut host = MacHost::sample();
-        host.service(false, &ctx);
-        assert_eq!(host.confirm, Some("stop"));
-        host.setting("fps".into(), None, &ctx);
-        assert_eq!(host.confirm, None, "another button");
-        host.service(false, &ctx);
-        host.clear_secrets();
-        assert_eq!(host.confirm, None, "left the section");
-        host.service(false, &ctx);
-        host.service(false, &ctx);
-        assert_eq!(host.confirm, None, "confirmed");
-        assert_eq!(host.message(), "Waiting for macOS…");
-    }
-
-    /// What the watches and jobs report replaces what is shown.
-    #[test]
-    fn reports_update_the_view() {
-        let mut host = MacHost::sample();
-        assert!(host.reminder());
-        host.apply(Event::Account {
-            account: Ok(Some("ej".into())),
-            fingerprint: Some("ab".repeat(32)),
-            metrics: None,
-        });
-        assert!(!host.reminder());
-        host.pending = true;
-        host.apply(Event::Done {
-            result: Ok("Account saved.".into()),
-            saved_account: true,
-        });
-        assert!(!host.pending);
-        assert_eq!(host.go_to, Some(MacSection::Sharing));
-        assert_eq!(
-            host.message(),
-            "Account saved. Next, choose who can connect."
-        );
-        host.apply(Event::Daemon {
-            installed: false,
-            state: None,
-            jobs: Default::default(),
-        });
-        assert_eq!(host.status().1, "The sharing service is not installed");
-        let mut state = MacHost::sample().state.unwrap();
-        state.host_failed = true;
-        state.needs_setup = false;
-        host.apply(Event::Daemon {
-            installed: true,
-            state: Some(state),
-            jobs: Default::default(),
-        });
-        assert_eq!(host.status().2, Some(false), "Start tries again");
-    }
-
-    #[test]
-    fn the_status_says_what_to_do_next() {
-        let mut host = MacHost::sample();
-        assert_eq!(
-            host.status().1,
-            "Set up an account to share this Mac",
-            "installed, no account"
-        );
-        assert!(host.reminder());
-        host.set_account(Some("ej"));
-        assert!(
-            host.status()
-                .1
-                .starts_with("Sharing is on · open to this Mac only")
-        );
-        assert!(!host.reminder());
-        host.state.as_mut().unwrap().accepting = false;
-        assert_eq!(
-            host.status(),
-            (
-                Color32::from_gray(141),
-                "Sharing is off".into(),
-                Some(false)
-            )
-        );
-        host.installed = false;
-        assert_eq!(host.status().2, None);
-        assert!(!host.reminder());
-        let mut host = MacHost::sample();
-        host.dismiss();
-        assert!(!host.reminder());
     }
 
     #[test]

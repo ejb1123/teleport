@@ -15,6 +15,46 @@ pub use input::{Controls, clipboard_read, clipboard_write};
 unsafe extern "C" {
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGRequestScreenCaptureAccess() -> bool;
+    fn CGPreflightPostEventAccess() -> bool;
+}
+
+/// What macOS lets this process do now (Privacy & Security).
+#[cfg(target_os = "macos")]
+pub fn permissions() -> crate::daemon::Permissions {
+    // SAFETY: These CoreGraphics permission checks take no pointers.
+    unsafe {
+        crate::daemon::Permissions {
+            screen_recording: CGPreflightScreenCaptureAccess(),
+            control: CGPreflightPostEventAccess(),
+        }
+    }
+}
+
+/// Tell the agent that started this host what macOS lets it do, for the
+/// app. `ask`: under the sharing service, ask macOS for screen recording
+/// when it is not allowed yet: macOS then lists Teleport in Privacy &
+/// Security (and asks once), so the app's "Allow screen recording" finds
+/// it there.
+#[cfg(target_os = "macos")]
+pub fn report_permissions(ask: bool) {
+    let mut now = permissions();
+    if ask && !now.screen_recording && crate::daemon::under_agent() {
+        // SAFETY: as above.
+        now.screen_recording = unsafe { CGRequestScreenCaptureAccess() };
+    }
+    crate::daemon::signal_permissions(now);
+}
+
+/// Why capture cannot start: macOS does not allow screen recording. Under
+/// the sharing service the fix is in the app on the Mac; a host started by
+/// hand is started again after the change.
+#[cfg(target_os = "macos")]
+fn screen_recording_refused() -> String {
+    if crate::daemon::under_agent() {
+        "This Mac does not let Teleport record its screen yet. On the Mac, open Teleport → Settings → This Mac and click Allow screen recording.".into()
+    } else {
+        "This Mac does not let Teleport record its screen. Allow Teleport in System Settings → Privacy & Security → Screen & System Audio Recording, then start the host again.".into()
+    }
 }
 
 pub struct Capture {
@@ -117,12 +157,16 @@ fn publish(output: &mut Output, sample: gst::Sample) -> Result<()> {
 
 pub fn start(fps: u32, bitrate: u32, mut output: Output) -> Result<Capture> {
     #[cfg(target_os = "macos")]
-    // SAFETY: These CoreGraphics permission APIs take no pointers. start is
-    // called on the main OS thread, after checking the viewer credential.
-    ensure!(
-        unsafe { CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() },
-        "allow Screen Recording in macOS Privacy & Security, then restart Teleport"
-    );
+    {
+        // SAFETY: These CoreGraphics permission APIs take no pointers. start
+        // is called after checking the viewer credential.
+        let allowed = unsafe { CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() };
+        if !allowed {
+            // The app shows it, with the button that opens the setting.
+            report_permissions(false);
+            anyhow::bail!(screen_recording_refused());
+        }
+    }
     let (hardware, (pipeline, sink, sample)) = match pipeline(fps, bitrate, true) {
         Ok(stream) => (true, stream),
         Err(error) => {
