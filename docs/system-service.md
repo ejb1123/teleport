@@ -259,6 +259,25 @@ service status` shows it as `host_error`.
 settings; for your own desktop this needs no administrator's password
 (`Call::Restart`; older daemons fall back to a plain start, which asks).
 
+If the sharing service itself does not run, the app asks launchd why
+(`launchctl print system/dev.teleport.daemon`, readable by any user):
+
+| launchd says | The app says and offers |
+| --- | --- |
+| last exit code 78 (EX_CONFIG), or the job's log folder is gone | "The sharing service can't start: a folder it needs is missing." **Repair** |
+| the job is not loaded | "…macOS has not loaded it." **Repair** |
+| another exit code, not running | "…it stops as soon as it starts (exit code N)." **Repair** |
+
+**Repair** is the install (one administrator dialog): it makes
+`/Library/Logs/Teleport`, `run` and `state` again with their owners and
+reloads both jobs. Since 0.13 the jobs name no log file and no user, so
+a deleted folder can no longer stop launchd: the daemon starts as root,
+makes its runtime, state and log folders (owned by `_teleport`, modes
+755/700/755), opens `daemon.log` (not through a link), then becomes
+`_teleport` for good before it serves. The agent makes
+`~/Library/Logs/Teleport` itself. A log over 10 MiB at start is moved
+to `NAME.1`.
+
 #### Screen recording and control
 
 The host reports what macOS lets it do (Screen Recording; Accessibility
@@ -301,16 +320,20 @@ sudo teleport daemon install            # --dry-run prints the steps instead
 It creates the `teleport` group and adds you to it, creates the hidden
 service account `_teleport`, writes
 `/Library/Application Support/Teleport/host.json`, and loads two launchd
-jobs: `dev.teleport.daemon` (from boot, as `_teleport`) and
+jobs: `dev.teleport.daemon` (from boot; it becomes `_teleport` at once) and
 `dev.teleport.agent` (in the desktop session of every member of the
 `teleport` group; another user's agent is refused once and stops). Then, as
 yourself, if you do not use the app:
 
+The easiest next step is the app: **Settings → This Mac** (account, who
+may connect, keyboard and mouse). With commands (`teleport-desktop` from
+Homebrew; `daemon install` prints them with the name you typed):
+
 ```sh
 # Once: this Mac's Teleport account (it asks for a passphrase; Ctrl-C after).
-teleport host --identity-dir "$HOME/Library/Application Support/Teleport/host" --set-password NAME
-teleport host-admin config listen 0.0.0.0:4443    # it starts at 127.0.0.1:4443
-teleport host-admin service status
+teleport-desktop host --identity-dir "$HOME/Library/Application Support/Teleport/host" --set-password NAME
+sudo teleport-desktop host-admin config listen 0.0.0.0:4443    # it starts at 127.0.0.1:4443
+teleport-desktop host-admin service status
 ```
 
 Until the account exists the agent does not start the host: it logs one
@@ -369,7 +392,9 @@ config [KEY [VALUE|--reset]]` work as on Linux. The settings are `listen`,
 (`off`, `request` or `always`: a black screen on the Mac while connected,
 docs/virtual-display.md). A change shows macOS's
 own administrator dialog (password or Touch ID); over SSH there is nobody
-to ask, so use `sudo`. Logs: `/Library/Logs/Teleport/daemon.log` and
+to ask, so use `sudo`. Refused, the command says so ("Not authorized:
+this change needs an administrator…") and points to the app's button or
+`sudo`. Logs: `/Library/Logs/Teleport/daemon.log` and
 `~/Library/Logs/Teleport/agent.log`. `sudo teleport daemon uninstall`
 removes the two jobs and keeps the settings. Running `sudo teleport daemon
 install` again replaces both jobs: after moving the app, or to repair the

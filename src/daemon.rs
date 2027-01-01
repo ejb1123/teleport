@@ -22,15 +22,15 @@ use clap::Args;
 pub use dependency::Missing;
 #[cfg(target_os = "linux")]
 pub use dependency::missing as missing_dependency;
-#[cfg(all(test, target_os = "macos"))]
-pub use platform::install_error;
 #[cfg(target_os = "macos")]
 pub use platform::{
-    AdminOptions, InstallError, LaunchdJobs, ServiceCommand, admin_command, agent_job,
-    default_identity, install_from_app, installable_app, job_program, launchd_jobs,
-    service_command,
+    AdminOptions, InstallError, JobStatus, LaunchdJobs, NOT_LOADED, ServiceCommand, admin_command,
+    agent_job, daemon_job, default_identity, install_from_app, installable_app, job_program,
+    launchd_jobs, service_command,
 };
 use platform::{KEYS, Request};
+#[cfg(all(test, target_os = "macos"))]
+pub use platform::{install_error, job_status};
 pub use problem::{DEFAULT_PORT, HostError, Permissions, Problem};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -820,7 +820,9 @@ async fn admin(daemon: Arc<Mutex<Daemon>>, mut stream: UnixStream) -> Result<()>
         }
         Ok(false) => {
             reply.denied = true;
-            reply.error = Some("Not authorized. No change was made.".into());
+            reply.error = Some(
+                "Not authorized: this change needs an administrator. No change was made.".into(),
+            );
         }
         Err(error) => reply.error = Some(format!("Could not check authorization: {error:#}")),
     }
@@ -1071,6 +1073,11 @@ pub async fn run(options: Options) -> Result<()> {
     #[cfg(target_os = "macos")]
     if let Some(command) = options.command {
         return service_command(command);
+    }
+    // Its folders and log, made again when missing; then no longer root.
+    #[cfg(target_os = "macos")]
+    if !options.private {
+        platform::prepare_daemon(&options.runtime_dir, &options.state_dir)?;
     }
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(&options.runtime_dir)?;
@@ -1624,7 +1631,7 @@ impl std::error::Error for Refused {}
 pub async fn agent(options: AgentOptions) -> Result<()> {
     #[cfg(target_os = "macos")]
     if options.user_log {
-        platform::user_log()?;
+        platform::user_log();
     }
     let identity = match options.identity_dir {
         Some(directory) => directory,
