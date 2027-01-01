@@ -184,10 +184,9 @@ fn pipe(
     peer: impl Future<Output = Result<moq_net::broadcast::Consumer>> + Send + 'static,
     session: Option<moq_net::Session>,
 ) -> Result<Stream> {
-    let network = outgoing.create_broadcast(
-        write_path,
-        moq_net::broadcast::Route::new().with_announce(true),
-    )?;
+    // Announced once `serve_from_start` handles its requests: the origin
+    // may announce from another thread as soon as the broadcast exists.
+    let mut network = outgoing.create_broadcast(write_path, moq_net::broadcast::Route::new())?;
     // Chunks go to a local track; the relay is served from it, from the first
     // chunk whenever it asks: a moq-transport relay forwards a subscription
     // from the publisher's live edge, which may be past chunks already written.
@@ -195,6 +194,7 @@ fn pipe(
     let mut track =
         chunks.create_track(TRACK, moq_net::track::Info::default().with_ordered(true))?;
     let server = serve_from_start(network.dynamic(), chunks.consume());
+    network.set_route(moq_net::broadcast::Route::new().with_announce(true))?;
     let (local, remote) = tokio::io::duplex(2 * MAX_CHUNK);
     let (mut from_local, mut to_local) = tokio::io::split(remote);
     // Writer: not aborted when the stream drops, so the final message is still

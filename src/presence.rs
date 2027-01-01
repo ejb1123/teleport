@@ -148,15 +148,14 @@ pub async fn publish(
     identity: std::sync::Arc<crate::e2e::HostIdentity>,
     namespace: String,
 ) -> Result<()> {
-    let broadcast = outgoing.create_broadcast(
-        BROADCAST,
-        moq_net::broadcast::Route::new().with_announce(true),
-    )?;
+    // Announced once its track requests have a handler (see below).
+    let mut broadcast = outgoing.create_broadcast(BROADCAST, moq_net::broadcast::Route::new())?;
     // Every track named `presence` or `presence/<suffix>` carries the
     // statements, starting with the latest. On a provider relay each client
     // asks for a name of its own: such a relay merges subscribers of one track
     // and would give a newcomer nothing until the next statement.
     let mut requests = broadcast.dynamic();
+    broadcast.set_route(moq_net::broadcast::Route::new().with_announce(true))?;
     let (latest, _) = tokio::sync::watch::channel::<Option<bytes::Bytes>>(None);
     let mut served = std::collections::VecDeque::new();
     let mut ticker = tokio::time::interval(INTERVAL);
