@@ -12,7 +12,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 struct Process(Child);
@@ -50,7 +50,7 @@ impl Client {
 
     /// Wait for the client to exit: its status, stdout and stderr.
     fn wait(&mut self) -> (ExitStatus, String) {
-        let status = self.process.0.wait().unwrap();
+        let status = support::wait_exit(&mut self.process.0, "client");
         let mut log = self.output.finish();
         if let Some(stderr) = self.stderr.take() {
             log.push_str(&stderr.join().unwrap());
@@ -177,8 +177,10 @@ impl Host {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        writeln!(child.stdin.take().unwrap(), "{secret}").unwrap();
-        let output = child.wait_with_output().unwrap();
+        // A client that fails before it reads the secret closes its
+        // stdin: its exit status and stderr say why, not this write.
+        let _ = writeln!(child.stdin.take().unwrap(), "{secret}");
+        let output = support::finish_output(&mut child, "teleport pair");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(!stdout.contains(secret.trim()), "client echoed the secret");
         if !output.status.success() {
@@ -208,6 +210,17 @@ impl Host {
     fn guest(&self, config: &str, name: &str, permissions: Value) -> PathBuf {
         let link = self.invite(name, 1, 600, permissions);
         self.pair(config, &link).unwrap()
+    }
+
+    /// Wait until the host's status satisfies `ready`, asking again each
+    /// time the host says its status changed (`WaitChange`).
+    fn wait_status(&self, mut ready: impl FnMut(&Value) -> bool) -> Value {
+        let mut status = self.admin(json!("Status"));
+        while !ready(&status) {
+            let generation = status["generation"].as_u64().unwrap();
+            status = self.admin(json!({ "WaitChange": { "generation": generation } }));
+        }
+        status
     }
 
     fn device(&self, name: &str) -> String {
@@ -452,14 +465,15 @@ fn guests_wait_for_approval_and_are_denied_on_timeout() {
     let (status, _) = again.wait();
     assert!(!status.success());
     host.wait_log(&["guest refused for now", "Friend"]);
-    // Nobody answers: denied after the timeout.
-    let started = Instant::now();
+    // Nobody answers: denied by the approval timeout. The host names the
+    // outcome, so the request ended by timing out (not by an early denial)
+    // without the test timing it.
     let mut ignored = host.client(&quiet, "30", &[]);
+    host.waiting("Quiet");
+    host.wait_log(&["guest not admitted", "Quiet", "TimedOut"]);
     let (status, log) = ignored.wait();
     assert!(!status.success(), "{log}");
-    assert!(started.elapsed() >= Duration::from_secs(4));
     assert!(log.contains("waiting for the host"), "{log}");
-    host.wait_log(&["guest approval timed out"]);
     // Answering a request that is gone fails.
     assert!(
         !host.admin_result(json!({ "AnswerGuest": { "id": id, "allow": true } }))["error"]
@@ -471,7 +485,15 @@ fn guests_wait_for_approval_and_are_denied_on_timeout() {
     let id = host.waiting("Trusted");
     host.admin(json!({ "AnswerGuest": { "id": id, "allow": true } }));
     host.wait_log(&["session started the desktop", "Trusted"]);
-    // No pairing code while a guest watches the screen.
+    // No pairing code while a guest watches the screen. The host logs the
+    // start a moment before it lists the session: wait for the listing.
+    host.wait_status(|status| {
+        status["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|session| session["name"] == "Trusted")
+    });
     let refused = host.admin_result(json!("OpenPairing"));
     assert!(
         refused["error"]
@@ -514,10 +536,24 @@ fn invites_are_limited_to_their_uses_and_lifetime() {
         .filter(|device| device["source"] == "invite")
         .count();
     assert_eq!(guests, 2);
-    // Expired.
+    // Expired. The host checks an invite's lifetime against the clock, in
+    // whole seconds: wait for the same clock to reach its end. A wait for
+    // the rule under test, not for the host to do something.
     let link = host.invite("Soon", 1, 5, json!({}));
-    std::thread::sleep(Duration::from_secs(6));
-    assert!(host.pair("late", &link).is_err());
+    let expires = host.admin(json!("Sessions"))["invites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|invite| invite["label"] == "Soon")
+        .unwrap()["expires_unix"]
+        .as_u64()
+        .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(expires).saturating_sub(now));
+    let error = host.pair("late", &link).unwrap_err();
+    assert!(error.contains("invite"), "{error}");
     // Revoked.
     let link = host.invite("Gone", 1, 600, json!({}));
     let invites = host.admin(json!("Sessions"))["invites"].clone();
@@ -531,7 +567,8 @@ fn invites_are_limited_to_their_uses_and_lifetime() {
         .unwrap()
         .to_owned();
     host.admin(json!({ "RevokeInvite": { "id": id } }));
-    assert!(host.pair("revoked", &link).unwrap_err().contains("invite"));
+    let error = host.pair("revoked", &link).unwrap_err();
+    assert!(error.contains("invite"), "{error}");
     // A forged secret for a live invite.
     let link = host.invite("Real", 1, 600, json!({}));
     let forged = format!(
@@ -547,7 +584,7 @@ fn invites_are_limited_to_their_uses_and_lifetime() {
     // Nothing left to enroll: the port closes.
     let id = open[0]["id"].as_str().unwrap().to_owned();
     host.admin(json!({ "RevokeInvite": { "id": id } }));
-    std::thread::sleep(Duration::from_millis(1500));
+    host.wait_status(|status| status["enrollment_open"] == false);
     assert!(
         host.pair("closed", &link)
             .unwrap_err()
@@ -580,12 +617,13 @@ fn a_reconnect_replaces_its_own_session() {
 /// `teleport suspend` or `teleport wake --via` (owner commands, G23) with
 /// `credential` as the last argument: success and the combined output.
 fn command(host: &Host, credential: &Path, args: &[&str]) -> (bool, String) {
-    let output = teleport()
-        .args(args)
-        .arg(credential)
-        .env("XDG_CONFIG_HOME", host.temp.path().join("commands"))
-        .output()
-        .unwrap();
+    let output = support::run(
+        teleport()
+            .args(args)
+            .arg(credential)
+            .env("XDG_CONFIG_HOME", host.temp.path().join("commands")),
+        "teleport",
+    );
     (
         output.status.success(),
         format!(

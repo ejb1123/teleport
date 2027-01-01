@@ -31,11 +31,13 @@ const PREFIX: &str = "teleport_microphone";
 pub const DESCRIPTION: &str = "Teleport Microphone";
 const CREATE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// `pw-cli` is the only tool needed (PipeWire); without it the host does not
-/// offer a microphone.
+/// `pw-cli` is the only tool needed (PipeWire); without it, or without a
+/// PipeWire daemon it can reach (a host with the tools installed but no
+/// audio session), the host does not offer a microphone. `info 0` asks the
+/// daemon for its core object and fails at once when none answers.
 pub fn available() -> bool {
     Command::new("pw-cli")
-        .arg("--version")
+        .args(["info", "0"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()

@@ -150,6 +150,98 @@ impl Drop for Output {
     }
 }
 
+/// Wait for `child` to exit and return its status. The exit itself is the
+/// signal (a thread blocks in `waitid` without reaping it); [`WATCHDOG`] is
+/// only the failure bound: a process that never exits is killed and fails
+/// the test naming `what`, and any [`Output`] being followed prints what it
+/// wrote, instead of the test hanging until the CI job's timeout.
+#[track_caller]
+pub fn wait_exit(child: &mut Child, what: &str) -> std::process::ExitStatus {
+    exit_within_watchdog(child)
+        .unwrap_or_else(|| panic!("{what} did not exit within {WATCHDOG:?} (watchdog); killed it"))
+}
+
+/// `child`'s exit status, or `None` once it has run for [`WATCHDOG`]
+/// (then it is killed and reaped).
+fn exit_within_watchdog(child: &mut Child) -> Option<std::process::ExitStatus> {
+    let pid = child.id();
+    let (exited, exit) = mpsc::channel();
+    std::thread::spawn(move || {
+        // SAFETY: waitid only writes the siginfo it is given. WNOWAIT
+        // leaves the child to be reaped by `Child::wait` below.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        loop {
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if result == 0
+                || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                break;
+            }
+        }
+        let _ = exited.send(());
+    });
+    if exit.recv_timeout(WATCHDOG).is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    Some(child.wait().unwrap())
+}
+
+/// [`Command::output`](std::process::Command::output) with [`wait_exit`]'s
+/// failure bound: run `command` to its exit, reading its stdout and stderr
+/// to the end (at once, so neither pipe can fill and stall it). Its stdin
+/// is closed, as `output` does.
+#[track_caller]
+pub fn run(command: &mut std::process::Command, what: &str) -> std::process::Output {
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| panic!("cannot start {what}: {error}"));
+    finish_output(&mut child, what)
+}
+
+/// Run `child` to its exit as [`run`] does, reading whichever of its stdout
+/// and stderr are piped; a hang fails the test with what it wrote.
+#[track_caller]
+pub fn finish_output(child: &mut Child, what: &str) -> std::process::Output {
+    use std::io::Read;
+    fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    }
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let status = exit_within_watchdog(child);
+    let (stdout, stderr) = (stdout.join().unwrap(), stderr.join().unwrap());
+    let Some(status) = status else {
+        panic!(
+            "{what} did not exit within {WATCHDOG:?} (watchdog); killed it. stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        )
+    };
+    std::process::Output {
+        status,
+        stdout,
+        stderr,
+    }
+}
+
 /// Wait for a host (`teleport host --listen 127.0.0.1:0`, stdout piped)
 /// to be ready, and return the address it bound and its output. Its
 /// pairing file, if it writes one, exists by then.
@@ -217,5 +309,75 @@ pub fn next_x_event(
             "poll on the X connection failed: {}",
             std::io::Error::last_os_error()
         );
+    }
+}
+
+/// Waits on what an X screen shows, woken by the screen's own paints.
+///
+/// Pixels change only when a client draws, and the X DAMAGE extension
+/// reports every drawing to a window and its inferiors. [`Self::until`]
+/// checks its condition, then blocks until the next paint anywhere on the
+/// screen and checks again: no polling interval, and no paint can slip
+/// between a check and the wait (the damage is reset before each check).
+/// It has its own X connection, so its events never mix with a test's.
+pub struct Paints {
+    connection: x11rb::rust_connection::RustConnection,
+    damage: u32,
+}
+
+impl Paints {
+    /// Watch every paint on `display`'s first screen.
+    pub fn watch(display: &str) -> Self {
+        use x11rb::{connection::Connection, protocol::damage::ConnectionExt};
+        let (connection, screen) = x11rb::connect(Some(display)).unwrap();
+        let root = connection.setup().roots[screen].root;
+        // The extension answers nothing before its version is agreed.
+        connection
+            .damage_query_version(1, 1)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let damage = connection.generate_id().unwrap();
+        connection
+            .damage_create(
+                damage,
+                root,
+                x11rb::protocol::damage::ReportLevel::NON_EMPTY,
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        Self { connection, damage }
+    }
+
+    /// Wait until `ready()` holds, checking it again after each paint.
+    /// Fails the test with `what` once [`WATCHDOG`] has passed in all (a
+    /// failure bound: a screen that repaints for ever without ever showing
+    /// what is awaited must not hang the test).
+    #[track_caller]
+    pub fn until(&self, what: &str, mut ready: impl FnMut() -> bool) {
+        use x11rb::{connection::Connection, protocol::damage::ConnectionExt};
+        let deadline = std::time::Instant::now() + WATCHDOG;
+        loop {
+            // Clear the damage first: any paint from here on sends a new
+            // DamageNotify (NON_EMPTY reports the first after a clear).
+            self.connection
+                .damage_subtract(self.damage, x11rb::NONE, x11rb::NONE)
+                .unwrap()
+                .check()
+                .unwrap();
+            if ready() {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{what}: not shown within {WATCHDOG:?} (watchdog)"
+            );
+            while !matches!(
+                next_x_event(&self.connection, what),
+                x11rb::protocol::Event::DamageNotify(_)
+            ) {}
+            self.connection.flush().unwrap();
+        }
     }
 }

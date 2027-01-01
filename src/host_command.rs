@@ -467,14 +467,15 @@ pub mod host {
 
     /// Publish `reply` where a session publishes its `Desktop`.
     pub fn publish(outgoing: &moq_net::origin::Producer, reply: &Reply) -> Result<Published> {
-        let mut broadcast = outgoing.create_broadcast(
-            "desktop",
-            moq_net::broadcast::Route::new().with_announce(true),
-        )?;
+        // Announced once the track holds the reply: the origin may announce
+        // from another thread as soon as the broadcast exists.
+        let mut broadcast =
+            outgoing.create_broadcast("desktop", moq_net::broadcast::Route::new())?;
         let mut track = broadcast.create_track("desktop", None)?;
         let mut group = track.append_group()?;
         group.write_frame(moq_net::Timestamp::now(), serde_json::to_vec(reply)?)?;
         group.finish()?;
+        broadcast.set_route(moq_net::broadcast::Route::new().with_announce(true))?;
         Ok(Published { broadcast, track })
     }
 

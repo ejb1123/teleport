@@ -724,8 +724,14 @@ pub(crate) async fn publish(
     path: &str,
     frames: Vec<Vec<u8>>,
 ) -> Result<(moq_net::broadcast::Producer, moq_net::track::Producer)> {
+    // Announced only once its track holds the message. The origin attaches
+    // and announces a new broadcast from a task of its own, which on a
+    // multi-threaded runtime can run before the next line here: a peer
+    // that subscribed the moment it saw the announcement then found no
+    // `message` track (NotFound), and a relayed session failed to confirm
+    // or a peer-to-peer reply went missing.
     let mut broadcast =
-        origin.create_broadcast(path, moq_net::broadcast::Route::new().with_announce(true))?;
+        origin.create_broadcast(path, moq_net::broadcast::Route::new().with_announce(false))?;
     let mut track = broadcast.create_track(
         "message",
         moq_net::track::Info::default().with_ordered(true),
@@ -735,6 +741,7 @@ pub(crate) async fn publish(
         group.write_frame(moq_net::Timestamp::now(), bytes::Bytes::from(frame))?;
     }
     group.finish()?;
+    broadcast.set_route(moq_net::broadcast::Route::new().with_announce(true))?;
     Ok((broadcast, track))
 }
 
@@ -873,9 +880,10 @@ pub async fn client(
     let incoming = moq_net::Origin::random().produce();
     let export = {
         let local = outgoing.consume();
+        // Announced by `export` once it serves requests.
         let network = link.outgoing.create_broadcast(
             format!("{session_id}/controls").as_str(),
-            moq_net::broadcast::Route::new().with_announce(true),
+            moq_net::broadcast::Route::new(),
         )?;
         tokio::spawn(crate::bridge::export(
             async move {
@@ -891,10 +899,8 @@ pub async fn client(
     };
     let import = {
         let network_origin = link.incoming.consume();
-        let local = incoming.create_broadcast(
-            "desktop",
-            moq_net::broadcast::Route::new().with_announce(true),
-        )?;
+        // Announced by `import` once it serves requests.
+        let local = incoming.create_broadcast("desktop", moq_net::broadcast::Route::new())?;
         let path = format!("{session_id}/desktop");
         tokio::spawn(crate::bridge::import(
             async move {
@@ -1264,9 +1270,10 @@ pub fn host(link: &Link, accepted: &Accepted) -> Result<HostSession> {
     let incoming = moq_net::Origin::random().produce();
     let export = {
         let local = outgoing.consume();
+        // Announced by `export` once it serves requests.
         let network = link.outgoing.create_broadcast(
             format!("{session_id}/desktop").as_str(),
-            moq_net::broadcast::Route::new().with_announce(true),
+            moq_net::broadcast::Route::new(),
         )?;
         tokio::spawn(crate::bridge::export(
             async move {
@@ -1282,10 +1289,8 @@ pub fn host(link: &Link, accepted: &Accepted) -> Result<HostSession> {
     };
     let import = {
         let network_origin = link.incoming.consume();
-        let local = incoming.create_broadcast(
-            "controls",
-            moq_net::broadcast::Route::new().with_announce(true),
-        )?;
+        // Announced by `import` once it serves requests.
+        let local = incoming.create_broadcast("controls", moq_net::broadcast::Route::new())?;
         let path = format!("{session_id}/controls");
         tokio::spawn(crate::bridge::import(
             async move {

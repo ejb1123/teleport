@@ -65,7 +65,7 @@ fn negotiated_resolution_and_native_portrait() {
         if software {
             command.arg("--software-decoder");
         }
-        let output = command.output().unwrap();
+        let output = support::run(&mut command, "teleport");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success(),
@@ -120,13 +120,14 @@ fn display_negotiation_follows_the_client_and_old_hosts_are_clamped() {
     );
     let (address, mut host_output) = support::host_ready(&mut host.0);
     let client = |args: &[&str]| {
-        let output = teleport()
-            .args(["client", &address, "--pairing-file"])
-            .arg(&pairing)
-            .args(["--headless-frames", "90", "--software-decoder"])
-            .args(args)
-            .output()
-            .unwrap();
+        let output = support::run(
+            teleport()
+                .args(["client", &address, "--pairing-file"])
+                .arg(&pairing)
+                .args(["--headless-frames", "90", "--software-decoder"])
+                .args(args),
+            "teleport client",
+        );
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         assert!(
             output.status.success() && stdout.contains("SMOKE PASS"),
@@ -210,17 +211,18 @@ fn test_host_advertises_and_accepts_gamepad_events() {
     // --smoke-input sends connect, button, axis and disconnect to a test host
     // that advertises gamepads; an unknown or invalid event would end the
     // session and fail the client.
-    let output = teleport()
-        .args(["client", &address, "--pairing-file"])
-        .arg(&pairing)
-        .args([
-            "--headless-frames",
-            "30",
-            "--software-decoder",
-            "--smoke-input",
-        ])
-        .output()
-        .unwrap();
+    let output = support::run(
+        teleport()
+            .args(["client", &address, "--pairing-file"])
+            .arg(&pairing)
+            .args([
+                "--headless-frames",
+                "30",
+                "--software-decoder",
+                "--smoke-input",
+            ]),
+        "teleport client",
+    );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains("SMOKE PASS"),
@@ -305,13 +307,14 @@ fn automatic_codec_choice_and_clients_without_selection() {
     );
     let (address, mut host_output) = support::host_ready(&mut host.0);
     let client = |extra: &[&str]| {
-        let output = teleport()
-            .args(["client", &address, "--pairing-file"])
-            .arg(&pairing)
-            .args(["--headless-frames", "15"])
-            .args(extra)
-            .output()
-            .unwrap();
+        let output = support::run(
+            teleport()
+                .args(["client", &address, "--pairing-file"])
+                .arg(&pairing)
+                .args(["--headless-frames", "15"])
+                .args(extra),
+            "teleport client",
+        );
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         assert!(
             output.status.success() && stdout.contains("SMOKE PASS"),
@@ -358,18 +361,19 @@ fn automatic_codec_choice_and_clients_without_selection() {
         av1.contains("codec=\"AV1\"") && av1.contains("chosen with --codec"),
         "{av1}"
     );
-    let refused = teleport()
-        .args(["client", &address, "--pairing-file"])
-        .arg(&pairing)
-        .args([
-            "--headless-frames",
-            "15",
-            "--codec",
-            "av1",
-            "--smoke-legacy-host",
-        ])
-        .output()
-        .unwrap();
+    let refused = support::run(
+        teleport()
+            .args(["client", &address, "--pairing-file"])
+            .arg(&pairing)
+            .args([
+                "--headless-frames",
+                "15",
+                "--codec",
+                "av1",
+                "--smoke-legacy-host",
+            ]),
+        "teleport client",
+    );
     assert!(
         !refused.status.success()
             && String::from_utf8_lossy(&refused.stderr).contains("host cannot stream AV1"),
@@ -470,7 +474,7 @@ fn one_time_code_saves_trust_and_connects_without_file_transfer() {
             .spawn()
             .unwrap();
         writeln!(child.stdin.take().unwrap(), "{code}").unwrap();
-        child.wait_with_output().unwrap()
+        support::finish_output(&mut child, "teleport")
     };
     let wrong = if code == "000-000" {
         "111111"
@@ -522,17 +526,17 @@ fn one_time_code_saves_trust_and_connects_without_file_transfer() {
         "failed pairing modified saved trust"
     );
     for _ in 0..2 {
-        let output = teleport()
-            .args([
+        let output = support::run(
+            teleport().args([
                 "client",
                 &address,
                 "--headless-frames",
                 "15",
                 "--pairing-file",
                 credential,
-            ])
-            .output()
-            .unwrap();
+            ]),
+            "teleport client",
+        );
         assert!(
             output.status.success(),
             "saved-pairing desktop connection failed: {}",
@@ -589,17 +593,18 @@ fn native_moq_video() {
     );
     // Ready once its pairing file is complete.
     let (address, _host_output) = support::host_ready(&mut host.0);
-    let output = teleport()
-        .args([
-            "client",
-            &address,
-            "--headless-frames",
-            "45",
-            "--pairing-file",
-        ])
-        .arg(&pairing)
-        .output()
-        .unwrap();
+    let output = support::run(
+        teleport()
+            .args([
+                "client",
+                &address,
+                "--headless-frames",
+                "45",
+                "--pairing-file",
+            ])
+            .arg(&pairing),
+        "teleport client",
+    );
     assert!(
         output.status.success(),
         "client failed:\n{}\n{}",
@@ -613,19 +618,20 @@ fn native_moq_video() {
     assert!(stdout.contains("codec_reason=auto: "), "{stdout}");
     // Same authenticated host, explicitly selected HEVC and automatic hardware
     // decoding. Codec choice must not change or rotate trust.
-    let output = teleport()
-        .args([
-            "client",
-            &address,
-            "--codec",
-            "h265",
-            "--headless-frames",
-            "30",
-            "--pairing-file",
-        ])
-        .arg(&pairing)
-        .output()
-        .unwrap();
+    let output = support::run(
+        teleport()
+            .args([
+                "client",
+                &address,
+                "--codec",
+                "h265",
+                "--headless-frames",
+                "30",
+                "--pairing-file",
+            ])
+            .arg(&pairing),
+        "teleport client",
+    );
     assert!(
         output.status.success(),
         "HEVC hardware-auto stream failed: {} {}",
@@ -636,21 +642,22 @@ fn native_moq_video() {
     // Explicit HDR on the synthetic source: authenticated transport must retain
     // Main 10/PQ metadata and the decoder's high-precision planes. This is not
     // a desktop-capture or physical HDR-display acceptance test.
-    let output = teleport()
-        .args([
-            "client",
-            &address,
-            "--codec",
-            "h265",
-            "--dynamic-range",
-            "hdr10",
-            "--headless-frames",
-            "15",
-            "--pairing-file",
-        ])
-        .arg(&pairing)
-        .output()
-        .unwrap();
+    let output = support::run(
+        teleport()
+            .args([
+                "client",
+                &address,
+                "--codec",
+                "h265",
+                "--dynamic-range",
+                "hdr10",
+                "--headless-frames",
+                "15",
+                "--pairing-file",
+            ])
+            .arg(&pairing),
+        "teleport client",
+    );
     assert!(
         output.status.success(),
         "HDR transport failed: {} {}",
@@ -663,17 +670,18 @@ fn native_moq_video() {
         "{hdr_output}"
     );
     // Reconnect to SDR on the same host: tear down the old pipeline and controls.
-    let output = teleport()
-        .args([
-            "client",
-            &address,
-            "--headless-frames",
-            "15",
-            "--pairing-file",
-        ])
-        .arg(&pairing)
-        .output()
-        .unwrap();
+    let output = support::run(
+        teleport()
+            .args([
+                "client",
+                &address,
+                "--headless-frames",
+                "15",
+                "--pairing-file",
+            ])
+            .arg(&pairing),
+        "teleport client",
+    );
     assert!(
         output.status.success(),
         "reconnect failed: {} {}",
@@ -687,17 +695,18 @@ fn native_moq_video() {
         bad[field] = "0".repeat(64).into();
         let path = temp.path().join(format!("bad-{field}.json"));
         std::fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
-        let output = teleport()
-            .args([
-                "client",
-                &address,
-                "--headless-frames",
-                "1",
-                "--pairing-file",
-            ])
-            .arg(path)
-            .output()
-            .unwrap();
+        let output = support::run(
+            teleport()
+                .args([
+                    "client",
+                    &address,
+                    "--headless-frames",
+                    "1",
+                    "--pairing-file",
+                ])
+                .arg(path),
+            "teleport client",
+        );
         assert!(!output.status.success(), "invalid {field} was accepted");
     }
 }
@@ -740,19 +749,20 @@ fn persistent_identity_and_monitor_switch() {
         if attempt == 0 {
             std::fs::copy(&pairing, &saved_pairing).unwrap();
         }
-        let output = teleport()
-            .args([
-                "client",
-                &address,
-                "--headless-frames",
-                "45",
-                "--smoke-switch-monitor",
-                "--smoke-audio",
-                "--pairing-file",
-            ])
-            .arg(&saved_pairing)
-            .output()
-            .unwrap();
+        let output = support::run(
+            teleport()
+                .args([
+                    "client",
+                    &address,
+                    "--headless-frames",
+                    "45",
+                    "--smoke-switch-monitor",
+                    "--smoke-audio",
+                    "--pairing-file",
+                ])
+                .arg(&saved_pairing),
+            "teleport client",
+        );
         assert!(
             output.status.success(),
             "persistent/switch client attempt {attempt} failed: {} {}",
@@ -914,18 +924,19 @@ fn x11_local_cursor_shapes() {
     let (_host, address, _host_output) = x11_host(&display_name, &pairing);
 
     // An opted-out client keeps the pointer in the video and gets no shapes.
-    let output = teleport()
-        .args([
-            "client",
-            &address,
-            "--headless-frames",
-            "20",
-            "--embedded-cursor",
-            "--pairing-file",
-        ])
-        .arg(&pairing)
-        .output()
-        .unwrap();
+    let output = support::run(
+        teleport()
+            .args([
+                "client",
+                &address,
+                "--headless-frames",
+                "20",
+                "--embedded-cursor",
+                "--pairing-file",
+            ])
+            .arg(&pairing),
+        "teleport client",
+    );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success(),
@@ -1103,20 +1114,21 @@ fn x11_capture_input_and_native_window() {
             .unwrap(),
     );
     let (address, _host_output) = support::host_ready(&mut host.0);
-    let output = teleport()
-        .args([
-            "client",
-            &address,
-            "--headless-frames",
-            "30",
-            "--smoke-input",
-            "--clipboard",
-            "--smoke-clipboard",
-            "--pairing-file",
-        ])
-        .arg(&pairing)
-        .output()
-        .unwrap();
+    let output = support::run(
+        teleport()
+            .args([
+                "client",
+                &address,
+                "--headless-frames",
+                "30",
+                "--smoke-input",
+                "--clipboard",
+                "--smoke-clipboard",
+                "--pairing-file",
+            ])
+            .arg(&pairing),
+        "teleport client",
+    );
     assert!(
         output.status.success(),
         "input client failed: {} {}",
@@ -1212,21 +1224,22 @@ fn x11_capture_input_and_native_window() {
     wait_for_key(&connection, 37, false);
     drop(sleeping_client);
 
-    let output = teleport()
-        .env_remove("WAYLAND_DISPLAY")
-        .env("SDL_VIDEODRIVER", "x11")
-        .env("DISPLAY", &display_name)
-        .args([
-            "client",
-            &address,
-            "--software-renderer",
-            "--exit-after-frames",
-            "30",
-            "--pairing-file",
-        ])
-        .arg(&pairing)
-        .output()
-        .unwrap();
+    let output = support::run(
+        teleport()
+            .env_remove("WAYLAND_DISPLAY")
+            .env("SDL_VIDEODRIVER", "x11")
+            .env("DISPLAY", &display_name)
+            .args([
+                "client",
+                &address,
+                "--software-renderer",
+                "--exit-after-frames",
+                "30",
+                "--pairing-file",
+            ])
+            .arg(&pairing),
+        "teleport client",
+    );
     assert!(
         output.status.success(),
         "native window failed: {} {}",
@@ -1268,7 +1281,7 @@ fn x11_capture_input_and_native_window() {
             .unwrap()
             .success()
     );
-    let status = host.0.wait().unwrap();
+    let status = support::wait_exit(&mut host.0, "host after SIGTERM");
     assert!(status.success(), "SIGTERM host shutdown failed: {status}");
     assert!(
         connection

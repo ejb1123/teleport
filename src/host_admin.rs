@@ -200,6 +200,10 @@ pub struct Response {
     #[serde(default)]
     pub audio_available: bool,
     pub pairing_open: bool,
+    /// The enrollment TCP port is open (a code, an account, the system
+    /// service or an open invite keeps it open).
+    #[serde(default)]
+    pub enrollment_open: bool,
     pub code: Option<String>,
     /// With a relay: the pairing link (rendezvous and code; as secret as the code).
     #[serde(default)]
@@ -451,8 +455,23 @@ struct Code {
     attempts: u8,
     generation: u64,
 }
+/// `address` bound for TCP but not listening: connections are refused,
+/// and no other socket can take the port.
+pub(crate) fn reserve(address: std::net::SocketAddr) -> std::io::Result<tokio::net::TcpSocket> {
+    let socket = if address.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()
+    } else {
+        tokio::net::TcpSocket::new_v6()
+    }?;
+    socket.set_reuseaddr(true)?;
+    socket.bind(address)?;
+    Ok(socket)
+}
 struct Network {
     listener: Option<Arc<TcpListener>>,
+    /// The enrollment port, bound but not listening, while the host holds
+    /// it for later (see `host::bind_server`).
+    reserved: Option<tokio::net::TcpSocket>,
     code: Option<Code>,
     /// Relay rendezvous serving the open code (see `crate::relay_enroll`).
     rendezvous: Option<(String, crate::relay::AbortOnDrop)>,
@@ -771,10 +790,12 @@ impl Control {
     }
     async fn bind(&self, network: &mut Network) -> Result<()> {
         if network.listener.is_none() {
+            let listener = match network.reserved.take() {
+                Some(reserved) => reserved.listen(1024),
+                None => TcpListener::bind(self.address).await,
+            };
             network.listener = Some(Arc::new(
-                TcpListener::bind(self.address)
-                    .await
-                    .context("cannot open enrollment TCP port")?,
+                listener.context("cannot open enrollment TCP port")?,
             ));
         }
         Ok(())
@@ -921,6 +942,16 @@ impl Control {
         // Before the status: a change after this is seen by the next wait.
         let generation = self.hub.generation();
         let status = self.access.status();
+        // One lock for both: the guard lives to the end of a statement.
+        let (pairing_open, enrollment_open) = {
+            let network = self.network.lock().await;
+            let pairing_open = network.code.as_ref().is_some_and(|c| {
+                c.deadline > tokio::time::Instant::now()
+                    && c.attempts > 0
+                    && c.generation == self.epoch.load(Ordering::SeqCst)
+            });
+            (pairing_open, network.listener.is_some())
+        };
         Ok(Response {
             error: None,
             listen: self.address.to_string(),
@@ -941,11 +972,8 @@ impl Control {
             input_available: self.hub.policy.support_channels.keyboard_mouse,
             clipboard_available: self.hub.policy.support_channels.clipboard,
             audio_available: self.hub.policy.support_channels.audio,
-            pairing_open: self.network.lock().await.code.as_ref().is_some_and(|c| {
-                c.deadline > tokio::time::Instant::now()
-                    && c.attempts > 0
-                    && c.generation == self.epoch.load(Ordering::SeqCst)
-            }),
+            pairing_open,
+            enrollment_open,
             code,
             relay_pairing,
             relay_host: self
@@ -976,9 +1004,18 @@ impl Control {
                     && self.system.is_none()
                     && self.access.invites().is_empty()
                 {
-                    network.listener = None;
-                } else {
+                    if network.listener.take().is_some() {
+                        // Keep the number for a later reopen (see
+                        // `host::bind_server`). Best effort: while a
+                        // connection task still holds the old listener
+                        // this fails, and the reopen binds afresh.
+                        network.reserved = reserve(self.address).ok();
+                        // Status shows the port closed.
+                        self.hub.changed();
+                    }
+                } else if network.listener.is_none() {
                     self.bind(&mut network).await?;
+                    self.hub.changed();
                 }
                 network.listener.clone()
             };
@@ -1027,10 +1064,12 @@ pub async fn start(
         None,
         None,
         crate::guests::Hub::new(Default::default()),
+        None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn start_with_system(
     directory: &Path,
     address: std::net::SocketAddr,
@@ -1039,6 +1078,7 @@ pub async fn start_with_system(
     helper: Option<PathBuf>,
     relay: Option<crate::relay::Endpoint>,
     hub: Arc<crate::guests::Hub>,
+    reserved: Option<tokio::net::TcpSocket>,
 ) -> Result<(Service, Arc<Control>)> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     check_directory(directory)?;
@@ -1078,6 +1118,7 @@ pub async fn start_with_system(
         address,
         network: Mutex::new(Network {
             listener: None,
+            reserved,
             code: None,
             rendezvous: None,
         }),
@@ -1292,6 +1333,7 @@ mod tests {
             None,
             None,
             hub,
+            None,
         )
         .await?;
         let address = address.to_string();
@@ -1535,6 +1577,7 @@ mod tests {
             None,
             Some(endpoint.clone()),
             crate::guests::Hub::new(Default::default()),
+            None,
         )
         .await?;
         let namespace = crate::relay::namespace(&pairing.fingerprint)?;

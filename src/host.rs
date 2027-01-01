@@ -585,6 +585,61 @@ async fn unlock_after_system_login(options: &Options, system_login: bool) {
     }
 }
 
+/// Bind the QUIC server. Enrollment listens on TCP at the QUIC port's
+/// number. With a fixed `--listen` port that is the operator's choice; with
+/// port 0 the kernel picks a free UDP port, and the same TCP number may be
+/// held by an unrelated socket (another program's outgoing connection), so
+/// the host would fail to open enrollment. There the TCP port is reserved
+/// first (bound, not listening, so it refuses connections) and QUIC binds
+/// the same number; the reservation is returned for the admin socket.
+fn bind_server(
+    config: moq_native::ServerConfig,
+) -> Result<(moq_native::Server, Option<tokio::net::TcpSocket>)> {
+    let Some(address) = config
+        .bind
+        .as_deref()
+        .and_then(|bind| bind.parse::<std::net::SocketAddr>().ok())
+        .filter(|address| address.port() == 0)
+    else {
+        return Ok((config.init()?, None));
+    };
+    // Each attempt is a fresh kernel-chosen port; only a UDP port already in
+    // use at that number makes one fail. The bound stops a broken network
+    // stack from looping forever.
+    const ATTEMPTS: usize = 16;
+    for attempt in 1..=ATTEMPTS {
+        let socket = crate::host_admin::reserve(address)
+            .context("cannot reserve the enrollment TCP port")?;
+        let mut attempt_config = config.clone();
+        attempt_config.bind = Some(socket.local_addr()?.to_string());
+        match attempt_config.init() {
+            Ok(server) => return Ok((server, Some(socket))),
+            Err(error) if attempt < ATTEMPTS && address_in_use(&error) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    unreachable!("the last attempt returns")
+}
+
+fn address_in_use(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut source = Some(error);
+    while let Some(error) = source {
+        if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::AddrInUse)
+        {
+            return true;
+        }
+        if let Some(moq_native::Error::Io(error)) = error.downcast_ref::<moq_native::Error>()
+            && error.kind() == std::io::ErrorKind::AddrInUse
+        {
+            return true;
+        }
+        source = error.source();
+    }
+    false
+}
+
 async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
     // Warm the hardware encoder probe so the first client does not wait for it.
     let kind = options.encoder;
@@ -608,7 +663,7 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
     } else {
         config.tls.generate = vec!["teleport.local".into()];
     }
-    let mut server = config.init()?;
+    let (mut server, mut enrollment_port) = bind_server(config)?;
     let token = identity
         .as_ref()
         .map(|i| i.token.clone())
@@ -679,6 +734,7 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
                 options.system_auth_helper.clone(),
                 relay_endpoint.clone(),
                 hub.clone(),
+                enrollment_port.take(),
             )
             .await?,
         )
@@ -691,7 +747,14 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
                 "Use --identity-dir to keep paired clients trusted across host restarts"
             );
         }
-        Some(crate::pairing::start(server.local_addr()?, pairing.clone()).await?)
+        Some(
+            crate::pairing::start(
+                server.local_addr()?,
+                pairing.clone(),
+                enrollment_port.take(),
+            )
+            .await?,
+        )
     } else {
         None
     };

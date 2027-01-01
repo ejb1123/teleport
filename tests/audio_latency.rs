@@ -71,12 +71,14 @@ impl NullSink {
              priority.session=1 priority.driver=1 }}"
         ));
         let mut sink = Self { name, id: None };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while sink.id.is_none() {
-            assert!(Instant::now() < deadline, "null sink never appeared");
-            sink.id = node_id(&sink.name);
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        assert!(
+            eventually(support::WATCHDOG, || {
+                sink.id = node_id(&sink.name);
+                sink.id.is_some()
+            }),
+            "null sink {} never appeared",
+            sink.name
+        );
         sink
     }
 }
@@ -131,16 +133,72 @@ fn node_ids(matches: impl Fn(&str) -> bool) -> Vec<u32> {
     found
 }
 
-/// Wait until `condition` holds, for at most `limit`.
-fn eventually(limit: Duration, condition: impl Fn() -> bool) -> bool {
+/// PipeWire graph changes, as `pw-mon` reports them: a counter of the
+/// objects it has seen added, changed or removed, and a condition variable
+/// woken with each. One monitor for the whole test process.
+struct Graph {
+    changes: Mutex<u64>,
+    changed: std::sync::Condvar,
+}
+
+fn graph() -> &'static Graph {
+    static GRAPH: std::sync::OnceLock<&'static Graph> = std::sync::OnceLock::new();
+    GRAPH.get_or_init(|| {
+        let graph: &'static Graph = Box::leak(Box::new(Graph {
+            changes: Mutex::new(0),
+            changed: std::sync::Condvar::new(),
+        }));
+        let mut command = Command::new("pw-mon");
+        command.stdout(Stdio::piped()).stderr(Stdio::null());
+        // SAFETY: prctl only; it ends the monitor with this test process.
+        unsafe {
+            command.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                Ok(())
+            });
+        }
+        let mut monitor = command
+            .spawn()
+            .expect("pw-mon is required for the audio tests");
+        let stdout = monitor.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+            {
+                if matches!(line.as_str(), "added:" | "changed:" | "removed:") {
+                    *graph.changes.lock().unwrap() += 1;
+                    graph.changed.notify_all();
+                }
+            }
+            let _ = monitor.wait();
+        });
+        graph
+    })
+}
+
+/// Wait until `condition` holds, checking it again each time the PipeWire
+/// graph changes (`pw-mon`), for at most `limit`: a failure bound, or the
+/// time the behaviour under test is allowed (a cleanup "within 10 s").
+fn eventually(limit: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    let graph = graph();
     let deadline = Instant::now() + limit;
-    while Instant::now() < deadline {
+    loop {
+        // Note the change count first: a change after it wakes the wait.
+        let seen = *graph.changes.lock().unwrap();
         if condition() {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        let mut changes = graph.changes.lock().unwrap();
+        while *changes == seen {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                drop(changes);
+                return condition();
+            }
+            changes = graph.changed.wait_timeout(changes, left).unwrap().0;
+        }
     }
-    condition()
 }
 
 /// The user's default devices (the tests must never change them).
@@ -555,7 +613,11 @@ fn desktop_audio(label: &str, client_args: &str) {
         pipeline.set_state(gst::State::Playing).unwrap();
         PipelineGuard(pipeline)
     });
-    // Let the session and its audio settle before measuring.
+    // Let the session and its audio settle before measuring. Not a wait
+    // for an event: the report is of the steady state, and jitter buffers
+    // and clock-drift correction converge over these seconds without
+    // announcing it. The same holds for the measurement windows below:
+    // they are how long the measured audio plays.
     std::thread::sleep(Duration::from_secs(5));
     let recorder = Recorder::new(&[
         &format!("{}.monitor", source.name),
@@ -643,6 +705,7 @@ fn microphone_end_to_end_latency() {
         defaults_before,
         "the virtual microphone changed a default device"
     );
+    // Settling, then the measurement window (see desktop_audio).
     std::thread::sleep(Duration::from_secs(3));
     let recorder = Recorder::new(&[&format!("{}.monitor", spoken.name), &source]);
     let player = play(&spoken.name, true, true);
@@ -757,6 +820,8 @@ fn echo(echo_cancel: bool) -> Echo {
     let far = play(&desktop.name, true, false);
     let recorder = Recorder::new(&[&format!("{}.monitor", room.name), &source]);
     // The canceller adapts within a few seconds; then the near end talks.
+    // Both are the measured behaviour's own durations, not waits for an
+    // event: the canceller says nothing when it has converged.
     std::thread::sleep(Duration::from_secs(7));
     let near = play(&room.name, false, true);
     std::thread::sleep(Duration::from_secs(8));

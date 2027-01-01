@@ -43,13 +43,13 @@ fn events_follow_the_session_and_the_host_exits_after_it() {
     // The host is still running before any session.
     assert!(host.try_wait().unwrap().is_none());
 
-    let client = teleport()
-        .args(["client", &address, "--pairing-file"])
-        .arg(temp.path().join("identity/pairing.json"))
-        .args(["--headless-frames", "30", "--software-decoder"])
-        .stdout(Stdio::piped())
-        .output()
-        .unwrap();
+    let client = support::run(
+        teleport()
+            .args(["client", &address, "--pairing-file"])
+            .arg(temp.path().join("identity/pairing.json"))
+            .args(["--headless-frames", "30", "--software-decoder"]),
+        "client",
+    );
     assert!(
         String::from_utf8_lossy(&client.stdout).contains("SMOKE PASS"),
         "client failed: {}",
@@ -57,8 +57,8 @@ fn events_follow_the_session_and_the_host_exits_after_it() {
     );
 
     // The host exits after its session (its stdout closes as it does).
-    let status = host.wait().unwrap();
     host_output.finish();
+    let status = support::wait_exit(&mut host, "host after its session");
     assert!(status.success(), "host exit status {status}");
     let pairing: serde_json::Value =
         serde_json::from_slice(&std::fs::read(temp.path().join("identity/pairing.json")).unwrap())

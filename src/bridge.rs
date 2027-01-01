@@ -93,9 +93,14 @@ pub fn export(
     direction: Direction,
 ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
     // Register before waiting for the local broadcast: requests that arrive
-    // meanwhile must queue, not be answered "not found".
+    // meanwhile must queue, not be answered "not found". Callers create
+    // `network` unannounced; it is announced once the handler exists (the
+    // origin may announce from another thread as soon as it exists).
     let mut dynamic = network.dynamic();
+    let mut network = network;
+    let announced = network.set_route(moq_net::broadcast::Route::new().with_announce(true));
     async move {
+        announced?;
         let _network = network;
         let local = local.await?;
         let mut sealers: HashMap<String, Arc<Mutex<Sealer>>> = HashMap::new();
@@ -186,9 +191,13 @@ pub fn import(
     keys: Arc<SessionKeys>,
     direction: Direction,
 ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
-    // Register before the peer's broadcast appears (see `export`).
+    // Register before the peer's broadcast appears, then announce (see
+    // `export`: callers create `local` unannounced).
     let mut dynamic = local.dynamic();
+    let mut local = local;
+    let announced = local.set_route(moq_net::broadcast::Route::new().with_announce(true));
     async move {
+        announced?;
         let _local = local;
         let network = network.await?;
         let mut openers: HashMap<String, Arc<Mutex<Opener>>> = HashMap::new();
@@ -345,10 +354,7 @@ mod tests {
 
         // The "relay": a plain origin anyone on the path could read.
         let relay = moq_net::Origin::random().produce();
-        let network = relay.create_broadcast(
-            "s/desktop",
-            moq_net::broadcast::Route::new().with_announce(true),
-        )?;
+        let network = relay.create_broadcast("s/desktop", moq_net::broadcast::Route::new())?;
         let local = host_local.consume();
         let export_task = tokio::spawn(export(
             async move {
@@ -383,10 +389,8 @@ mod tests {
 
         // The client side opens it.
         let client_local = moq_net::Origin::random().produce();
-        let imported = client_local.create_broadcast(
-            "desktop",
-            moq_net::broadcast::Route::new().with_announce(true),
-        )?;
+        let imported =
+            client_local.create_broadcast("desktop", moq_net::broadcast::Route::new())?;
         let relay_view = relay.consume();
         let import_task = tokio::spawn(import(
             async move {

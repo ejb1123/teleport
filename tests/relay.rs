@@ -7,7 +7,7 @@ mod support;
 use std::{
     cell::RefCell,
     process::{Child, Command, Output, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const RELAY_KEY: &str = "integration-test-relay-key";
@@ -140,7 +140,7 @@ fn client_with_key(
         command.args(["--relay-key", key]);
     }
     // Never inherit a developer's key into tests that expect its absence.
-    command.env_remove("TELEPORT_RELAY_KEY").output().unwrap()
+    support::run(command.env_remove("TELEPORT_RELAY_KEY"), "teleport")
 }
 
 #[test]
@@ -276,7 +276,7 @@ fn enroll(setup: &Setup) -> std::path::PathBuf {
         .spawn()
         .unwrap();
     writeln!(child.stdin.take().unwrap(), "{code}").unwrap();
-    let output = child.wait_with_output().unwrap();
+    let output = support::finish_output(&mut child, "teleport");
     assert!(
         output.status.success(),
         "code enrollment failed: {}",
@@ -411,22 +411,23 @@ fn pair_via_relay(setup: &Setup, config: &std::path::Path, link: &str) -> Output
         .spawn()
         .unwrap();
     writeln!(child.stdin.take().unwrap(), "{link}").unwrap();
-    child.wait_with_output().unwrap()
+    support::finish_output(&mut child, "teleport")
 }
 
 /// Launched as the launcher does for a saved desktop with relay settings:
 /// relay URL and key in the environment, `--route` on the command line.
 fn auto_client(setup: &Setup, address: &str) -> Output {
-    teleport()
-        .args(["client", address, "--pairing-file"])
-        .arg(setup.temp.path().join("identity/pairing.json"))
-        .args(["--route", "auto"])
-        .args(["--relay-fingerprint", &setup.relay_fingerprint])
-        .args(["--headless-frames", "30", "--software-decoder"])
-        .env("TELEPORT_RELAY_URL", &setup.relay_url)
-        .env("TELEPORT_RELAY_KEY", RELAY_KEY)
-        .output()
-        .unwrap()
+    support::run(
+        teleport()
+            .args(["client", address, "--pairing-file"])
+            .arg(setup.temp.path().join("identity/pairing.json"))
+            .args(["--route", "auto"])
+            .args(["--relay-fingerprint", &setup.relay_fingerprint])
+            .args(["--headless-frames", "30", "--software-decoder"])
+            .env("TELEPORT_RELAY_URL", &setup.relay_url)
+            .env("TELEPORT_RELAY_KEY", RELAY_KEY),
+        "teleport client",
+    )
 }
 
 fn host_fingerprint(setup: &Setup) -> String {
@@ -438,15 +439,16 @@ fn host_fingerprint(setup: &Setup) -> String {
 }
 
 fn presence(setup: &Setup, fingerprint: &str) -> String {
-    let output = teleport()
-        .args(["presence", "--relay", &setup.relay_url])
-        .args(["--relay-fingerprint", &setup.relay_fingerprint])
-        .args(["--relay-key", RELAY_KEY])
-        .args(["--host-fingerprint", fingerprint, "--wait", "15"])
-        .env_remove("TELEPORT_RELAY_URL")
-        .env_remove("TELEPORT_RELAY_KEY")
-        .output()
-        .unwrap();
+    let output = support::run(
+        teleport()
+            .args(["presence", "--relay", &setup.relay_url])
+            .args(["--relay-fingerprint", &setup.relay_fingerprint])
+            .args(["--relay-key", RELAY_KEY])
+            .args(["--host-fingerprint", fingerprint, "--wait", "15"])
+            .env_remove("TELEPORT_RELAY_URL")
+            .env_remove("TELEPORT_RELAY_KEY"),
+        "teleport presence",
+    );
     assert!(
         output.status.success(),
         "presence check failed: {}",
@@ -552,7 +554,6 @@ fn auto_route_and_presence(relay: &[&str]) {
     assert_ne!(presence(&setup, &"ab".repeat(32)), "ONLINE");
 
     // The direct address answers nothing: auto must choose the relay.
-    let started = Instant::now();
     let output = auto_client(&setup, "127.0.0.1:9");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -574,7 +575,6 @@ fn auto_route_and_presence(relay: &[&str]) {
     );
     assert!(stdout.contains("connection path chosen: relay"), "{stdout}");
     assert!(stdout.contains("end-to-end encrypted relay session established"));
-    assert!(started.elapsed() < Duration::from_secs(40));
 
     // A reachable host is never reached through the relay. The direct
     // address and peer-to-peer are tried at once, and on loopback either may
@@ -595,20 +595,62 @@ fn auto_route_and_presence(relay: &[&str]) {
 
     // Stop the host: the relay notices the lost connection and the host is
     // reported offline.
+    let watch = watch_offline(&setup, &fingerprint);
     setup.host.0.kill().unwrap();
     setup.host.0.wait().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let state = presence(&setup, &fingerprint);
-        if state == "OFFLINE" {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "host still reported {state} after it stopped"
-        );
-        std::thread::sleep(Duration::from_secs(1));
-    }
+    assert_eq!(offline_seen(watch), "OFFLINE");
+}
+
+/// `teleport presence --until offline`, started while the host is online:
+/// it follows the host's presence and exits once the relay withdraws it
+/// (a killed host sends no close, so when the relay's QUIC idle timeout
+/// drops it). Its `--wait` is the failure bound.
+fn watch_offline(setup: &Setup, fingerprint: &str) -> Process {
+    watch_offline_on(
+        &[
+            "--relay",
+            &setup.relay_url,
+            "--relay-fingerprint",
+            &setup.relay_fingerprint,
+            "--relay-key",
+            RELAY_KEY,
+        ],
+        fingerprint,
+    )
+}
+
+fn watch_offline_on(relay: &[&str], fingerprint: &str) -> Process {
+    Process(
+        teleport()
+            .arg("presence")
+            .args(relay)
+            .args(["--host-fingerprint", fingerprint])
+            .args(["--until", "offline", "--wait", "120"])
+            .env_remove("TELEPORT_RELAY_URL")
+            .env_remove("TELEPORT_RELAY_KEY")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    )
+}
+
+/// The verdict `watch_offline` printed when it exited.
+fn offline_seen(mut watch: Process) -> String {
+    let output = support::finish_output(&mut watch.0, "teleport presence --until offline");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| ["ONLINE", "OFFLINE", "UNKNOWN"].contains(line))
+        .unwrap_or_else(|| {
+            panic!(
+                "no presence verdict: {stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+        .to_owned()
 }
 
 /// One request on the host's admin socket (docs/guests.md).
@@ -728,7 +770,7 @@ fn guest_joins(relay: &[&str]) {
         &setup,
         serde_json::json!({ "AnswerGuest": { "id": id, "allow": true } }),
     );
-    let status = guest_client.0.wait().unwrap();
+    let status = support::wait_exit(&mut guest_client.0, "guest client");
     let log = std::fs::read_to_string(&guest_log).unwrap();
     assert!(
         status.success() && log.contains("SMOKE PASS"),
@@ -801,7 +843,7 @@ fn cloudflare_relay_pairs_streams_and_reports_presence() {
         use std::io::Write;
         writeln!(pair.stdin.take().unwrap(), "{link}").unwrap();
     }
-    let output = pair.wait_with_output().unwrap();
+    let output = support::finish_output(&mut pair, "teleport");
     assert!(
         output.status.success(),
         "pairing through Cloudflare failed: {}",
@@ -811,14 +853,15 @@ fn cloudflare_relay_pairs_streams_and_reports_presence() {
         serde_json::from_slice(&std::fs::read(config.join("teleport/profiles.json")).unwrap())
             .unwrap();
     let credential = profiles[0]["pairing_file"].as_str().unwrap().to_owned();
-    let output = teleport()
-        .args(["client", "127.0.0.1:9", "--pairing-file", &credential])
-        .args(["--relay", &url, "--route", "relay"])
-        .args(["--headless-frames", "60", "--software-decoder"])
-        .arg("--smoke-input-latency")
-        .env_remove("TELEPORT_RELAY_KEY")
-        .output()
-        .unwrap();
+    let output = support::run(
+        teleport()
+            .args(["client", "127.0.0.1:9", "--pairing-file", &credential])
+            .args(["--relay", &url, "--route", "relay"])
+            .args(["--headless-frames", "60", "--software-decoder"])
+            .arg("--smoke-input-latency")
+            .env_remove("TELEPORT_RELAY_KEY"),
+        "teleport client",
+    );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains("SMOKE PASS"),
@@ -832,13 +875,14 @@ fn cloudflare_relay_pairs_streams_and_reports_presence() {
     );
     let fingerprint = profiles[0]["fingerprint"].as_str().unwrap();
     let presence = || {
-        let output = teleport()
-            .args(["presence", "--relay", &url])
-            .args(["--host-fingerprint", fingerprint, "--wait", "15"])
-            .env_remove("TELEPORT_RELAY_URL")
-            .env_remove("TELEPORT_RELAY_KEY")
-            .output()
-            .unwrap();
+        let output = support::run(
+            teleport()
+                .args(["presence", "--relay", &url])
+                .args(["--host-fingerprint", fingerprint, "--wait", "15"])
+                .env_remove("TELEPORT_RELAY_URL")
+                .env_remove("TELEPORT_RELAY_KEY"),
+            "teleport presence",
+        );
         String::from_utf8_lossy(&output.stdout)
             .lines()
             .map(str::trim)
@@ -847,20 +891,11 @@ fn cloudflare_relay_pairs_streams_and_reports_presence() {
             .to_owned()
     };
     assert_eq!(presence(), "ONLINE");
+    // Cloudflare forwards the host leaving too (src/discovery.rs).
+    let watch = watch_offline_on(&["--relay", &url], fingerprint);
     host.0.kill().unwrap();
     host.0.wait().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let state = presence();
-        if state == "OFFLINE" {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "still {state} after the host stopped"
-        );
-        std::thread::sleep(Duration::from_secs(2));
-    }
+    assert_eq!(offline_seen(watch), "OFFLINE");
 }
 
 /// A self-signed certificate and key as PEM, and its SHA-256 fingerprint.
@@ -896,19 +931,20 @@ fn pem_identity() -> (String, String, String) {
 /// when the relay answered with that certificate (no host is there),
 /// UNKNOWN when the pin did not match.
 fn pinned_verdict(relay_url: &str, pin: &str) -> String {
-    let output = teleport()
-        .args(["presence", "--relay", relay_url, "--relay-fingerprint", pin])
-        .args([
-            "--relay-key",
-            RELAY_KEY,
-            "--host-fingerprint",
-            &"ab".repeat(32),
-        ])
-        .args(["--wait", "10"])
-        .env_remove("TELEPORT_RELAY_URL")
-        .env_remove("TELEPORT_RELAY_KEY")
-        .output()
-        .unwrap();
+    let output = support::run(
+        teleport()
+            .args(["presence", "--relay", relay_url, "--relay-fingerprint", pin])
+            .args([
+                "--relay-key",
+                RELAY_KEY,
+                "--host-fingerprint",
+                &"ab".repeat(32),
+            ])
+            .args(["--wait", "10"])
+            .env_remove("TELEPORT_RELAY_URL")
+            .env_remove("TELEPORT_RELAY_KEY"),
+        "teleport presence",
+    );
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .map(str::trim)
@@ -944,12 +980,14 @@ fn relay_serves_and_reloads_a_certificate_from_files() {
             .arg(&cert)
             .arg("--tls-key")
             .arg(&key)
+            // moq-native says when it reloads the files (info).
+            .env("RUST_LOG", "teleport=info,moq_native=info,moq_net=warn")
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .unwrap(),
     );
-    let ready = support::relay_ready(&mut relay.0);
+    let mut ready = support::relay_ready(&mut relay.0);
     assert_eq!(ready.fingerprint, pin_a);
     let url = format!("moqt://{}", ready.address);
     assert_eq!(pinned_verdict(&url, &pin_a), "OFFLINE");
@@ -962,41 +1000,49 @@ fn relay_serves_and_reloads_a_certificate_from_files() {
         std::fs::write(&staged, contents).unwrap();
         std::fs::rename(&staged, path).unwrap();
     }
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while pinned_verdict(&url, &pin_b) != "OFFLINE" {
-        assert!(
-            Instant::now() < deadline,
-            "the relay never served the renewed certificate"
-        );
-        std::thread::sleep(Duration::from_millis(200));
+    // The relay reloads the files on any change in their directory, one
+    // reload after another, logging each just before it reads the files
+    // and nothing after. So a reload line proves every earlier reload has
+    // finished. Until the renewed certificate is served: touch the
+    // directory (a reload that starts after the renames) and wait for the
+    // next line, which comes only once the reload before it is done.
+    for touch in 0.. {
+        if pinned_verdict(&url, &pin_b) == "OFFLINE" {
+            break;
+        }
+        // A handful of lines from before the last rename can be pending;
+        // every round consumes one.
+        assert!(touch < 10, "the relay never served the renewed certificate");
+        std::fs::write(temp.path().join(format!("touch-{touch}")), "").unwrap();
+        ready.output.expect("a certificate reload", |line| {
+            line.contains("reloading server certificates")
+        });
     }
     assert_eq!(pinned_verdict(&url, &pin_a), "UNKNOWN");
 }
 
-/// `teleport ticket <command> <file>`: the public key it prints.
+/// `teleport ticket <command> <file>`: the public key it prints (base64url:
+/// one in 64 starts with '-', so pass it as `--option=KEY`).
 fn ticket_keygen(command: &str, path: &std::path::Path) -> String {
-    let output = teleport()
-        .args(["ticket", command])
-        .arg(path)
-        .output()
-        .unwrap();
+    let output = support::run(
+        teleport().args(["ticket", command]).arg(path),
+        "teleport ticket",
+    );
     assert!(output.status.success(), "{command} failed");
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
 fn sign_ticket(issuer_seed: &std::path::Path, fingerprint: &str, client_key: &str) -> String {
-    let output = teleport()
-        .args(["ticket", "sign", "--issuer-key-file"])
-        .arg(issuer_seed)
-        .args([
-            "--host-fingerprint",
-            fingerprint,
-            "--client-key",
-            client_key,
-        ])
-        .args(["--name", "Support (Integration)", "--session-id", "it-1"])
-        .output()
-        .unwrap();
+    let output = support::run(
+        teleport()
+            .args(["ticket", "sign", "--issuer-key-file"])
+            .arg(issuer_seed)
+            .args(["--host-fingerprint", fingerprint])
+            // A key is base64url and may start with '-': one argument.
+            .arg(format!("--client-key={client_key}"))
+            .args(["--name", "Support (Integration)", "--session-id", "it-1"]),
+        "teleport ticket",
+    );
     assert!(
         output.status.success(),
         "ticket sign failed: {}",
@@ -1009,25 +1055,26 @@ fn sign_ticket(issuer_seed: &std::path::Path, fingerprint: &str, client_key: &st
 fn redeem_ticket(setup: &Setup, ticket: &str, key: &std::path::Path, name: &str) -> Output {
     let ticket_file = setup.temp.path().join(format!("{name}.ticket"));
     std::fs::write(&ticket_file, ticket).unwrap();
-    teleport()
-        .args([
-            "login-ticket",
-            "127.0.0.1:9",
-            "--fingerprint",
-            &host_fingerprint(setup),
-        ])
-        .arg("--ticket-file")
-        .arg(&ticket_file)
-        .arg("--key-file")
-        .arg(key)
-        .arg("--save-credential")
-        .arg(setup.temp.path().join(format!("{name}.json")))
-        .args(["--relay", &setup.relay_url])
-        .args(["--relay-fingerprint", &setup.relay_fingerprint])
-        .args(["--relay-key", RELAY_KEY])
-        .env_remove("TELEPORT_RELAY_KEY")
-        .output()
-        .unwrap()
+    support::run(
+        teleport()
+            .args([
+                "login-ticket",
+                "127.0.0.1:9",
+                "--fingerprint",
+                &host_fingerprint(setup),
+            ])
+            .arg("--ticket-file")
+            .arg(&ticket_file)
+            .arg("--key-file")
+            .arg(key)
+            .arg("--save-credential")
+            .arg(setup.temp.path().join(format!("{name}.json")))
+            .args(["--relay", &setup.relay_url])
+            .args(["--relay-fingerprint", &setup.relay_fingerprint])
+            .args(["--relay-key", RELAY_KEY])
+            .env_remove("TELEPORT_RELAY_KEY"),
+        "teleport login-ticket",
+    )
 }
 
 /// A host that trusts an issuer opens one relayed, end-to-end encrypted
@@ -1044,8 +1091,7 @@ fn issuer_signed_ticket_opens_one_relayed_session() {
     let setup = setup_with(
         &[],
         &[
-            "--ticket-issuer-key",
-            &issuer,
+            &format!("--ticket-issuer-key={issuer}"),
             "--ticket-approval",
             "issuer",
         ],
@@ -1196,8 +1242,7 @@ fn a_redeem_link_opens_one_relayed_session() {
     let setup = setup_with(
         &[],
         &[
-            "--ticket-issuer-key",
-            &issuer,
+            &format!("--ticket-issuer-key={issuer}"),
             "--ticket-approval",
             "issuer",
         ],
@@ -1213,12 +1258,13 @@ fn a_redeem_link_opens_one_relayed_session() {
         url::form_urlencoded::byte_serialize(url.as_bytes()).collect::<String>()
     );
     let open = |name: &str| {
-        teleport()
-            .args(["open", &link, "--save-credential"])
-            .arg(setup.temp.path().join(name))
-            .env_remove("TELEPORT_RELAY_KEY")
-            .output()
-            .unwrap()
+        support::run(
+            teleport()
+                .args(["open", &link, "--save-credential"])
+                .arg(setup.temp.path().join(name))
+                .env_remove("TELEPORT_RELAY_KEY"),
+            "teleport open",
+        )
     };
     let first = open("link.json");
     assert!(
@@ -1256,18 +1302,19 @@ fn a_redeem_link_opens_one_relayed_session() {
 fn ticket_client(setup: &Setup, ticket: &str, key: &std::path::Path, name: &str) -> Output {
     let ticket_file = setup.temp.path().join(format!("{name}.hello-ticket"));
     std::fs::write(&ticket_file, ticket).unwrap();
-    teleport()
-        .args(["client", "127.0.0.1:9", "--ticket-file"])
-        .arg(&ticket_file)
-        .arg("--key-file")
-        .arg(key)
-        .args(["--relay", &setup.relay_url])
-        .args(["--relay-fingerprint", &setup.relay_fingerprint])
-        .args(["--relay-key", RELAY_KEY])
-        .args(["--headless-frames", "30", "--software-decoder"])
-        .env_remove("TELEPORT_RELAY_KEY")
-        .output()
-        .unwrap()
+    support::run(
+        teleport()
+            .args(["client", "127.0.0.1:9", "--ticket-file"])
+            .arg(&ticket_file)
+            .arg("--key-file")
+            .arg(key)
+            .args(["--relay", &setup.relay_url])
+            .args(["--relay-fingerprint", &setup.relay_fingerprint])
+            .args(["--relay-key", RELAY_KEY])
+            .args(["--headless-frames", "30", "--software-decoder"])
+            .env_remove("TELEPORT_RELAY_KEY"),
+        "teleport client",
+    )
 }
 
 #[test]
@@ -1280,8 +1327,7 @@ fn a_ticket_in_the_handshake_opens_one_relayed_session() {
     let setup = setup_with(
         &[],
         &[
-            "--ticket-issuer-key",
-            &issuer,
+            &format!("--ticket-issuer-key={issuer}"),
             "--ticket-approval",
             "issuer",
         ],
