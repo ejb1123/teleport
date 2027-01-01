@@ -375,7 +375,7 @@ in
           system
           || !cfg.prometheus.enable
           || !lib.any (a: lib.head (lib.splitString "=" a) == "--prometheus") cfg.extraArgs;
-        message = ''services.teleport-desktop.extraArgs must not repeat --prometheus when prometheus.enable is set (the host would get it twice): use prometheus.port.'';
+        message = "services.teleport-desktop.extraArgs must not repeat --prometheus when prometheus.enable is set (the host would get it twice): use prometheus.port.";
       }
       {
         assertion = cfg.users != [ ];
