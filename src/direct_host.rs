@@ -1269,6 +1269,7 @@ mod tests {
     }
 
     /// The first update a client reads from `subscriber`.
+    #[cfg(target_os = "macos")]
     async fn first_update(subscriber: &mut moq_net::track::Subscriber) -> Result<Update> {
         let mut group = subscriber.recv_group().await?.context("no update")?;
         let frame = protocol::read_frame(&mut group, protocol::MAX_CONTROL)
