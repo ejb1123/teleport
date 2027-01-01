@@ -564,6 +564,14 @@ struct Launcher {
     mac: view::mac_host::MacHost,
 }
 impl Launcher {
+    /// The desktop's sign-in, in front.
+    fn open_sign_in(&mut self, address: &str, label: &str) {
+        self.selected = self.profiles.iter().find(|p| p.address == address).cloned();
+        self.page = Page::Auth;
+        self.focus = true;
+        self.raise = true;
+        self.status = format!("Sign in to {label} again.");
+    }
     fn new(profiles: Vec<Profile>) -> Self {
         Self {
             selected: profiles.last().cloned(),
@@ -779,15 +787,7 @@ impl Launcher {
             if end.sign_in {
                 // The session window's Sign in: this desktop's sign-in, in
                 // front.
-                self.selected = self
-                    .profiles
-                    .iter()
-                    .find(|p| p.address == end.address)
-                    .cloned();
-                self.page = Page::Auth;
-                self.focus = true;
-                self.raise = true;
-                self.status = format!("Sign in to {} again.", end.label);
+                self.open_sign_in(&end.address, &end.label);
                 continue;
             }
             let message = if end.success {
@@ -1251,8 +1251,22 @@ impl Drop for Launcher {
         self.sessions.stop_single_use();
     }
 }
+/// Set by a session window whose launcher is gone when its Sign in is
+/// pressed (`client::open_sign_in`): the new launcher opens at that
+/// desktop's sign-in.
+pub const SIGN_IN_ENV: &str = "TELEPORT_SIGN_IN";
+
 pub fn run() -> Result<()> {
-    view::run(Launcher::new(crate::profiles::load()?), "Teleport")
+    let mut launcher = Launcher::new(crate::profiles::load()?);
+    if let Some(address) = std::env::var_os(SIGN_IN_ENV).and_then(|a| a.into_string().ok()) {
+        let label = launcher
+            .profiles
+            .iter()
+            .find(|p| p.address == address)
+            .map_or_else(|| address.clone(), |p| p.label().to_owned());
+        launcher.open_sign_in(&address, &label);
+    }
+    view::run(launcher, "Teleport")
 }
 /// The launcher opened at Settings → Host (`teleport host-manager`).
 #[cfg(target_os = "linux")]

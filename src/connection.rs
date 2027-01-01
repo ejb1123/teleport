@@ -24,6 +24,10 @@ pub enum Failure {
     Refused(Refusal),
     /// This device has no usable sign-in for the desktop.
     NoSignIn,
+    /// The host's address answered with another certificate than the one
+    /// approved for it (reinstalled, or another computer there):
+    /// `crate::direct_dial::IdentityChanged`. Never trusted on its own.
+    IdentityChanged,
     /// The host runs an incompatible Teleport version.
     Version,
     /// The host cannot serve what this session asks for (codec, HDR, SSH
@@ -37,6 +41,7 @@ impl std::fmt::Display for Failure {
             Self::Unreachable => "host unreachable",
             Self::Refused(refusal) => return write!(formatter, "{refusal}"),
             Self::NoSignIn => "no saved sign-in",
+            Self::IdentityChanged => "the host's identity changed",
             Self::Version => "incompatible Teleport version",
             Self::Unsupported => "the host cannot serve this session as requested",
         })
@@ -71,6 +76,9 @@ pub enum Ended {
     },
     /// Something in this client stopped the session (decoder, display).
     Failed,
+    /// The host did not serve the session as asked (it never applied the
+    /// requested display and video settings).
+    Unsupported,
     /// The toolbar's Reconnect.
     Requested,
     /// New stream settings that need a new connection; the status line.
@@ -135,6 +143,9 @@ pub enum State {
     },
     /// The host no longer accepts the saved sign-in.
     SignIn,
+    /// The host's address answered with another identity than the approved
+    /// one: pairing again approves the new one, knowingly.
+    IdentityChanged,
     /// The host turned this device away for now: a guest not approved,
     /// no room, or a reason newer than this client.
     Declined(Refusal),
@@ -198,6 +209,17 @@ pub enum Command {
     Redraw,
 }
 
+/// The host's own words as a sentence: as written, with a full stop added
+/// only if it does not end like one already.
+fn sentence(text: &str) -> String {
+    let text = text.trim_end();
+    if text.ends_with(['.', '!', '?', '…']) {
+        text.to_owned()
+    } else {
+        format!("{text}.")
+    }
+}
+
 /// Retry after the `failures`th failed attempt when no event arrives first.
 ///
 /// Signals cover a network that changes, a computer that wakes and (with a
@@ -219,6 +241,17 @@ pub struct Machine {
     attempt: Option<Stage>,
     /// A signal arrived while an attempt ran: try again at once if it fails.
     pending: bool,
+    /// The same, for a network change (see `network_spent`).
+    pending_network: bool,
+    /// A network change started the running or last attempt, and nothing
+    /// else has started one since: further network changes wait for the
+    /// back-off ([`Machine::fallback_at`]). Route changes come in bursts
+    /// and some keep coming (VPN, container and peer-to-peer Wi-Fi
+    /// interfaces), and an attempt without a network fails at once: each
+    /// change starting one at once would be a stream of attempts. One
+    /// change still skips the back-off, so a network that came back is
+    /// used at once.
+    network_spent: bool,
     /// Failed attempts in a row.
     failures: u32,
     fallback: Option<Instant>,
@@ -237,6 +270,8 @@ impl Machine {
             auto: kind.auto,
             attempt: None,
             pending: false,
+            pending_network: false,
+            network_spent: false,
             failures: 0,
             fallback: None,
             confirming: false,
@@ -284,11 +319,18 @@ impl Machine {
     }
 
     fn attempt(&mut self) -> Command {
+        self.attempt_by(false)
+    }
+
+    /// Start an attempt; `network`: a network change starts it.
+    fn attempt_by(&mut self, network: bool) -> Command {
         if self.attempt.is_some() {
             return Command::Nothing;
         }
         self.attempt = Some(Stage::Reaching);
         self.pending = false;
+        self.pending_network = false;
+        self.network_spent = network;
         self.fallback = None;
         Command::Attempt
     }
@@ -311,6 +353,8 @@ impl Machine {
         self.fallback = None;
         self.confirming = false;
         self.pending = false;
+        self.pending_network = false;
+        self.network_spent = false;
         self.details = false;
         self.detail = None;
     }
@@ -329,6 +373,11 @@ impl Machine {
             Ended::Failed => {
                 self.auto = false;
                 self.state = State::Failed;
+                return Command::Redraw;
+            }
+            Ended::Unsupported => {
+                self.auto = false;
+                self.state = State::Incompatible { version: false };
                 return Command::Redraw;
             }
             Ended::Dropped => Why::Dropped,
@@ -373,6 +422,11 @@ impl Machine {
                 };
                 Command::Redraw
             }
+            Failure::IdentityChanged => {
+                self.auto = false;
+                self.state = State::IdentityChanged;
+                Command::Redraw
+            }
             Failure::Refused(refusal @ (Refusal::NotApproved | Refusal::Full | Refusal::Other)) => {
                 self.auto = false;
                 self.state = State::Declined(refusal);
@@ -388,10 +442,12 @@ impl Machine {
             Failure::Unreachable => {
                 self.failures = self.failures.saturating_add(1);
                 self.state = State::Unreachable;
-                if self.pending && self.auto {
-                    return self.attempt();
+                if self.auto && (self.pending || (self.pending_network && !self.network_spent)) {
+                    let network = !self.pending;
+                    return self.attempt_by(network);
                 }
                 self.pending = false;
+                self.pending_network = false;
                 self.fallback = self.auto.then(|| now + fallback_delay(self.failures));
                 Command::Redraw
             }
@@ -406,13 +462,22 @@ impl Machine {
         if signal == Signal::Fallback && self.fallback.is_none_or(|at| at > now) {
             return Command::Nothing;
         }
+        let network = signal == Signal::NetworkChanged;
         if self.attempt.is_some() {
             // Not cancelled: a burst of route changes must not keep
             // restarting an attempt that may be about to succeed.
-            self.pending = true;
+            if network {
+                self.pending_network = true;
+            } else {
+                self.pending = true;
+            }
             return Command::Nothing;
         }
-        self.attempt()
+        if network && self.network_spent {
+            // The back-off's retry comes at `fallback_at`.
+            return Command::Nothing;
+        }
+        self.attempt_by(network)
     }
 
     /// The Wake-on-LAN started by [`Command::Wake`] finished; `awake` when
@@ -498,18 +563,29 @@ impl Machine {
     pub fn view(&self, context: &Context) -> View {
         let name = context.name.as_str();
         if self.confirming {
+            // The first connection has nothing to resume yet.
+            let (title, body, stop) = if self.state == State::Connecting {
+                (
+                    format!("Stop connecting to {name}?"),
+                    "Teleport is still connecting. Stopping closes this window.",
+                    "Stop",
+                )
+            } else {
+                (
+                    format!("Disconnect from {name}?"),
+                    "Teleport is still trying to reconnect. Disconnecting closes this window.",
+                    "Disconnect",
+                )
+            };
             return View {
                 tone: Tone::Attention,
-                title: format!("Disconnect from {name}?"),
-                body: vec![
-                    "Teleport is still trying to reconnect. Disconnecting closes this window."
-                        .into(),
-                ],
+                title,
+                body: vec![body.into()],
                 tips: Vec::new(),
                 status: None,
                 progress: None,
                 buttons: vec![
-                    Button::primary(Action::Close, "Disconnect"),
+                    Button::primary(Action::Close, stop),
                     Button::new(Action::KeepTrying, "Keep trying"),
                 ],
                 detail: None,
@@ -571,7 +647,7 @@ impl Machine {
             State::HostEnded { reason, text } => {
                 tone = Tone::Ended;
                 let why = match (reason, text) {
-                    (_, Some(text)) => format!("{text}."),
+                    (_, Some(text)) => sentence(text),
                     (EndReason::ByHost, None) => {
                         format!("Someone at {name} disconnected this session.")
                     }
@@ -592,10 +668,7 @@ impl Machine {
                 };
                 (
                     format!("{name} ended the session"),
-                    format!(
-                        "{} Teleport won't reconnect on its own.",
-                        why.replace("..", ".")
-                    ),
+                    format!("{why} Teleport won't reconnect on its own."),
                 )
             }
             State::SignIn => {
@@ -604,6 +677,15 @@ impl Machine {
                     format!("Sign in to {name} again"),
                     format!(
                         "{name} didn't accept the saved sign-in: it was removed, replaced or has expired on the host."
+                    ),
+                )
+            }
+            State::IdentityChanged => {
+                tone = Tone::Attention;
+                (
+                    format!("{name}'s identity changed"),
+                    format!(
+                        "Something answered at {name}'s address, but not with the identity this device approved. If {name} was reinstalled or reset, pair again to approve its new identity. Until then Teleport doesn't connect, to keep this device safe."
                     ),
                 )
             }
@@ -705,6 +787,13 @@ impl Machine {
             }
             State::SignIn => {
                 buttons.push(Button::primary(Action::SignIn, "Sign in…"));
+                if let Some(label) = retry_label {
+                    buttons.push(Button::new(Action::Retry, label));
+                }
+                buttons.push(Button::new(Action::Close, "Close"));
+            }
+            State::IdentityChanged => {
+                buttons.push(Button::primary(Action::SignIn, "Pair again…"));
                 if let Some(label) = retry_label {
                     buttons.push(Button::new(Action::Retry, label));
                 }
@@ -922,15 +1011,52 @@ mod tests {
             Command::Redraw
         );
         assert_eq!(machine.state(), &State::Unreachable);
-        for signal in [
-            Signal::NetworkChanged,
-            Signal::SystemWake,
-            Signal::HostOnline,
-            Signal::FocusGained,
-        ] {
+        for signal in [Signal::SystemWake, Signal::HostOnline, Signal::FocusGained] {
             assert_eq!(machine.signal(signal, now), Command::Attempt, "{signal:?}");
             machine.failed(None, "no answer".into(), now);
         }
+        assert_eq!(
+            machine.signal(Signal::NetworkChanged, now),
+            Command::Attempt
+        );
+    }
+
+    /// Routes that keep changing (a VPN, containers, peer-to-peer Wi-Fi)
+    /// while attempts fail at once: one change skips the back-off, the
+    /// rest wait for it, so the churn yields a bounded number of attempts
+    /// instead of one per change.
+    #[test]
+    fn route_churn_does_not_become_a_stream_of_attempts() {
+        let now = Instant::now();
+        let mut machine = connected(AUTO);
+        machine.ended(Ended::Dropped, None);
+        machine.failed(None, "no route".into(), now);
+        let mut attempts = 0;
+        for _ in 0..100 {
+            if machine.signal(Signal::NetworkChanged, now) == Command::Attempt {
+                attempts += 1;
+                // A change during the failing attempt, as churn does.
+                machine.signal(Signal::NetworkChanged, now);
+                machine.failed(None, "no route".into(), now);
+            }
+        }
+        assert_eq!(attempts, 1);
+        // The back-off's retry still comes, and after it one change again
+        // goes at once.
+        let due = machine.fallback_at().expect("backing off");
+        assert_eq!(machine.signal(Signal::Fallback, due), Command::Attempt);
+        machine.failed(None, "no route".into(), due);
+        assert_eq!(
+            machine.signal(Signal::NetworkChanged, due),
+            Command::Attempt
+        );
+        machine.failed(None, "no route".into(), due);
+        assert_eq!(
+            machine.signal(Signal::NetworkChanged, due),
+            Command::Nothing
+        );
+        // Other signals are not held back by it.
+        assert_eq!(machine.signal(Signal::HostOnline, due), Command::Attempt);
     }
 
     #[test]
@@ -1001,6 +1127,62 @@ mod tests {
         assert_eq!(machine.escape(), Command::Close);
         assert_eq!(machine.act(Action::Retry), Command::Attempt);
         assert_eq!(machine.state(), &State::Reconnecting(Why::Requested));
+    }
+
+    /// The host's words are shown as written: a full stop only where one
+    /// is missing, nothing inside them changed.
+    #[test]
+    fn the_hosts_words_are_kept_as_written() {
+        for (text, shown) in [
+            ("Back at 10", "Back at 10."),
+            ("Updating to v1..2.", "Updating to v1..2."),
+            ("Back soon...", "Back soon..."),
+            ("Maintenance!", "Maintenance!"),
+        ] {
+            let mut machine = connected(AUTO);
+            machine.ended(
+                Ended::ByHost {
+                    reason: EndReason::ByHost,
+                    text: Some(text.into()),
+                },
+                None,
+            );
+            assert_eq!(
+                machine.view(&context()).body[0],
+                format!("{shown} Teleport won't reconnect on its own.")
+            );
+        }
+    }
+
+    /// Esc while the very first connection is being made: there is
+    /// nothing to reconnect yet, and the card does not say so.
+    #[test]
+    fn stopping_the_first_connection_does_not_mention_reconnecting() {
+        let (mut machine, _) = Machine::start(AUTO);
+        assert_eq!(machine.escape(), Command::Redraw);
+        let view = machine.view(&context());
+        assert_eq!(view.title, "Stop connecting to Studio?");
+        assert!(!view.body[0].contains("reconnect"), "{}", view.body[0]);
+        assert_eq!(view.buttons[0].label, "Stop");
+        let mut machine = connected(AUTO);
+        machine.ended(Ended::Dropped, None);
+        machine.escape();
+        assert_eq!(machine.view(&context()).title, "Disconnect from Studio?");
+    }
+
+    /// A host that never applied the requested settings: the card says the
+    /// host can't stream them, not that this device failed.
+    #[test]
+    fn settings_the_host_never_applied_are_the_hosts_not_this_device() {
+        let mut machine = connected(AUTO);
+        assert_eq!(
+            machine.ended(Ended::Unsupported, Some("not applied".into())),
+            Command::Redraw
+        );
+        assert_eq!(machine.state(), &State::Incompatible { version: false });
+        let view = machine.view(&context());
+        assert!(!view.body[0].contains("this device"), "{}", view.body[0]);
+        assert_eq!(view.primary(), Some(Action::Retry));
     }
 
     #[test]

@@ -774,6 +774,7 @@ pub mod client {
             Ended::Dropped => "dropped",
             Ended::ByHost { .. } => "by_host",
             Ended::Failed => "failed",
+            Ended::Unsupported => "unsupported",
             Ended::Requested => "requested",
             Ended::Settings(_) => "settings",
         }

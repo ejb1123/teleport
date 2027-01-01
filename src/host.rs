@@ -1258,16 +1258,21 @@ fn refuse_request(request: crate::p2p::Incoming, refusal: protocol::Refusal) {
                     return;
                 }
             };
-        // The handshake is part of what the linger bounds.
-        let session = tokio::time::timeout(
-            crate::refusal::LINGER,
+        // The handshake and the wait share one linger.
+        let deadline = crate::refusal::deadline();
+        let session = tokio::time::timeout_at(
+            deadline,
             request.ok(&outgoing, moq_net::Origin::random().produce()),
         )
         .await;
         if let Ok(Ok(session)) = session {
-            crate::refusal::linger(published, async move {
-                session.closed().await;
-            })
+            crate::refusal::linger_until(
+                published,
+                async move {
+                    session.closed().await;
+                },
+                deadline,
+            )
             .await;
         }
     });
@@ -1646,6 +1651,38 @@ const REFUSAL_NOTICE_INTERVAL: Duration = Duration::from_secs(5);
 /// A removed session's connection closes this long after its last notice,
 /// so the notice can still reach the client.
 const CLOSE_GRACE: Duration = Duration::from_millis(300);
+
+/// Close a removed session once its client has read the notice that says
+/// why: the client leaves when it reads `SessionEnded`, and that departure
+/// is the signal; [`CLOSE_GRACE`] bounds a client that never does (an older
+/// one, or one already gone). Its `updates` track (and, for a later
+/// session, its own broadcast) stays until the connection closes: dropping
+/// it first could end the track before the notice was delivered, and the
+/// client would read the close as a drop and reconnect against the host's
+/// word.
+async fn close_after_notice(
+    member: Member,
+    updates: moq_net::track::Producer,
+    broadcast: Option<moq_net::broadcast::Producer>,
+) {
+    let (updates, broadcast) =
+        keep_until_left(member.departure(), CLOSE_GRACE, (updates, broadcast)).await;
+    member.close();
+    drop(updates);
+    if let Some(mut broadcast) = broadcast {
+        broadcast.finish();
+    }
+}
+
+/// Hold `keep` until the client has left, or for at most `bound`.
+async fn keep_until_left<K>(
+    departure: impl std::future::Future<Output = String>,
+    bound: Duration,
+    keep: K,
+) -> K {
+    let _ = tokio::time::timeout(bound, departure).await;
+    keep
+}
 /// How often running sessions' roles and permissions are re-read (also at
 /// once on revocation or a permission change).
 const ACCESS_CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -2314,19 +2351,19 @@ impl Members {
         // Its streams stop now; the first session's broadcast (holding the
         // shared tracks) stays with the engine.
         session.tasks.clear();
-        if let Some(mut broadcast) = session.broadcast.take() {
+        let mut finishing = None;
+        if let Some(broadcast) = session.broadcast.take() {
             if session.shared {
-                broadcast.finish();
+                finishing = Some(broadcast);
             } else {
                 self.primary = Some(broadcast);
             }
         }
         let role = session.role.clone();
-        let member = session.member;
-        tokio::spawn(async move {
-            tokio::time::sleep(CLOSE_GRACE).await;
-            member.close();
-        });
+        let Session {
+            member, updates, ..
+        } = session;
+        tokio::spawn(close_after_notice(member, updates, finishing));
         Some(role)
     }
 
@@ -5479,6 +5516,61 @@ mod tests {
         member.connect().await.unwrap();
         let (endpoint, session) = client.await.unwrap().unwrap();
         (member, server, endpoint, session)
+    }
+
+    /// A removed session's `updates` track outlives the notice: the client
+    /// reads `SessionEnded`, leaves, and only then does the track go (its
+    /// departure is the signal; the bound here is never reached).
+    #[tokio::test]
+    async fn a_removed_sessions_notice_is_read_before_its_track_goes() -> Result<()> {
+        let origin = moq_net::Origin::random().produce();
+        let mut broadcast = origin.create_broadcast("desktop", moq_net::broadcast::Route::new())?;
+        let mut updates = broadcast.create_track(
+            "updates",
+            moq_net::track::Info::default().with_ordered(true),
+        )?;
+        broadcast.set_route(moq_net::broadcast::Route::announced())?;
+        let mut track = origin
+            .consume()
+            .announced_broadcast("desktop")
+            .await
+            .context("not announced")?
+            .track("updates")?
+            .subscribe(None)
+            .await?;
+        publish_update(
+            &mut updates,
+            Update::SessionEnded {
+                reason: protocol::EndReason::ByHost,
+                text: Some("Disconnected by the host".into()),
+            },
+        )?;
+        let (left, departure) = tokio::sync::oneshot::channel::<String>();
+        let client = tokio::spawn(async move {
+            let mut pending = Default::default();
+            let mut group = protocol::ordered_group(&mut track, &mut pending, 0).await?;
+            let frame = protocol::read_frame(&mut group, protocol::MAX_CONTROL)
+                .await?
+                .context("empty update")?;
+            let update: Update = serde_json::from_slice(&frame)?;
+            let _ = left.send("left".into());
+            anyhow::Ok(update)
+        });
+        let kept = keep_until_left(
+            async move { departure.await.unwrap_or_default() },
+            Duration::from_secs(24 * 3600),
+            (updates, broadcast),
+        )
+        .await;
+        drop(kept);
+        assert!(matches!(
+            client.await??,
+            Update::SessionEnded {
+                reason: protocol::EndReason::ByHost,
+                ..
+            }
+        ));
+        Ok(())
     }
 
     /// The CI failure: the engine failed while it held a session that had

@@ -22,16 +22,23 @@ copies it for a bug report.
 | *Desktop* ended the session | The host disconnected the session on purpose: someone at the host, the idle limit, the owner left (guests), the host stopped sharing (shut down, or its sharing service stopped or restarted), or this client cannot join a shared stream. The host's own words are shown. Teleport does not reconnect against the host's will. | Reconnect, Close |
 | *Desktop* ended the session (sign in) | The host's Teleport account changed, or this device's access was removed, while connected. | Sign in…, Close |
 | Sign in to *desktop* again | The host said it does not accept the saved sign-in: unknown, removed, replaced, expired or already used. Only a host that says so leads here (see "Hosts" below). | Sign in…, Try again, Close |
+| *Desktop*'s identity changed | The desktop's address answered, but with another certificate than the one this device approved: the host was reinstalled or reset, or another computer answers there. Teleport does not connect to it and does not retry on its own; pairing again approves the new identity knowingly. | Pair again…, Try again, Close |
 | *Desktop* didn't let this device in | The host said no for now: someone at the host declined a guest or did not answer in time, or it has no room for another session. | Try again, Close |
 | This one-time session has ended | A session-only sign-in or ticket is used up; it cannot connect twice. | Sign in again…, Close |
 | SSH agent sharing paused | A session that shared your SSH agent stopped. Teleport never shares the agent with a new connection without asking. | Reconnect and share agent (this is the consent), Reconnect without it, Disconnect |
 | Update Teleport to connect to *desktop* | The host runs another Teleport protocol version. | Try again, Close |
-| *Desktop* can't stream with these settings | The host cannot serve the codec, HDR or SSH agent sharing asked for, or this device cannot decode a shared stream. Details names the setting. | Try again, Close |
+| *Desktop* can't stream with these settings | The host cannot serve the codec, HDR or SSH agent sharing asked for, this device cannot decode a shared stream, or the host did not apply the requested display and video settings within 15 seconds of connecting. Details names the setting. | Try again, Close |
 | The session stopped | Something on this device stopped the session (decoder, display). | Reconnect, Close |
 
-**Sign in…** in a session the launcher started brings the launcher to the
-front on this desktop's sign-in (the client exits with status 3, which the
-launcher reads); otherwise it opens the launcher.
+**Sign in…** (and **Pair again…**) in a session the launcher started brings
+the launcher to the front on this desktop's sign-in (the client exits with
+status 3, which the launcher reads). If that launcher has quit in the
+meantime (its end of the session's output is closed), or the session was not
+started by one, a new launcher opens on the desktop's sign-in instead
+(`TELEPORT_SIGN_IN`).
+
+**Esc** while Teleport tries asks first: *Stop connecting?* on the first
+connection, *Disconnect?* once a session could resume.
 
 Stream settings, the chosen monitor, keyboard capture and the display layout
 carry over to the reconnected session. Nothing is sent to the host while
@@ -45,7 +52,11 @@ Reconnect attempts start on events, not on a clock:
 - the drop itself (at once);
 - a network change: on macOS a routing socket (`PF_ROUTE`) reports new or
   removed addresses, interfaces going up or down and gateway routes; on Linux
-  an rtnetlink socket reports link, address and route changes;
+  an rtnetlink socket reports link and address changes and default or
+  gateway routes in the main table. Interfaces that churn without deciding
+  whether a host can be reached are left out: macOS's peer-to-peer Wi-Fi
+  (`awdl`, `llw`) and Linux's container and VM plumbing (`veth`, `docker`,
+  `br-`, `virbr`, `cni`, `flannel`, `cali`, `lxc`). VPN tunnels count;
 - the computer waking from sleep (macOS `NSWorkspaceDidWakeNotification`,
   Linux logind `PrepareForSleep`);
 - with a relay, the host's signed presence turning online
@@ -55,7 +66,12 @@ Reconnect attempts start on events, not on a clock:
 
 An event during an attempt is remembered, not acted on at once, so a burst
 of route changes cannot keep restarting an attempt; if that attempt fails,
-the next starts immediately.
+the next starts immediately. Network changes skip the back-off below once:
+after an attempt a network change started has failed, further network
+changes wait for the back-off's retry (other events still start one at
+once). Routes that keep changing (a VPN reconnecting, containers starting)
+while attempts fail at once therefore cost at most two attempts per back-off
+step, not one per change.
 
 One timer remains: after a failed attempt, Teleport tries again after 1, 2,
 4, 8 and then every 15 seconds if no event came first. A host that restarts
@@ -106,7 +122,16 @@ would be (the `desktop` track of the `desktop` broadcast), so it works the
 same directly, peer-to-peer and through a relay, and needs no negotiation:
 clients from before it fail to read it as a desktop and fail as they did on
 a bare close. The host keeps a refused connection until the client closes
-it, at most 10 seconds, and at most 16 at once (more are closed bare).
+it, at most 10 seconds in all (the connection's handshake counts), and at
+most 16 at once (more are closed bare).
+
+Through a relay, a hello the host turns away before any session exists (a
+sign-in it does not know, one that needs this device paired again, a
+ticket already used or expired) is answered on `<session>/refused` in place
+of the reply: a `protocol::Refused` signed with the host's pinned key over
+the client's handshake key, so neither the relay nor anyone else on its
+namespace can make a client ask for a sign-in (src/relay.rs). A refusal
+that does not verify is ignored and the attempt goes on.
 
 Only such a refusal leads to **Sign in**. A connection that closes before
 the desktop starts without one (a host from before refusals, a host that

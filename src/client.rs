@@ -489,10 +489,18 @@ async fn connect(options: &Options, progress: &Progress) -> Result<Link> {
             connect_via(options, SessionPath::Relay, None, progress).await?
         }
         crate::relay::Route::Auto => match connect_direct_or_p2p(options, progress).await? {
-            Some(link) => link,
-            None => connect_via(options, SessionPath::Relay, None, progress)
-                .await
-                .context("direct path unavailable and relay failed")?,
+            Fallback::Connected(link) => *link,
+            Fallback::Relay { identity_changed } => {
+                match connect_via(options, SessionPath::Relay, None, progress).await {
+                    Ok(link) => link,
+                    Err(error) => {
+                        return Err(with_identity_changed(
+                            error.context("direct path unavailable and relay failed"),
+                            identity_changed,
+                        ));
+                    }
+                }
+            }
         },
     };
     tracing::info!(
@@ -504,13 +512,38 @@ async fn connect(options: &Options, progress: &Progress) -> Result<Link> {
     Ok(link)
 }
 
+/// How `--route auto` went before the relay.
+enum Fallback {
+    Connected(Box<Link>),
+    /// Both failed at the transport level; the relay may be tried.
+    /// `identity_changed`: the direct address answered with another
+    /// certificate than the approved one ([`crate::direct_dial::IdentityChanged`]).
+    Relay {
+        identity_changed: bool,
+    },
+}
+
+/// An attempt that found nothing to connect to, after the direct address
+/// answered with another identity: that is the reason the card gives
+/// (pair again), not "can't reach". A host that answered and turned the
+/// attempt away keeps its own reason.
+fn with_identity_changed(error: anyhow::Error, identity_changed: bool) -> anyhow::Error {
+    use crate::connection::{Failure, failure};
+    if identity_changed && matches!(failure(&error), None | Some(Failure::Unreachable)) {
+        error.context(Failure::IdentityChanged)
+    } else {
+        error
+    }
+}
+
 /// `--route auto` before the relay: the direct address (for at most
 /// [`DIRECT_ATTEMPT`]) and, at the same time, a peer-to-peer path signalled
-/// through the relay. The first to connect wins. `None` means both failed at
-/// the transport level and the relay may be tried; an error from a host that
-/// answered is returned as is.
-async fn connect_direct_or_p2p(options: &Options, progress: &Progress) -> Result<Option<Link>> {
+/// through the relay. The first to connect wins. [`Fallback::Relay`] means
+/// both failed at the transport level and the relay may be tried; an error
+/// from a host that answered is returned as is.
+async fn connect_direct_or_p2p(options: &Options, progress: &Progress) -> Result<Fallback> {
     let unreachable = |error: &anyhow::Error| error.downcast_ref::<DirectUnreachable>().is_some();
+    let mut identity_changed = false;
     let direct = connect_via(options, SessionPath::Direct, Some(DIRECT_ATTEMPT), progress);
     let p2p = connect_via(options, SessionPath::P2p(None), None, progress);
     tokio::pin!(direct, p2p);
@@ -520,18 +553,20 @@ async fn connect_direct_or_p2p(options: &Options, progress: &Progress) -> Result
             result = &mut direct, if !direct_done => {
                 direct_done = true;
                 match result {
-                    Ok(link) => return Ok(Some(link)),
-                    Err(error) if unreachable(&error) => tracing::info!(
-                        error = format!("{error:#}"),
-                        "direct path unavailable"
-                    ),
+                    Ok(link) => return Ok(Fallback::Connected(Box::new(link))),
+                    Err(error) if unreachable(&error) => {
+                        identity_changed |= error
+                            .downcast_ref::<crate::direct_dial::IdentityChanged>()
+                            .is_some();
+                        tracing::info!(error = format!("{error:#}"), "direct path unavailable");
+                    }
                     Err(error) => return Err(error),
                 }
             }
             result = &mut p2p, if !p2p_done => {
                 p2p_done = true;
                 match result {
-                    Ok(link) => return Ok(Some(link)),
+                    Ok(link) => return Ok(Fallback::Connected(Box::new(link))),
                     Err(error) if error.downcast_ref::<crate::p2p::Unavailable>().is_some() => tracing::info!(
                         error = format!("{error:#}"),
                         "peer-to-peer path unavailable"
@@ -542,7 +577,7 @@ async fn connect_direct_or_p2p(options: &Options, progress: &Progress) -> Result
         }
     }
     tracing::info!("direct path unavailable; trying the relay");
-    Ok(None)
+    Ok(Fallback::Relay { identity_changed })
 }
 
 /// How far a connection attempt got (`crate::connection::Stage`), for the
@@ -705,6 +740,13 @@ async fn connect_via(
                 Err(error) if direct_timeout.is_some() => {
                     return Err(error.context(DirectUnreachable));
                 }
+                Err(error)
+                    if error
+                        .downcast_ref::<crate::direct_dial::IdentityChanged>()
+                        .is_some() =>
+                {
+                    return Err(error.context(Failure::IdentityChanged));
+                }
                 Err(error) => {
                     return Err(error.context(Failure::Unreachable).context(
                         "QUIC connection failed; check address, saved sign-in and UDP firewall",
@@ -715,15 +757,28 @@ async fn connect_via(
     };
     // Something answered for this desktop; it now checks the sign-in.
     progress.report(Stage::SigningIn);
-    let (remote, desktop) = desktop_metadata(&incoming, session.closed())
-        .await
-        .map_err(|error| {
-            if options.forward_ssh_agent && crate::connection::failure(&error).is_none() {
-                error.context("SSH forwarding requires a current host with --allow-ssh-agent")
-            } else {
-                error
-            }
-        })?;
+    // A relayed host may still turn the session away after the handshake
+    // (a ticket already used): it says so beside the session.
+    let relay_refused = async {
+        match &relay {
+            Some(relay) => crate::relay::refused(&relay.refusal).await,
+            None => std::future::pending().await,
+        }
+    };
+    let metadata = desktop_metadata(&incoming, session.closed());
+    let metadata = async {
+        tokio::select! {
+            result = metadata => result,
+            refused = relay_refused => Err(crate::refusal::error(&refused)),
+        }
+    };
+    let (remote, desktop) = metadata.await.map_err(|error| {
+        if options.forward_ssh_agent && crate::connection::failure(&error).is_none() {
+            error.context("SSH forwarding requires a current host with --allow-ssh-agent")
+        } else {
+            error
+        }
+    })?;
     progress.report(Stage::Starting);
     if desktop.version != protocol::VERSION {
         return Err(anyhow::anyhow!(
@@ -1284,13 +1339,17 @@ fn stopped_by(
 }
 
 /// How a session that failed stopped: a lost connection (marked
-/// [`crate::connection::Lost`]) is a drop and may reconnect; anything else
-/// failed in this client.
+/// [`crate::connection::Lost`]) is a drop and may reconnect; a host that
+/// did not serve it as asked (marked `Failure::Unsupported`) is the host's;
+/// anything else failed in this client.
 fn session_error(error: &anyhow::Error) -> crate::connection::Ended {
+    use crate::connection::{Ended, Failure, failure};
     if error.downcast_ref::<crate::connection::Lost>().is_some() {
-        crate::connection::Ended::Dropped
+        Ended::Dropped
+    } else if failure(error) == Some(Failure::Unsupported) {
+        Ended::Unsupported
     } else {
-        crate::connection::Ended::Failed
+        Ended::Failed
     }
 }
 
@@ -1343,11 +1402,7 @@ async fn desktop_metadata<E: std::fmt::Display>(
         error = &mut closed => return Err(dropped(error, "before desktop negotiation")),
     };
     if let Some(refused) = protocol::Refused::parse(&metadata) {
-        let reason = match &refused.text {
-            Some(text) => format!("{}: {text}", refused.refused),
-            None => refused.refused.to_string(),
-        };
-        return Err(anyhow::anyhow!(reason).context(Failure::Refused(refused.refused)));
+        return Err(crate::refusal::error(&refused));
     }
     Ok((remote, serde_json::from_slice(&metadata)?))
 }
@@ -1357,18 +1412,45 @@ async fn desktop_metadata<E: std::fmt::Display>(
 pub const SIGN_IN_EXIT: i32 = 3;
 
 /// The card's Sign in: the launcher that started this session opens its
-/// sign-in for the desktop; otherwise Teleport's launcher opens.
+/// sign-in for the desktop (it reads this window's exit status); if that
+/// launcher has quit, or there was none, a new launcher opens at the
+/// desktop's sign-in ([`crate::launcher::SIGN_IN_ENV`]).
 fn open_sign_in(options: &Options) -> Result<()> {
     if std::env::var_os("TELEPORT_LAUNCHER_SESSION").is_some() {
-        println!("sign-in requested for {}", options.address);
-        std::process::exit(SIGN_IN_EXIT);
+        match tell_launcher(&mut std::io::stdout().lock(), &options.address) {
+            Ok(()) => std::process::exit(SIGN_IN_EXIT),
+            // Its end of this window's output is closed: nobody would
+            // read the exit status, and the window would just vanish.
+            Err(error) => {
+                tracing::info!(%error, "the launcher is gone; opening Teleport to sign in")
+            }
+        }
     }
-    std::process::Command::new(crate::self_exe()?)
-        .arg("launcher")
-        .stdin(std::process::Stdio::null())
+    launcher_at_sign_in(crate::self_exe()?, &options.address)
         .spawn()
         .context("could not open Teleport to sign in")?;
     Ok(())
+}
+
+/// Tell the launcher that started this window (its pipe on our stdout)
+/// that a sign-in is wanted: fails once that launcher has quit (the pipe's
+/// reader is gone, so the write fails with a broken pipe).
+fn tell_launcher(launcher: &mut impl std::io::Write, address: &str) -> std::io::Result<()> {
+    writeln!(launcher, "sign-in requested for {address}")?;
+    launcher.flush()
+}
+
+/// `teleport launcher`, opening at `address`'s sign-in.
+fn launcher_at_sign_in(exe: std::path::PathBuf, address: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(exe);
+    command
+        .arg("launcher")
+        .env(crate::launcher::SIGN_IN_ENV, address)
+        // Not a session of the new launcher's: it must not look like one.
+        .env_remove("TELEPORT_LAUNCHER_SESSION")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null());
+    command
 }
 
 /// How the time between sessions ended.
@@ -3630,16 +3712,33 @@ fn run_session(
             notice = "Microphone stopped; reconnect to retry".into();
             microphone = None;
         }
-        if let Err(error) = check_network(&mut network, runtime) {
-            // The window stays: the caller shows the connection card over
-            // the last frame.
-            stopped = Some(error);
-            break 'running;
+        // The window stays either way: the caller shows the connection card
+        // over the last frame.
+        match network_end(&mut network, &mut updates, runtime) {
+            None => (),
+            Some(NetworkEnd::ByHost(reason, text)) => {
+                tracing::info!(
+                    ?reason,
+                    text = text.as_deref().unwrap_or_default(),
+                    "the host ended this session"
+                );
+                host_ended = Some((reason, text));
+                break 'running;
+            }
+            Some(NetworkEnd::Lost(error)) => {
+                stopped = Some(error);
+                break 'running;
+            }
         }
-        ensure!(
-            !awaiting_initial || initial_settings_started.elapsed() < Duration::from_secs(15),
-            "host did not apply the requested display/video settings within 15 seconds"
-        );
+        // A failure bound, not a wait: the host acknowledges the settings
+        // with `Update::Desktop`; one that never does is the host's doing
+        // (the card says it can't stream them), not this device's.
+        if awaiting_initial && initial_settings_started.elapsed() >= Duration::from_secs(15) {
+            return Err(anyhow::anyhow!(
+                "host did not apply the requested display/video settings within 15 seconds"
+            )
+            .context(crate::connection::Failure::Unsupported));
+        }
         if last_display_poll.elapsed() >= DISPLAY_POLL {
             last_display_poll = Instant::now();
             local_display = stream_settings::LocalDisplay::of_window(canvas);
@@ -6784,6 +6883,35 @@ fn check_network(network: &mut Network, runtime: &Runtime) -> Result<()> {
     Ok(())
 }
 
+/// How a session's network task ended, once it has.
+#[derive(Debug)]
+enum NetworkEnd {
+    /// It received `Update::SessionEnded` before the connection went.
+    ByHost(protocol::EndReason, Option<String>),
+    /// Without a word from the host: a drop ([`check_network`]).
+    Lost(anyhow::Error),
+}
+
+/// [`check_network`] for the session loop, which checks the network before
+/// it reads the update queue: a host that ends a session publishes
+/// `SessionEnded` and then closes, so the network task may already have
+/// ended with the host's word still queued. Every update the task received
+/// is in the queue once it has ended (it sends before it reads on), so the
+/// queue is read to the end here and a `SessionEnded` in it decides.
+fn network_end(
+    network: &mut Network,
+    updates: &mut mpsc::Receiver<Update>,
+    runtime: &Runtime,
+) -> Option<NetworkEnd> {
+    let error = check_network(network, runtime).err()?;
+    while let Ok(update) = updates.try_recv() {
+        if let Update::SessionEnded { reason, text } = update {
+            return Some(NetworkEnd::ByHost(reason, text));
+        }
+    }
+    Some(NetworkEnd::Lost(error))
+}
+
 /// Zero-copy presenter bound to the session window's GL context: CUDA→GL on
 /// an NVIDIA context, or VA-API dma-buf→EGLImage on an EGL context (Wayland,
 /// or X11 with `TELEPORT_X11_EGL=1`), with the VA-API decoder opened on that
@@ -8087,5 +8215,153 @@ mod tests {
             assert!(!view.title.is_empty() && !view.buttons.is_empty());
         }
         Ok(())
+    }
+
+    /// A host that ends this session on purpose: `SessionEnded`, then the
+    /// connection goes. The session loop (`run_session`) checks the network
+    /// before it reads its update queue, so the task has ended with the
+    /// host's word still queued; that word decides, as in the loop.
+    #[test]
+    fn a_session_ended_then_closed_is_the_hosts_end_not_a_drop() -> Result<()> {
+        use crate::connection::{Command, Ended, Kind, Machine};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let _runtime = runtime.enter();
+        let origin = moq_net::Origin::random().produce();
+        let mut broadcast = origin.create_broadcast("desktop", moq_net::broadcast::Route::new())?;
+        let mut updates = broadcast.create_track(
+            "updates",
+            moq_net::track::Info::default().with_ordered(true),
+        )?;
+        broadcast.set_route(moq_net::broadcast::Route::announced())?;
+        let track = runtime.block_on(async {
+            origin
+                .consume()
+                .announced_broadcast("desktop")
+                .await
+                .context("not announced")?
+                .track("updates")?
+                .subscribe(None)
+                .await
+                .map_err(anyhow::Error::from)
+        })?;
+        let (sender, mut received) = mpsc::channel(4);
+        let (stopped, stop) = tokio::sync::oneshot::channel();
+        let mut network = Network(runtime.spawn(async move {
+            let result = receive_updates(track, sender, PongArrivals(Default::default())).await;
+            let _ = stopped.send(());
+            result
+        }));
+        for update in [
+            Update::Notice {
+                text: "Someone at the host disconnected you".into(),
+            },
+            Update::SessionEnded {
+                reason: protocol::EndReason::ByHost,
+                text: Some("Someone at the host disconnected you".into()),
+            },
+        ] {
+            let mut group = updates.append_group()?;
+            group.write_frame(moq_net::Timestamp::now(), serde_json::to_vec(&update)?)?;
+            group.finish()?;
+        }
+        // The host keeps the track until the client has left (host.rs
+        // `close_after_notice`): its last word is delivered, then the
+        // connection goes.
+        updates.finish()?;
+        drop((updates, broadcast, origin));
+        runtime.block_on(stop)?;
+        // Nothing read from the queue yet: the loop's order.
+        let Some(NetworkEnd::ByHost(reason, text)) =
+            network_end(&mut network, &mut received, &runtime)
+        else {
+            panic!("the host's SessionEnded must decide");
+        };
+        assert_eq!(reason, protocol::EndReason::ByHost);
+        let ended = stopped_by(Some((reason, text)));
+        assert!(matches!(ended, Ended::ByHost { .. }), "{ended:?}");
+        let (mut machine, _) = Machine::start(Kind {
+            auto: true,
+            single_use: false,
+            agent: false,
+        });
+        machine.connected();
+        assert_ne!(machine.ended(ended, None), Command::Attempt);
+        Ok(())
+    }
+
+    /// The same close without `SessionEnded` stays a drop.
+    #[test]
+    fn a_network_end_without_the_hosts_word_is_lost() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (stopped, stop) = tokio::sync::oneshot::channel();
+        // A current-thread runtime: the task has finished by the time its
+        // signal is read.
+        let mut network = Network(runtime.spawn(async move {
+            let _ = stopped.send(());
+            Err(anyhow::anyhow!("connection lost"))
+        }));
+        let (sender, mut received) = mpsc::channel(4);
+        sender.try_send(Update::Notice {
+            text: "hello".into(),
+        })?;
+        drop(sender);
+        runtime.block_on(stop)?;
+        let Some(NetworkEnd::Lost(error)) = network_end(&mut network, &mut received, &runtime)
+        else {
+            panic!("a close without the host's word is a drop");
+        };
+        assert_eq!(session_error(&error), crate::connection::Ended::Dropped);
+        Ok(())
+    }
+
+    /// Sign in… with the launcher still there: it reads the request (and
+    /// the exit status). Once it has quit, the write fails, so the window
+    /// opens a launcher at this desktop's sign-in instead of vanishing.
+    #[test]
+    fn sign_in_reaches_a_launcher_or_opens_one() -> Result<()> {
+        use std::io::Read;
+        let (mut reader, mut writer) = std::io::pipe()?;
+        tell_launcher(&mut writer, "studio:4443")?;
+        drop(writer);
+        let mut told = String::new();
+        reader.read_to_string(&mut told)?;
+        assert_eq!(told, "sign-in requested for studio:4443\n");
+
+        let (reader, mut writer) = std::io::pipe()?;
+        drop(reader);
+        let error = tell_launcher(&mut writer, "studio:4443")
+            .err()
+            .context("a launcher that quit cannot be told")?;
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+
+        let command = launcher_at_sign_in("teleport".into(), "studio:4443");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [std::ffi::OsStr::new("launcher")]
+        );
+        let envs: Vec<_> = command.get_envs().collect();
+        assert!(envs.contains(&(
+            std::ffi::OsStr::new(crate::launcher::SIGN_IN_ENV),
+            Some(std::ffi::OsStr::new("studio:4443"))
+        )));
+        assert!(envs.contains(&(std::ffi::OsStr::new("TELEPORT_LAUNCHER_SESSION"), None)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_host_that_never_applied_the_settings_is_not_this_devices_failure() {
+        use crate::connection::{Ended, Failure, Lost};
+        let unapplied = anyhow::anyhow!("host did not apply the requested settings")
+            .context(Failure::Unsupported);
+        assert_eq!(session_error(&unapplied), Ended::Unsupported);
+        assert_eq!(session_error(&anyhow::anyhow!("decoder")), Ended::Failed);
+        assert_eq!(
+            session_error(&anyhow::anyhow!("gone").context(Lost)),
+            Ended::Dropped
+        );
     }
 }
