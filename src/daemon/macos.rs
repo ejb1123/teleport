@@ -520,6 +520,7 @@ pub fn released(
     identity: &Path,
     _missing: Option<super::Missing>,
     _arguments: &[String],
+    _environment: &[(String, String)],
 ) -> Option<tokio::task::JoinHandle<()>> {
     if !crate::portable_identity::database_busy(identity) {
         return None;
@@ -530,6 +531,23 @@ pub fn released(
             tracing::warn!("cannot wait for the account database: {error:#}");
         }
     }))
+}
+
+/// The desktop session's environment: on macOS the agent's own, which
+/// launchd gives it with the session, and never changes.
+pub struct SessionEnvironment;
+impl SessionEnvironment {
+    pub async fn new() -> Self {
+        Self
+    }
+    /// Nothing over the agent's own.
+    pub async fn current(&mut self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    /// Never returns.
+    pub async fn changed(&mut self, _since: &[(String, String)]) {
+        std::future::pending().await
+    }
 }
 
 /// The agent's wake-up for `needs_setup`: the identity directory changed.
@@ -666,8 +684,91 @@ fn require_root(dry_run: bool) -> Result<()> {
     Ok(())
 }
 
+/// Where a program may be installed from: somewhere that is still there
+/// after a restart. Not a disk image (`/Volumes/…`), not a copy macOS runs
+/// from a random folder (App Translocation: a downloaded app opened where
+/// it lies), not a temporary folder, not a home folder (the daemon's own
+/// account cannot read it). `None`: fine; otherwise what to tell the user.
+pub fn unstable_location(executable: &str) -> Option<&'static str> {
+    if executable.contains("/AppTranslocation/") {
+        Some(
+            "macOS runs this copy of Teleport from a temporary place, because it was opened where it was downloaded.",
+        )
+    } else if executable.starts_with("/Volumes/") {
+        Some("This copy of Teleport runs from a disk image or another disk, which goes away.")
+    } else if [
+        "/private/var/folders/",
+        "/var/folders/",
+        "/tmp/",
+        "/private/tmp/",
+    ]
+    .iter()
+    .any(|prefix| executable.starts_with(prefix))
+    {
+        Some("This copy of Teleport runs from a temporary folder.")
+    } else if executable.starts_with("/Users/") {
+        Some(
+            "This copy of Teleport is inside a home folder, where the sharing service cannot run it.",
+        )
+    } else {
+        None
+    }
+}
+
+/// Whether the app may install the service from `executable`: Teleport.app
+/// in /Applications (where Homebrew's cask puts it too).
+pub fn installable_app(executable: &str) -> bool {
+    executable.starts_with("/Applications/")
+        && executable.contains(".app/Contents/MacOS/")
+        && unstable_location(executable).is_none()
+}
+
+/// Installs and uninstalls, one at a time: the Homebrew cask's and the
+/// app's may run together (an upgrade in Terminal while the app offers
+/// Update). Held until the process exits.
+const INSTALL_LOCK: &str = "/Library/Application Support/Teleport/install.lock";
+
+/// Take the install lock, waiting while another installer holds it (its
+/// release, at its exit, is the signal). Whether it had to wait.
+fn install_lock() -> Result<(std::fs::File, bool)> {
+    std::fs::create_dir_all(BASE).with_context(|| format!("create {BASE}"))?;
+    lock_file(Path::new(INSTALL_LOCK))
+}
+
+/// [`install_lock`] on `path`.
+fn lock_file(path: &Path) -> Result<(std::fs::File, bool)> {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    // A descriptor this function owns.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok((file, false));
+    }
+    println!("Another Teleport installer is running; waiting for it to finish…");
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok((file, true));
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EINTR) {
+            return Err(error).context("wait for the other installer");
+        }
+    }
+}
+
 fn install(user: Option<String>, dry_run: bool) -> Result<()> {
     require_root(dry_run)?;
+    // Held to the end: another installer waits, then finds this one's work.
+    let (_lock, waited) = if dry_run {
+        (None, false)
+    } else {
+        let (lock, waited) = install_lock()?;
+        (Some(lock), waited)
+    };
     let steps = Steps { dry_run };
     let user = user
         .or_else(|| std::env::var("SUDO_USER").ok())
@@ -685,10 +786,11 @@ fn install(user: Option<String>, dry_run: bool) -> Result<()> {
         .to_str()
         .context("the program's path is not UTF-8")?;
     // The daemon runs as its own account and macOS keeps other accounts and
-    // system services out of home folders: a copy there cannot work.
-    if executable.starts_with("/Users/") {
+    // system services out of home folders; a disk image or a translocated
+    // copy goes away: the jobs would name a program that is not there.
+    if let Some(why) = unstable_location(executable) {
         let message = format!(
-            "{executable} is inside a home folder, where the service cannot run it. Install Teleport.app in /Applications and run its teleport (Homebrew: teleport-desktop)."
+            "{why} Move Teleport.app to /Applications, open it from there, and install again ({executable})."
         );
         ensure!(dry_run, "{message}");
         println!("# WARNING: {message}");
@@ -754,12 +856,27 @@ fn install(user: Option<String>, dry_run: bool) -> Result<()> {
         steps.write(AGENT_PLIST, &agent_job)?;
     }
     let session = format!("gui/{uid}");
-    steps.load("system", DAEMON_LABEL, DAEMON_PLIST, daemon_same)?;
+    // After waiting for another installer: what it left is current when
+    // it wrote these very jobs and they run. Nothing to restart then.
+    let current = |domain: &str, label: &str, same: bool| {
+        waited
+            && same
+            && output("launchctl", &["print", &format!("{domain}/{label}")])
+                .ok()
+                .and_then(|text| job_pid(&text))
+                .is_some()
+    };
+    if current("system", DAEMON_LABEL, daemon_same) {
+        println!("The sharing service was just installed by the other installer.");
+    } else {
+        steps.load("system", DAEMON_LABEL, DAEMON_PLIST, daemon_same)?;
+    }
     // Without a desktop session (not logged in) the agent starts at login.
     let agent = (dry_run || succeeds("launchctl", &["print", &session]))
-        && steps
-            .load(&session, AGENT_LABEL, AGENT_PLIST, agent_same)
-            .is_ok();
+        && (current(&session, AGENT_LABEL, agent_same)
+            || steps
+                .load(&session, AGENT_LABEL, AGENT_PLIST, agent_same)
+                .is_ok());
     if dry_run {
         return Ok(());
     }
@@ -835,16 +952,93 @@ fn install_script(executable: &str, user: &str) -> Vec<String> {
 
 /// Install the service from the app: `teleport daemon install --user ME`
 /// as root, after macOS's administrator dialog. Blocks until it is done.
+/// Why the app's install did not happen, in plain words.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InstallError {
+    /// This copy is not in /Applications: move it there first.
+    MoveToApplications { executable: String },
+    /// Cancel in macOS's dialog.
+    Cancelled,
+    /// The password was not accepted.
+    Denied,
+    /// This account may not give an administrator's password here.
+    NotAdministrator,
+    /// The installer itself failed: what it said, and the raw text.
+    Failed { summary: String, detail: String },
+}
+
+impl std::fmt::Display for InstallError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MoveToApplications { .. } => formatter.write_str(
+                "Move Teleport to Applications first: this copy runs from a place that goes away, so the sharing service cannot use it.",
+            ),
+            Self::Cancelled => formatter.write_str("Cancelled. Nothing was changed."),
+            Self::Denied => formatter
+                .write_str("macOS did not accept the password. Nothing was changed; try again."),
+            Self::NotAdministrator => formatter.write_str(
+                "Installing needs an administrator of this Mac. Ask one to enter their name and password in the dialog.",
+            ),
+            Self::Failed { summary, .. } => write!(formatter, "The install failed: {summary}"),
+        }
+    }
+}
+impl std::error::Error for InstallError {}
+
+/// osascript's error as plain words: its code (`(-128)` at the end) says
+/// whether the dialog was cancelled or refused; otherwise the installer's
+/// own message, without osascript's `0:123: execution error:` around it.
+pub fn install_error(stderr: &str) -> InstallError {
+    let text = stderr.trim();
+    let code = text
+        .rsplit_once('(')
+        .and_then(|(_, code)| code.strip_suffix(')'))
+        .and_then(|code| code.parse::<i32>().ok());
+    match code {
+        Some(-128) | Some(CANCELED) => InstallError::Cancelled,
+        Some(DENIED) => InstallError::Denied,
+        Some(INTERACTION_NOT_ALLOWED) => InstallError::NotAdministrator,
+        _ => {
+            let mut summary = text;
+            if let Some((_, rest)) = summary.split_once("execution error:") {
+                summary = rest.trim();
+            }
+            if let Some((message, code)) = summary.rsplit_once(" (")
+                && code
+                    .strip_suffix(')')
+                    .is_some_and(|c| c.parse::<i32>().is_ok())
+            {
+                summary = message.trim();
+            }
+            // The installer's last line says why ("Error: …").
+            let summary = summary
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .unwrap_or("no reason given")
+                .trim_start_matches("Error: ")
+                .to_owned();
+            InstallError::Failed {
+                summary,
+                detail: text.to_owned(),
+            }
+        }
+    }
+}
+
+/// Install the service from the app: `teleport daemon install --user ME`
+/// as root, after macOS's administrator dialog. Blocks until it is done.
+/// Errors are [`InstallError`]s.
 pub fn install_from_app() -> Result<String> {
     let executable = std::fs::canonicalize(crate::self_exe()?)?;
     let executable = executable
         .to_str()
         .context("the program's path is not UTF-8")?
         .to_owned();
-    ensure!(
-        !executable.starts_with("/Users/"),
-        "Teleport runs from {executable}, inside a home folder, where the service cannot run it. Move Teleport.app to /Applications and open it from there."
-    );
+    if !installable_app(&executable) {
+        return Err(InstallError::MoveToApplications { executable }.into());
+    }
     let user = super::username(unsafe { libc::getuid() }).context("who is this?")?;
     let output = Command::new("/usr/bin/osascript")
         .args(install_script(&executable, &user))
@@ -853,14 +1047,34 @@ pub fn install_from_app() -> Result<String> {
     if output.status.success() {
         return Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned());
     }
-    let error = String::from_utf8_lossy(&output.stderr);
-    // -128: the user clicked Cancel.
-    ensure!(!error.contains("-128"), "Cancelled. Nothing was installed.");
-    bail!("The install failed: {}", error.trim())
+    Err(install_error(&String::from_utf8_lossy(&output.stderr)).into())
+}
+
+/// Whether this user's agent job is loaded in their desktop session, and
+/// running (`None`: launchd cannot be asked). The launcher runs in that
+/// session, so no agent there means it was removed (an upgrade's
+/// `uninstall launchctl:`) or stopped.
+pub fn agent_job() -> Option<(bool, bool)> {
+    let uid = unsafe { libc::getuid() };
+    let target = format!("gui/{uid}/{AGENT_LABEL}");
+    let output = Command::new("launchctl")
+        .args(["print", &target])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return Some((false, false));
+    }
+    let running = job_pid(&String::from_utf8_lossy(&output.stdout)).is_some();
+    Some((true, running))
 }
 
 fn uninstall(dry_run: bool) -> Result<()> {
     require_root(dry_run)?;
+    let _lock = if dry_run {
+        None
+    } else {
+        Some(install_lock()?.0)
+    };
     let steps = Steps { dry_run };
     // Every logged-in desktop's agent, then the daemon.
     for uid in output("ps", &["-axo", "uid=,comm="])
@@ -957,6 +1171,82 @@ mod tests {
         assert!(script[3].contains("quoted form of item 1 of argv"));
         assert!(script[3].contains("quoted form of item 2 of argv"));
         assert!(script[3].ends_with("with administrator privileges"));
+    }
+
+    #[test]
+    fn only_a_copy_that_stays_is_installed() {
+        let app = "/Applications/Teleport.app/Contents/MacOS/teleport";
+        assert!(installable_app(app) && unstable_location(app).is_none());
+        for volatile in [
+            "/Volumes/Teleport/Teleport.app/Contents/MacOS/teleport",
+            "/private/var/folders/xy/T/AppTranslocation/1234/d/Teleport.app/Contents/MacOS/teleport",
+            "/Users/ej/Downloads/Teleport.app/Contents/MacOS/teleport",
+            "/private/tmp/Teleport.app/Contents/MacOS/teleport",
+        ] {
+            assert!(unstable_location(volatile).is_some(), "{volatile}");
+            assert!(!installable_app(volatile), "{volatile}");
+        }
+        // The command line may install from elsewhere (a Nix profile); the
+        // app only from /Applications.
+        let nix = "/nix/store/abc-teleport/bin/teleport";
+        assert!(unstable_location(nix).is_none() && !installable_app(nix));
+    }
+
+    #[test]
+    fn osascript_errors_read_as_plain_words() {
+        assert_eq!(
+            install_error("0:301: execution error: User canceled. (-128)\n"),
+            InstallError::Cancelled
+        );
+        assert_eq!(
+            install_error(
+                "0:301: execution error: The administrator user name or password was incorrect. (-60005)"
+            ),
+            InstallError::Denied
+        );
+        assert_eq!(install_error("x (-60006)"), InstallError::Cancelled);
+        assert_eq!(install_error("x (-60007)"), InstallError::NotAdministrator);
+        let failed = install_error(
+            "0:301: execution error: Error: this changes the system: run it with sudo (1)",
+        );
+        let InstallError::Failed { summary, detail } = &failed else {
+            panic!("{failed:?}");
+        };
+        assert_eq!(summary, "this changes the system: run it with sudo");
+        assert!(detail.contains("0:301"));
+        assert!(!failed.to_string().contains("execution error"));
+        assert!(
+            InstallError::MoveToApplications {
+                executable: "/Volumes/T/Teleport.app/Contents/MacOS/teleport".into()
+            }
+            .to_string()
+            .starts_with("Move Teleport to Applications first")
+        );
+    }
+
+    /// A second installer waits for the first one's lock to be released,
+    /// not for a while: the release is what wakes it.
+    #[test]
+    fn a_second_installer_waits_for_the_first() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("install.lock");
+        let (first, waited) = lock_file(&path).unwrap();
+        assert!(!waited);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let second = path.clone();
+        let waiter = std::thread::spawn(move || {
+            let (lock, waited) = lock_file(&second).unwrap();
+            sender.send(waited).unwrap();
+            drop(lock);
+        });
+        // Whether or not the second has reached the lock yet, it cannot
+        // have it while the first holds it.
+        assert!(receiver.try_recv().is_err());
+        drop(first);
+        // The release let it through (whether it had started waiting yet
+        // depends on the scheduler, so `waited` is not checked).
+        receiver.recv().unwrap();
+        waiter.join().unwrap();
     }
 
     #[test]

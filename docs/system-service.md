@@ -197,14 +197,89 @@ Sharing** has **Update sharing service**. macOS asks for the password; the
 app follows the service as it comes back and says when it runs the new
 version, or shows the installer's error.
 
-The app asks for this when:
+The app asks for this when (the banner's words say which):
 
-- the service's launchd jobs exist but the daemon is not running (an
-  upgrade unloaded it and nothing loaded it again),
-- the jobs run another copy of Teleport than the app you opened (a
-  Teleport.app elsewhere), or
 - the daemon is another version than the app (0.12 daemons do not report
-  one, so they count as older).
+  one, so they count as older): "Teleport was updated — update the
+  sharing service", **Update**;
+- the jobs run another copy of Teleport than the app you opened (a
+  Teleport.app elsewhere): **Update** switches them to this one;
+- the service's launchd jobs exist but the daemon is not running (an
+  upgrade unloaded it and nothing loaded it again), or one job is missing:
+  "Sharing is off — …", **Reinstall**.
+
+The banner stays while the install runs ("Installing the sharing
+service…"), then shows how it went: done, "Cancelled. Nothing was
+changed.", a password macOS did not accept, or the installer's own reason
+(hover for the raw text), with **Try again**. ✕ puts the result away.
+
+#### When an upgrade removed the service
+
+The cask's `uninstall launchctl:` runs on every upgrade and deletes both
+launchd jobs; when the postflight that installs them again fails (no
+password in an unattended `brew upgrade`), the service is gone. If this Mac
+already has a Teleport account (sharing was set up), the home screen then
+says **Sharing is off — reinstall the sharing service** with
+**Reinstall**, and Settings → This Mac says the same. The same banner
+shows when the daemon runs but your session's agent job is gone or not
+running (launchd is asked: `launchctl print gui/UID/dev.teleport.agent`).
+
+#### Only from Applications
+
+The app installs and updates the service only from a Teleport.app in
+`/Applications` (where the cask puts it). A copy opened from the disk
+image (`/Volumes/…`), one macOS runs from a temporary folder because it
+was opened where it was downloaded (App Translocation,
+`/private/var/folders/…/AppTranslocation/…`), or one in a home folder
+would leave jobs naming a program that goes away: the app says **Move
+Teleport to Applications first** with **Show in Finder**, and offers no
+Update from such a copy. `sudo teleport daemon install` refuses the same
+places (a Nix profile or other fixed path is fine from the command line).
+
+Two installers at once (the cask's postflight and the app's Update) take
+turns: each holds `/Library/Application Support/Teleport/install.lock`
+for its whole run. One that had to wait, and finds the jobs it would
+write already there and running, restarts nothing and reports success.
+
+#### When sharing cannot start
+
+The host tells the agent why it stopped, and the app says it in plain
+words with the fix; the raw error is under **Details**. `host-admin
+service status` shows it as `host_error`.
+
+| Cause | The app offers |
+| --- | --- |
+| The listen port is used by another program | **Use port N+1** (the same address, the next port) |
+| The account file (`access.json`) is damaged or unreadable | **Repair account**: the file is kept as `access.json.damaged`, then create the account again (devices sign in again) |
+| Another host started in Terminal holds the account | Nothing to click: sharing starts when it quits |
+| The host quit again and again right after starting (5 times in a row, each within 30 s of its start) | **Try again**; it is also started again by a settings change |
+| Anything else | **Try again**, with the details |
+
+**Try again** (and **Restart sharing**) start the host again with the same
+settings; for your own desktop this needs no administrator's password
+(`Call::Restart`; older daemons fall back to a plain start, which asks).
+
+#### Screen recording and control
+
+The host reports what macOS lets it do (Screen Recording; Accessibility
+for keyboard and mouse control) when it starts and when a viewer's
+capture is refused; under the service it asks macOS once, so Teleport is
+listed in System Settings. While recording is not allowed the status says
+"Sharing is on, but macOS blocks screen recording" instead of "Sharing is
+on", with **Allow screen recording** (opens Privacy & Security → Screen &
+System Audio Recording) and **Restart sharing**; with `input` on and
+control not allowed, **Allow control** (Accessibility). macOS applies a
+new permission to a host only after it restarts. The host's own report is
+used because the launchd agent's host and the app you click need not be
+the same program to macOS; with agents that send none, the app's own
+check stands in for it (looked at again whenever its window comes back
+to the front).
+
+#### Several users on one Mac
+
+One desktop is shared at a time. When another user's is, the status says
+**Sharing NAME's desktop**, and your own setup reminders and banners stay
+away until theirs ends.
 
 It checks at launch, when the service starts or stops, and when the app
 on disk is replaced while the launcher runs (it watches the folder holding
@@ -251,9 +326,12 @@ it accepts connections, over a pipe the agent passes it. A host that
 exits after that is started again at once. A host that exits before it
 (a failed start) is not retried on a timer: it waits until its settings
 change, this computer's setup changes, the identity it needs is released,
-or `host-admin service start` (Settings: **Start**). Meanwhile
-`host-admin service status` shows `"host_failed": true`. In 0.12 and earlier every
-exit was retried after 10 seconds.
+or Try again (`Call::Restart`; `host-admin service start` after a stop).
+Meanwhile `host-admin service status` shows `"host_failed": true` and
+`host_error` (why). A host that exits right after each start (five times
+in a row, each within 30 seconds: a crash-loop bound, not a schedule) is
+treated as a failed start too. In 0.12 and earlier every exit was retried
+after 10 seconds.
 
 On Linux, at login, the host can start before the rest of the desktop
 session. When it cannot open the screen it checks what was missing and
@@ -270,9 +348,15 @@ that part is there, without anyone clicking Start:
 `"pipewire"` or `"portal"`), and Settings says what the host waits for.
 Any other failed start waits as above. The agent's user unit is ordered
 after `graphical-session.target`, `pipewire.socket` and
-`xdg-desktop-portal.service`, so the usual login does not get there. The
-agent's environment is the session's when it starts: a session that sets
-`WAYLAND_DISPLAY` only later is a failed start of the other kind.
+`xdg-desktop-portal.service`, so the usual login does not get there. Each
+start takes the session's environment from the systemd user manager
+(its `Environment` property, over the session bus) on top of the
+agent's own, so a session that imports `WAYLAND_DISPLAY` or `DISPLAY`
+after the agent started (`systemctl --user import-environment`,
+`dbus-update-activation-environment --systemd`) is seen. A failed start
+is tried again when that environment changes: the agent follows the
+manager's signals (jobs and units starting, as the session does after
+importing) and compares the environment after each.
 
 macOS asks once to let Teleport record the screen, and for keyboard and
 mouse control (`input`) to let it control the computer (System Settings →

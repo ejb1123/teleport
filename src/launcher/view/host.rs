@@ -2,7 +2,9 @@
 //! Teleport account, trusted devices, Quick Support, connected sessions and
 //! security-key MFA. Requests go over the private same-user admin socket;
 //! the rules for secrets and confirmations live in `crate::host_ui`.
-use super::host_parts::{caption, heading, input, mono, settings_rows};
+use super::host_parts::{
+    NoticeAction, caption, failure_notice, heading, input, mono, settings_rows,
+};
 use super::*;
 use crate::access::SupportPermissions;
 use crate::host_admin::{Request, Response};
@@ -418,6 +420,9 @@ impl HostSettings {
         }
         self.confirm = None;
         let action = match index {
+            // After a failed start: the same start again (no password for
+            // the desktop's own user).
+            control::START_SERVICE if self.failed() => Some(Action::Service("restart")),
             control::START_SERVICE => Some(Action::Service("start")),
             control::STOP_SERVICE => Some(Action::Service("stop")),
             control::SAVE_ACCOUNT => match host_ui::account_request(&mut self.values) {
@@ -514,6 +519,14 @@ impl HostSettings {
         if action.is_some() {
             self.send(action);
         }
+    }
+
+    /// The system service accepts connections but the host failed to
+    /// start (and does not just wait for part of the session).
+    fn failed(&self) -> bool {
+        self.daemon
+            .as_ref()
+            .is_some_and(|d| d.accepting && d.host_failed && d.host_missing.is_none())
     }
 
     /// Quick Support permission toggles (before a code is created).
@@ -657,7 +670,7 @@ impl Launcher {
                     true,
                 ),
                 Some(state) if state.host_failed => {
-                    (grey, "Host failed to start".to_owned(), false)
+                    (amber, "The host could not start".to_owned(), false)
                 }
                 Some(state) if state.user.is_none() => (
                     amber,
@@ -682,11 +695,44 @@ impl Launcher {
                     if action(ui, host, control::STOP_SERVICE, "Stop", false) {
                         pressed = Some(control::STOP_SERVICE);
                     }
-                } else if action(ui, host, control::START_SERVICE, "Start", true) {
-                    pressed = Some(control::START_SERVICE);
+                } else {
+                    let label = if host.failed() { "Try again" } else { "Start" };
+                    if action(ui, host, control::START_SERVICE, label, true) {
+                        pressed = Some(control::START_SERVICE);
+                    }
                 }
             });
         });
+        // Why it could not start, and the fix when there is one.
+        if host.failed()
+            && let Some(state) = &daemon
+        {
+            let notice = failure_notice(state);
+            ui.add_space(8.);
+            egui::Frame::NONE
+                .fill(ui.visuals().faint_bg_color)
+                .corner_radius(8)
+                .inner_margin(12)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(&notice.text);
+                    for (label, fix) in &notice.actions {
+                        // Only settings are changed from here.
+                        if let NoticeAction::Setting(key, value) = fix
+                            && ui
+                                .add_enabled(host.pending.is_none(), Button::new(label))
+                                .clicked()
+                        {
+                            setting = Some((key.clone(), Some(value.clone())));
+                        }
+                    }
+                    if !notice.details.is_empty() {
+                        egui::CollapsingHeader::new(RichText::new("Details").color(muted(ui)))
+                            .id_salt("host-failure-details")
+                            .show(ui, |ui| mono(ui, &notice.details));
+                    }
+                });
+        }
         if daemon.is_some() {
             ui.label(
                 RichText::new("Changes here ask for an administrator's password.")
@@ -1176,14 +1222,16 @@ impl Launcher {
                             ui.add_space(8.);
                         }
                         let editable = state.local_overrides && host.pending.is_none();
-                        setting = settings_rows(
+                        if let Some(change) = settings_rows(
                             ui,
                             state,
                             &mut host.edits,
                             editable,
                             &mut host.message,
                             host.metrics.as_ref(),
-                        );
+                        ) {
+                            setting = Some(change);
+                        }
                     }
                 }
             }
@@ -1231,6 +1279,8 @@ impl HostSettings {
             needs_setup: false,
             host_failed: false,
             host_missing: None,
+            host_error: None,
+            permissions: None,
             generation: 0,
             version: Some(env!("CARGO_PKG_VERSION").into()),
             local_overrides: true,

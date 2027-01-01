@@ -33,6 +33,9 @@ pub(crate) mod control {
 
 pub(crate) enum Action {
     Admin(Request),
+    /// "start", "stop", or "restart" (after a failed start: the same
+    /// start again, which the desktop's own user may do without a
+    /// password through the system service).
     Service(&'static str),
     ImportKey {
         path: String,
@@ -293,10 +296,23 @@ fn through_daemon(daemon: &std::path::Path, action: Action, background: bool) ->
                     &fingerprint,
                 )?,
             }),
+            Action::Service("restart") => Call::Restart,
             Action::Service(verb) => Call::SetAccepting(verb == "start"),
             Action::Setting { key, value } => Call::SetConfig { key, value },
         };
-        let reply = send(&first);
+        let reply = match send(&first) {
+            // A service from before Restart closes the connection
+            // unanswered: a plain start then (with the password).
+            Err(error)
+                if matches!(first, Call::Restart)
+                    && error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::UnexpectedEof) =>
+            {
+                send(&Call::SetAccepting(true))
+            }
+            reply => reply,
+        };
         if let Call::Host(request) = &mut first {
             request.clear_password();
         }

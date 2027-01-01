@@ -636,8 +636,23 @@ fn run(command: Option<Command>) -> Result<()> {
         Some(Command::Ticket { command }) => ticket::run(command),
         Some(Command::Metrics { command }) => metrics::run(command),
         #[cfg(target_os = "linux")]
-        Some(Command::Host(options)) => runtime.block_on(host::run(*options)),
-        #[cfg(any(windows, target_os = "macos"))]
+        Some(Command::Host(options)) => {
+            // The agent's pipe (the system service), before anything is started.
+            daemon::claim_pipe();
+            runtime
+                .block_on(host::run(*options))
+                .inspect_err(daemon::signal_failed)
+        }
+        #[cfg(target_os = "macos")]
+        Some(Command::Host(options)) => {
+            daemon::claim_pipe();
+            // What macOS lets this host do, for the app (sent once ready).
+            mac_host::report_permissions(true);
+            runtime
+                .block_on(direct_host::run(options))
+                .inspect_err(daemon::signal_failed)
+        }
+        #[cfg(windows)]
         Some(Command::Host(options)) => runtime.block_on(direct_host::run(options)),
         #[cfg(target_os = "linux")]
         Some(Command::HostManager) => host_ui::run(),

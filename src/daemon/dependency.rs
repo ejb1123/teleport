@@ -67,13 +67,19 @@ pub struct Session {
 
 impl Session {
     pub fn from_env() -> Self {
-        let text = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// The session as `lookup` names its variables (the agent's own
+    /// environment with the session's over it).
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let text = |name: &str| lookup(name).filter(|value| !value.is_empty());
         Self {
-            runtime: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            runtime: lookup("XDG_RUNTIME_DIR").map(PathBuf::from),
             wayland: text("WAYLAND_DISPLAY"),
             x11: text("DISPLAY"),
             session_type: text("XDG_SESSION_TYPE"),
-            pipewire_remote: std::env::var_os("PIPEWIRE_REMOTE").is_some(),
+            pipewire_remote: lookup("PIPEWIRE_REMOTE").is_some(),
             x11_sockets: PathBuf::from("/tmp/.X11-unix"),
         }
     }
