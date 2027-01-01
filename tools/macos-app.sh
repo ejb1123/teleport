@@ -351,8 +351,14 @@ exports_of() {
     cache=$work/exports/$(basename "$lib")
     if [ ! -f "$cache" ]; then
         mkdir -p "$work/exports"
-        # "0xOFFSET _sym" or "[re-export] _sym (from libother)".
-        dyld_info -exports "$lib" | awk '$1 ~ /^0x/ || $1 == "[re-export]" { print $2 }' >"$cache.tmp"
+        # Defined external symbols from the symbol table (nm), plus symbols
+        # re-exported by name ("[re-export] _sym (from libother)", dyld_info).
+        # Not dyld_info for the defined ones: it cannot parse some x86_64
+        # dylibs ("chained fixups, seg_count exceeds number of segments", as
+        # with nixpkgs' x86_64 libswresample) and then lists nothing, which
+        # read as "exports nothing". On arm64 both give the same list.
+        nm -gU "$lib" | awk 'NF == 3 { print $3 }' >"$cache.tmp"
+        dyld_info -exports "$lib" | awk '$1 == "[re-export]" { print $2 }' >>"$cache.tmp"
         while IFS= read -r sub; do
             case "$sub" in
             @rpath/*) exports_of "$contents/Frameworks/${sub#@rpath/}" >>"$cache.tmp" ;;
@@ -385,8 +391,13 @@ while IFS= read -r file; do
         load && $1 == "name" { print $2 }')
     [ "${#deps[@]}" -gt 0 ] || continue
     # "SHORT SYMBOL" for each non-weak import.
-    dyld_info -imports "$file" | awk '$1 ~ /^0x/ && !/\[weak-import\]/ {
-        from = $NF; sub(/\)$/, "", from); print from, $2 }' >"$work/imports"
+    dyld_info -imports "$file" >"$work/imports.raw"
+    # A file dyld_info cannot parse lists no imports at all; that must not
+    # pass as "imports nothing".
+    grep -q -- '-imports:' "$work/imports.raw" ||
+        die "$rel: dyld_info could not read its imports: $(head -n 3 "$work/imports.raw" | tr '\n' ' ')"
+    awk '$1 ~ /^0x/ && !/\[weak-import\]/ {
+        from = $NF; sub(/\)$/, "", from); print from, $2 }' "$work/imports.raw" >"$work/imports"
     while IFS= read -r short; do
         match=
         for dep in "${deps[@]}"; do
