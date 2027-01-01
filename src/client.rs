@@ -1236,7 +1236,7 @@ pub fn run(mut options: Options, runtime: &Runtime) -> Result<()> {
             Next::Close => return Ok(()),
             Next::SignIn => {
                 drop(window);
-                return open_sign_in(&options);
+                return open_sign_in(&options, machine.identity_changed());
             }
         };
         machine.connected();
@@ -1410,15 +1410,24 @@ async fn desktop_metadata<E: std::fmt::Display>(
 /// Exit status of a session that asks the launcher to sign in again
 /// (src/launcher/sessions.rs).
 pub const SIGN_IN_EXIT: i32 = 3;
+/// Exit status of a session whose host's identity changed and that asks
+/// the launcher to pair again (src/launcher/sessions.rs).
+pub const PAIR_AGAIN_EXIT: i32 = 4;
 
 /// The card's Sign in: the launcher that started this session opens its
 /// sign-in for the desktop (it reads this window's exit status); if that
 /// launcher has quit, or there was none, a new launcher opens at the
 /// desktop's sign-in ([`crate::launcher::SIGN_IN_ENV`]).
-fn open_sign_in(options: &Options) -> Result<()> {
+/// `pair_again`: the host's identity changed (the card's Pair again…), so
+/// the launcher warns and may replace the approved identity.
+fn open_sign_in(options: &Options, pair_again: bool) -> Result<()> {
     if std::env::var_os("TELEPORT_LAUNCHER_SESSION").is_some() {
         match tell_launcher(&mut std::io::stdout().lock(), &options.address) {
-            Ok(()) => std::process::exit(SIGN_IN_EXIT),
+            Ok(()) => std::process::exit(if pair_again {
+                PAIR_AGAIN_EXIT
+            } else {
+                SIGN_IN_EXIT
+            }),
             // Its end of this window's output is closed: nobody would
             // read the exit status, and the window would just vanish.
             Err(error) => {
@@ -1426,7 +1435,7 @@ fn open_sign_in(options: &Options) -> Result<()> {
             }
         }
     }
-    launcher_at_sign_in(crate::self_exe()?, &options.address)
+    launcher_at_sign_in(crate::self_exe()?, &options.address, pair_again)
         .spawn()
         .context("could not open Teleport to sign in")?;
     Ok(())
@@ -1441,8 +1450,17 @@ fn tell_launcher(launcher: &mut impl std::io::Write, address: &str) -> std::io::
 }
 
 /// `teleport launcher`, opening at `address`'s sign-in.
-fn launcher_at_sign_in(exe: std::path::PathBuf, address: &str) -> std::process::Command {
+fn launcher_at_sign_in(
+    exe: std::path::PathBuf,
+    address: &str,
+    pair_again: bool,
+) -> std::process::Command {
     let mut command = std::process::Command::new(exe);
+    if pair_again {
+        command.env(crate::launcher::PAIR_AGAIN_ENV, "1");
+    } else {
+        command.env_remove(crate::launcher::PAIR_AGAIN_ENV);
+    }
     command
         .arg("launcher")
         .env(crate::launcher::SIGN_IN_ENV, address)
@@ -8323,22 +8341,28 @@ mod tests {
     /// opens a launcher at this desktop's sign-in instead of vanishing.
     #[test]
     fn sign_in_reaches_a_launcher_or_opens_one() -> Result<()> {
-        use std::io::Read;
-        let (mut reader, mut writer) = std::io::pipe()?;
-        tell_launcher(&mut writer, "studio:4443")?;
-        drop(writer);
-        let mut told = String::new();
-        reader.read_to_string(&mut told)?;
-        assert_eq!(told, "sign-in requested for studio:4443\n");
-
-        let (reader, mut writer) = std::io::pipe()?;
-        drop(reader);
-        let error = tell_launcher(&mut writer, "studio:4443")
+        // Stand-ins for the launcher's pipe: a real pipe's read end can
+        // outlive `drop` in a process another test forks meanwhile, so the
+        // broken pipe (EPIPE, what a write to a pipe without readers gets)
+        // is given directly.
+        let mut told = Vec::new();
+        tell_launcher(&mut told, "studio:4443")?;
+        assert_eq!(told, b"sign-in requested for studio:4443\n");
+        struct Gone;
+        impl std::io::Write for Gone {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let error = tell_launcher(&mut Gone, "studio:4443")
             .err()
             .context("a launcher that quit cannot be told")?;
         assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
 
-        let command = launcher_at_sign_in("teleport".into(), "studio:4443");
+        let command = launcher_at_sign_in("teleport".into(), "studio:4443", false);
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
             [std::ffi::OsStr::new("launcher")]
@@ -8349,6 +8373,12 @@ mod tests {
             Some(std::ffi::OsStr::new("studio:4443"))
         )));
         assert!(envs.contains(&(std::ffi::OsStr::new("TELEPORT_LAUNCHER_SESSION"), None)));
+        assert!(envs.contains(&(std::ffi::OsStr::new(crate::launcher::PAIR_AGAIN_ENV), None)));
+        // Pair again… opens it warning that the identity changed.
+        let command = launcher_at_sign_in("teleport".into(), "studio:4443", true);
+        assert!(command.get_envs().any(|(key, value)| key
+            == std::ffi::OsStr::new(crate::launcher::PAIR_AGAIN_ENV)
+            && value.is_some()));
         Ok(())
     }
 

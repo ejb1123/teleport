@@ -902,9 +902,32 @@ impl Launcher {
         let p = self.approval.as_mut().unwrap();
         let w = ui.max_rect().width();
         let ink = ui.visuals().text_color();
-        text(ui, 24., 36., "Approve this desktop?", 23., ink);
+        let replacing = p.replaces.is_some();
+        text(
+            ui,
+            24.,
+            36.,
+            if replacing {
+                "This desktop's identity changed"
+            } else {
+                "Approve this desktop?"
+            },
+            23.,
+            ink,
+        );
         text(ui, 24., 78., &p.address, 16., ink);
-        text(ui, 24., 127., "SHA-256 host fingerprint", 15., muted(ui));
+        text(
+            ui,
+            24.,
+            127.,
+            if replacing {
+                "Its new SHA-256 host fingerprint"
+            } else {
+                "SHA-256 host fingerprint"
+            },
+            15.,
+            muted(ui),
+        );
         for (i, part) in [&p.fingerprint[..32], &p.fingerprint[32..]]
             .iter()
             .enumerate()
@@ -917,27 +940,51 @@ impl Launcher {
                 ink,
             );
         }
-        text(
-            ui,
-            24.,
-            239.,
-            "Compare this fingerprint over trusted SSH or on the host screen.",
-            15.,
-            ink,
-        );
-        text(
-            ui,
-            24.,
-            267.,
-            "Only approve if both fingerprints match.",
-            15.,
-            muted(ui),
-        );
+        if replacing {
+            ui.place(
+                rect(24., 222., w - 48., 44.),
+                egui::Label::new(
+                    RichText::new(crate::launcher::IDENTITY_CHANGED)
+                        .color(ink)
+                        .size(15.),
+                )
+                .wrap(),
+            );
+            text(
+                ui,
+                24.,
+                290.,
+                "Approve only if it matches the fingerprint on the host screen.",
+                15.,
+                muted(ui),
+            );
+        } else {
+            text(
+                ui,
+                24.,
+                239.,
+                "Compare this fingerprint over trusted SSH or on the host screen.",
+                15.,
+                ink,
+            );
+            text(
+                ui,
+                24.,
+                267.,
+                "Only approve if both fingerprints match.",
+                15.,
+                muted(ui),
+            );
+        }
         let bottom = 358.;
         let ok = button(
             ui,
             rect(24., bottom, w - 194., 42.),
-            "Approve fingerprint and continue",
+            if replacing {
+                "Replace identity and continue"
+            } else {
+                "Approve fingerprint and continue"
+            },
             true,
         );
         let reject = button(ui, rect(w - 158., bottom, 134., 42.), "Cancel", false);
@@ -951,7 +998,12 @@ impl Launcher {
         if esc || reject.clicked() {
             self.approval = None;
             self.secret.zeroize();
-            self.status = "Approval cancelled. No trust was saved.".into();
+            self.status = if replacing {
+                "Cancelled. The approved identity was kept; Teleport won't connect to the new one."
+                    .into()
+            } else {
+                "Approval cancelled. No trust was saved.".into()
+            };
         } else if approve {
             self.approve();
         }
@@ -1919,12 +1971,134 @@ mod tests {
             pairing: None,
             session_only: false,
             presented: false,
+            replaces: None,
         });
         click(&ctx, &mut app, 220., 315.);
         assert!(app.approval.is_some());
         click(&ctx, &mut app, 550., 375.);
         assert!(app.approval.is_none());
         assert!(!app.auth_requested);
+    }
+
+    /// Pair again… for a reinstalled host: a fresh sign-in that reaches a
+    /// new identity shows the warning with the new fingerprint, and only
+    /// approving it there replaces the saved pin. Cancel keeps the old one.
+    #[test]
+    fn a_changed_identity_is_replaced_only_after_the_warning() -> anyhow::Result<()> {
+        use super::super::WorkerResult;
+        let dir = tempfile::tempdir()?;
+        let mut profiles = Vec::new();
+        crate::profiles::save_desktop_in("Studio", "studio:4443", &mut profiles, dir.path())?;
+        let pairing = |fingerprint: &str| crate::protocol::Pairing {
+            token: "aa".repeat(32),
+            fingerprint: fingerprint.to_owned(),
+            device_key: None,
+        };
+        crate::profiles::save_pairing_in(
+            "studio:4443",
+            &pairing(&"ab".repeat(32)),
+            &mut profiles,
+            dir.path(),
+        )?;
+        let ctx = egui::Context::default();
+        configure(&ctx, false);
+        let mut app = Launcher::new(profiles);
+        app.settings_sync.directory = Some(dir.path().to_owned());
+        app.open_pair_again("studio:4443");
+        assert!(app.page == Page::Auth);
+        assert_eq!(app.status, crate::launcher::IDENTITY_CHANGED);
+        let signed_in = |app: &mut Launcher, fingerprint: &str| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            sender
+                .send((
+                    "studio:4443".to_owned(),
+                    WorkerResult::Authenticated(false, Ok(pairing(fingerprint))),
+                ))
+                .unwrap();
+            app.worker = Some(receiver);
+            app.poll().unwrap();
+        };
+        let pin = || {
+            crate::profiles::load_in(dir.path()).unwrap()[0]
+                .trusted_fingerprint()
+                .unwrap()
+        };
+        // Cancel: nothing replaced.
+        signed_in(&mut app, &"cd".repeat(32));
+        let approval = app.approval.as_ref().expect("the warning");
+        assert_eq!(approval.replaces.as_deref(), Some("ab".repeat(32).as_str()));
+        assert_eq!(approval.fingerprint, "cd".repeat(32));
+        click(&ctx, &mut app, 220., 315.);
+        click(&ctx, &mut app, 550., 375.);
+        assert!(app.approval.is_none());
+        assert_eq!(pin(), Some("ab".repeat(32)));
+        assert!(app.status.contains("kept"), "{}", app.status);
+        // Approve: replaced with the fresh sign-in.
+        signed_in(&mut app, &"cd".repeat(32));
+        click(&ctx, &mut app, 220., 315.);
+        assert!(app.approval.is_some(), "the prompt needs its own click");
+        click(&ctx, &mut app, 220., 379.);
+        assert!(app.approval.is_none(), "{}", app.status);
+        assert_eq!(pin(), Some("cd".repeat(32)));
+        assert!(app.page == Page::Home);
+        assert!(app.connect_requested);
+        assert_eq!(app.selected.as_ref().unwrap().label(), "Studio");
+        Ok(())
+    }
+
+    /// A system login sends the password only after the new identity is
+    /// approved: the certificate is read first, approved against the
+    /// warning, and the login's pairing then replaces the pin without a
+    /// second prompt (and only for that approved identity).
+    #[test]
+    fn a_system_login_pairs_again_only_with_the_approved_identity() -> anyhow::Result<()> {
+        use super::super::WorkerResult;
+        let dir = tempfile::tempdir()?;
+        let mut profiles = Vec::new();
+        crate::profiles::save_desktop_in("Studio", "studio:4443", &mut profiles, dir.path())?;
+        let pairing = |fingerprint: &str| crate::protocol::Pairing {
+            token: "aa".repeat(32),
+            fingerprint: fingerprint.to_owned(),
+            device_key: None,
+        };
+        crate::profiles::save_pairing_in(
+            "studio:4443",
+            &pairing(&"ab".repeat(32)),
+            &mut profiles,
+            dir.path(),
+        )?;
+        let mut app = Launcher::new(profiles);
+        app.settings_sync.directory = Some(dir.path().to_owned());
+        app.open_pair_again("studio:4443");
+        let result = |app: &mut Launcher, outcome: WorkerResult| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            sender.send(("studio:4443".to_owned(), outcome)).unwrap();
+            app.worker = Some(receiver);
+            app.poll().unwrap();
+        };
+        result(&mut app, WorkerResult::Observed(Ok("cd".repeat(32))));
+        assert!(app.approval.as_ref().unwrap().replaces.is_some());
+        app.approve();
+        assert!(app.auth_requested);
+        assert_eq!(
+            app.replacing,
+            Some(("studio:4443".to_owned(), "cd".repeat(32)))
+        );
+        // Another identity answering the login: warned about, not saved.
+        result(
+            &mut app,
+            WorkerResult::Authenticated(false, Ok(pairing(&"ef".repeat(32)))),
+        );
+        assert!(app.approval.is_some());
+        app.approval = None;
+        result(
+            &mut app,
+            WorkerResult::Authenticated(false, Ok(pairing(&"cd".repeat(32)))),
+        );
+        assert!(app.approval.is_none());
+        let saved = crate::profiles::load_in(dir.path())?;
+        assert_eq!(saved[0].trusted_fingerprint()?, Some("cd".repeat(32)));
+        Ok(())
     }
 
     #[test]
