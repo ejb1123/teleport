@@ -379,7 +379,20 @@ fn app_bundle_environment() {
     set("TELEPORT_PACKAGED", "1".into(), true);
 }
 
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
+    match start() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            // In the log as well as on stderr: whoever reads only the log
+            // (a test capturing stdout, a service's log file) sees why.
+            tracing::error!(error = format!("{error:#}"), "stopped with an error");
+            eprintln!("Error: {error:?}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn start() -> Result<()> {
     #[cfg(target_os = "macos")]
     app_bundle_environment();
     // SVT-AV1 prints its whole configuration to stderr on every encoder open;

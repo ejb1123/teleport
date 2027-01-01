@@ -1151,6 +1151,7 @@ pub fn run(mut options: Options, runtime: &Runtime) -> Result<()> {
     };
     let (mut machine, mut command) = match prepare(&options) {
         Ok(()) => crate::connection::Machine::start(kind),
+        Err(error) if options.exit_after_frames.is_some() => return Err(error),
         Err(error) => {
             tracing::warn!(
                 error = format!("{error:#}"),
@@ -1203,6 +1204,16 @@ pub fn run(mut options: Options, runtime: &Runtime) -> Result<()> {
         // for the reconnects that follow.
         let previous = std::mem::replace(&mut options, session_options);
         options.monitor = previous.monitor;
+        // A scripted run (`--exit-after-frames`) has nobody to answer the
+        // card: a session that stops before its frames is its failure.
+        let end = match end {
+            Ok(SessionEnd::Stopped(stopped)) if options.exit_after_frames.is_some() => {
+                return Err(anyhow::anyhow!(stopped.detail)
+                    .context("the session stopped before --exit-after-frames was reached"));
+            }
+            Err(error) if options.exit_after_frames.is_some() => return Err(error),
+            end => end,
+        };
         use crate::connection::Ended;
         crate::prometheus::client::ended(match &end {
             Ok(SessionEnd::Closed) => "closed",
@@ -1553,6 +1564,11 @@ impl Between<'_> {
                         .and_then(|result| result);
                     match result {
                         Ok(link) => return Ok(Next::Connected(Box::new(link))),
+                        // Scripted runs (`--exit-after-frames`): nobody
+                        // answers the card, so the failure is the result.
+                        Err(error) if options.exit_after_frames.is_some() => {
+                            return Err(error.context("could not connect"));
+                        }
                         Err(error) => {
                             tracing::warn!(error = format!("{error:#}"), "connection failed");
                             commands.push_back(machine.failed(

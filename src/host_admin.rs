@@ -1063,8 +1063,14 @@ pub async fn start_with_system(
         }
         std::fs::remove_file(&path)?;
     }
-    let listener = UnixListener::bind(&address_path)?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    // Bound and listening under a private name, then renamed into place:
+    // `admin.sock` appearing means it accepts connections (binding creates
+    // the file before the socket listens, when a connection is refused).
+    let staging = address_path.with_file_name(format!("admin.sock.{}", std::process::id()));
+    let _ = std::fs::remove_file(&staging);
+    let listener = UnixListener::bind(&staging)?;
+    std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o600))?;
+    std::fs::rename(&staging, &address_path)?;
     let socket_metadata = std::fs::symlink_metadata(&path)?;
     let control = Arc::new(Control {
         access,
@@ -1588,6 +1594,33 @@ mod tests {
         // Single use.
         assert!(relay_enroll::pair(&endpoint, &invite).await.is_err());
         relay.abort();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_admin_socket_appears_only_once_it_listens() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
+        let pairing = crate::protocol::Pairing {
+            token: "a".repeat(64),
+            fingerprint: "b".repeat(64),
+            device_key: None,
+        };
+        let access = crate::access::ServerState::open(directory.path(), pairing.clone())?;
+        let (_service, _) =
+            start(directory.path(), "127.0.0.1:0".parse()?, pairing, access).await?;
+        let path = directory.path().join("admin.sock");
+        // Connectable the moment it exists; nothing staged is left.
+        std::os::unix::net::UnixStream::connect(&path)?;
+        assert_eq!(
+            std::fs::metadata(&path)?.permissions().mode() & 0o777,
+            0o600
+        );
+        let names: Vec<_> = std::fs::read_dir(directory.path())?
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.starts_with("admin.sock"))
+            .collect();
+        assert_eq!(names, ["admin.sock"]);
         Ok(())
     }
 

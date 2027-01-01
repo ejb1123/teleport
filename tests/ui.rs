@@ -453,26 +453,7 @@ enum LauncherAuthentication {
 #[ignore = "requires Xvfb and GStreamer runtime plugins"]
 fn local_windows_start_without_gpu_or_sdl_workarounds() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
-    let mut display = Process(
-        Command::new("Xvfb")
-            .args([
-                "-displayfd",
-                "1",
-                "-screen",
-                "0",
-                "1600x1000x24",
-                "-nolisten",
-                "tcp",
-            ])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let mut number = String::new();
-    std::io::BufReader::new(display.0.stdout.take().unwrap())
-        .read_line(&mut number)
-        .unwrap();
-    let display_name = format!(":{}", number.trim());
+    let (_display, display_name) = xvfb("1600x1000x24");
     let (connection, screen) = x11rb::connect(Some(&display_name)).unwrap();
     let root = connection.setup().roots[screen].root;
     for (command, title) in [
@@ -522,26 +503,7 @@ fn launcher_authentication(mode: LauncherAuthentication) {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let config = temp.path().join("config");
     let identity = temp.path().join("identity");
-    let mut display = Process(
-        Command::new("Xvfb")
-            .args([
-                "-displayfd",
-                "1",
-                "-screen",
-                "0",
-                "1600x1000x24",
-                "-nolisten",
-                "tcp",
-            ])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let mut number = String::new();
-    std::io::BufReader::new(display.0.stdout.take().unwrap())
-        .read_line(&mut number)
-        .unwrap();
-    let display_name = format!(":{}", number.trim());
+    let (_display, display_name) = xvfb("1600x1000x24");
     let (connection, screen) = x11rb::connect(Some(&display_name)).unwrap();
     let root = connection.setup().roots[screen].root;
     let mut host = Process(
@@ -941,26 +903,7 @@ fn launcher_authentication(mode: LauncherAuthentication) {
 #[ignore = "requires Xvfb, UDP and GStreamer runtime plugins"]
 fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
     let temp = tempfile::tempdir().unwrap();
-    let mut display = Process(
-        Command::new("Xvfb")
-            .args([
-                "-displayfd",
-                "1",
-                "-screen",
-                "0",
-                "1600x1000x24",
-                "-nolisten",
-                "tcp",
-            ])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let mut number = String::new();
-    std::io::BufReader::new(display.0.stdout.take().unwrap())
-        .read_line(&mut number)
-        .unwrap();
-    let display_name = format!(":{}", number.trim());
+    let (_display, display_name) = xvfb("1600x1000x24");
     let (connection, screen) = x11rb::connect(Some(&display_name)).unwrap();
     let root = connection.setup().roots[screen].root;
     let pairing = temp.path().join("pairing.json");
@@ -1305,19 +1248,66 @@ fn wait_profiles(
     index: &std::path::Path,
     ready: impl Fn(&serde_json::Value) -> bool,
 ) -> serde_json::Value {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    wait_files(
+        index.parent().unwrap(),
+        "profiles were not saved as expected",
+        || {
+            std::fs::read(index)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .filter(|value| ready(value))
+        },
+    )
+}
+
+/// Wait until `check` answers, checking again on every file system event
+/// (inotify) in `directory` (watched once it exists) and its parent: every
+/// write, rename or removal, not a clock.
+fn wait_files<T>(
+    directory: &std::path::Path,
+    failure: &str,
+    mut check: impl FnMut() -> Option<T>,
+) -> T {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let events = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+    assert!(events >= 0, "inotify unavailable");
+    let events = unsafe { OwnedFd::from_raw_fd(events) };
+    let watch = |path: &std::path::Path| {
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mask = libc::IN_CREATE
+            | libc::IN_CLOSE_WRITE
+            | libc::IN_MOVED_TO
+            | libc::IN_DELETE
+            | libc::IN_ATTRIB;
+        // Fails while the directory does not exist yet; tried again after
+        // every event.
+        unsafe { libc::inotify_add_watch(events.as_raw_fd(), path.as_ptr(), mask) };
+    };
+    if let Some(parent) = directory.parent() {
+        watch(parent);
+    }
+    // Only for something that never happens: the test fails instead of
+    // hanging. Nothing signals "never".
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        if let Ok(bytes) = std::fs::read(index)
-            && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
-            && ready(&value)
-        {
+        // Watched before checking, so no change after the check is missed.
+        watch(directory);
+        if let Some(value) = check() {
             return value;
         }
-        assert!(
-            Instant::now() < deadline,
-            "profiles were not saved as expected"
-        );
-        std::thread::sleep(Duration::from_millis(30));
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "{failure}");
+        let mut poll = libc::pollfd {
+            fd: events.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        unsafe { libc::poll(&mut poll, 1, left.as_millis().min(i32::MAX as u128) as i32) };
+        let mut buffer = [0u8; 4096];
+        while unsafe { libc::read(events.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) }
+            > 0
+        {}
     }
 }
 
@@ -1329,26 +1319,7 @@ fn native_launcher_edits_relay_settings() {
     use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let config = temp.path().join("config");
-    let mut display = Process(
-        Command::new("Xvfb")
-            .args([
-                "-displayfd",
-                "1",
-                "-screen",
-                "0",
-                "1600x1000x24",
-                "-nolisten",
-                "tcp",
-            ])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let mut number = String::new();
-    std::io::BufReader::new(display.0.stdout.take().unwrap())
-        .read_line(&mut number)
-        .unwrap();
-    let display_name = format!(":{}", number.trim());
+    let (_display, display_name) = xvfb("1600x1000x24");
     let (connection, screen) = x11rb::connect(Some(&display_name)).unwrap();
     let root = connection.setup().roots[screen].root;
     let mut launcher = Process(
@@ -1427,8 +1398,10 @@ fn native_launcher_edits_relay_settings() {
     wait_field_focus(&connection, window, 275);
     type_ascii(&connection, root, window, "second-relay-key");
     press_keysym(&connection, root, 0xff0d);
+    // The launcher saves the profile, then removes the replaced key: wait
+    // for both.
     let saved = wait_profiles(&index, |value| {
-        value[0]["relay"]["key_file"].as_str() != first_key.to_str()
+        value[0]["relay"]["key_file"].as_str() != first_key.to_str() && !first_key.exists()
     });
     let relay = &saved[0]["relay"];
     assert_eq!(relay["url"], "moqt://relay.example:4444");
@@ -1447,8 +1420,10 @@ fn native_launcher_edits_relay_settings() {
         press_keysym(&connection, root, 0xff08);
     }
     click(&connection, root, window, 220, 410);
-    wait_profiles(&index, |value| value[0].get("relay").is_none());
-    assert!(!second_key.exists(), "removed relay kept its key file");
+    // As above: the key goes after the profile is saved.
+    wait_profiles(&index, |value| {
+        value[0].get("relay").is_none() && !second_key.exists()
+    });
     drop(launcher);
 }
 
@@ -1476,26 +1451,7 @@ fn native_launcher_shows_relay_presence() {
     std::fs::create_dir_all(&config).unwrap();
     std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o700)).unwrap();
     let identity = temp.path().join("identity");
-    let mut display = Process(
-        Command::new("Xvfb")
-            .args([
-                "-displayfd",
-                "1",
-                "-screen",
-                "0",
-                "1600x1000x24",
-                "-nolisten",
-                "tcp",
-            ])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let mut number = String::new();
-    std::io::BufReader::new(display.0.stdout.take().unwrap())
-        .read_line(&mut number)
-        .unwrap();
-    let display_name = format!(":{}", number.trim());
+    let (_display, display_name) = xvfb("1600x1000x24");
     let (connection, screen) = x11rb::connect(Some(&display_name)).unwrap();
     let root = connection.setup().roots[screen].root;
     let mut relay = Process(
@@ -1592,26 +1548,7 @@ fn native_launcher_shows_relay_presence() {
 #[ignore = "requires Xvfb, UDP and GStreamer runtime plugins; prints timings"]
 fn windowed_presentation_latency() {
     let temp = tempfile::tempdir().unwrap();
-    let mut display = Process(
-        Command::new("Xvfb")
-            .args([
-                "-displayfd",
-                "1",
-                "-screen",
-                "0",
-                "1600x1000x24",
-                "-nolisten",
-                "tcp",
-            ])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let mut number = String::new();
-    std::io::BufReader::new(display.0.stdout.take().unwrap())
-        .read_line(&mut number)
-        .unwrap();
-    let display_name = format!(":{}", number.trim());
+    let (_display, display_name) = xvfb("1600x1000x24");
     let pairing = temp.path().join("pairing.json");
     let fps = std::env::var("TELEPORT_TEST_FPS").unwrap_or_else(|_| "60".into());
     let frames = (fps.parse::<u32>().unwrap() * 10).to_string();
@@ -1652,9 +1589,15 @@ fn windowed_presentation_latency() {
         .arg(&pairing)
         .env("NO_COLOR", "1")
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .output()
         .unwrap();
-    let log = String::from_utf8_lossy(&output.stdout);
+    // The error a failed client prints goes to stderr: keep it in the log.
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     let summary = log
         .lines()
         .find(|line| line.contains("video presentation summary"))
@@ -1677,19 +1620,63 @@ fn windowed_presentation_latency() {
     drop(host);
 }
 
-fn xvfb(size: &str) -> (Process, String) {
-    let mut display = Process(
+/// An Xvfb server for one test, stopped with SIGTERM so it removes its
+/// lock file and socket (SIGKILL leaves both behind).
+struct Xvfb(Child);
+impl Drop for Xvfb {
+    fn drop(&mut self) {
+        unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
+        let _ = self.0.wait();
+    }
+}
+
+/// Start an Xvfb server; returns it and its display name, once it accepts
+/// connections (`-displayfd`).
+///
+/// Each server gets a display number no other server of this test run has
+/// had, chosen here rather than by Xvfb. Left to pick (`-displayfd` alone),
+/// a starting server could take the number of one still shutting down, or
+/// take over a stale lock another was taking over too; the loser's cleanup
+/// then removed the winner's lock and socket, and later clients of the
+/// live server failed ("x11 not available", "XIO: fatal IO error 11").
+fn xvfb(size: &str) -> (Xvfb, String) {
+    start_xvfb(&XVFB_DISPLAYS, size)
+}
+
+/// Display numbers for this binary's servers (tests/smoke.rs uses 300…).
+static XVFB_DISPLAYS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(200);
+
+fn start_xvfb(next: &std::sync::atomic::AtomicU32, size: &str) -> (Xvfb, String) {
+    // Never a number with a lock file: a live server's, or a stale one
+    // (SIGKILL) that taking over would race.
+    let number = loop {
+        let number = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !std::path::Path::new(&format!("/tmp/.X{number}-lock")).exists()
+            && !std::path::Path::new(&format!("/tmp/.X11-unix/X{number}")).exists()
+        {
+            break number;
+        }
+    };
+    let name = format!(":{number}");
+    let mut display = Xvfb(
         Command::new("Xvfb")
+            .arg(&name)
             .args(["-displayfd", "1", "-screen", "0", size, "-nolisten", "tcp"])
             .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    let mut number = String::new();
+    // Written once it accepts connections; nothing if it fails to start.
+    let mut ready = String::new();
     std::io::BufReader::new(display.0.stdout.take().unwrap())
-        .read_line(&mut number)
+        .read_line(&mut ready)
         .unwrap();
-    (display, format!(":{}", number.trim()))
+    assert_eq!(
+        ready.trim(),
+        number.to_string(),
+        "Xvfb did not start on {name}"
+    );
+    (display, name)
 }
 
 /// Whether some client holds the pointer grab on this display (SDL's
