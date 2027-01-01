@@ -183,6 +183,12 @@ impl<D: Displays> Blanking<D> {
         Err(reason)
     }
 
+    /// How many displays are black and how many refused, as of the last
+    /// pass over them.
+    pub fn coverage(&self) -> (usize, usize) {
+        (self.blanked.len(), self.failed.len())
+    }
+
     /// When the host is given up as hung, unless a heartbeat comes first.
     pub fn deadline(&self) -> Instant {
         self.last_beat + self.timeout
@@ -207,6 +213,8 @@ mod core_graphics {
     use std::ffi::c_void;
 
     pub const BEGIN_CONFIGURATION: u32 = 1;
+    /// `kCGDisplayRemoveFlag`: the display went away.
+    pub const REMOVE: u32 = 1 << 5;
 
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
@@ -367,14 +375,29 @@ impl Displays for CoreGraphics {
 
 /// Set by the run loop's event callbacks (on the helper's main thread).
 static REFRESH: AtomicBool = AtomicBool::new(false);
+/// The helper keeps the displays black: from its first pass until it
+/// restores them. The reconfiguration callback blanks only while set.
+static BLANKING: AtomicBool = AtomicBool::new(false);
 /// `IORegisterForSystemPower`'s root port, to acknowledge sleep.
 static POWER_ROOT: AtomicU32 = AtomicU32::new(0);
 
+/// A display was added, woke, changed mode or went away. A display that
+/// appears is blanked right here, before anything else the helper does:
+/// this callback is the first the helper hears of it, and it runs on the
+/// helper's run loop as soon as the WindowServer delivers it. What is left
+/// is the time between the panel lighting up and this delivery (the
+/// WindowServer configures the display first, then tells clients); the
+/// refresh pass after it then checks every display and counts refusals.
 #[cfg(target_os = "macos")]
-extern "C" fn reconfigured(_display: u32, flags: u32, _user: *mut std::ffi::c_void) {
-    if flags & core_graphics::BEGIN_CONFIGURATION == 0 {
-        REFRESH.store(true, Ordering::SeqCst);
+extern "C" fn reconfigured(display: u32, flags: u32, _user: *mut std::ffi::c_void) {
+    if flags & core_graphics::BEGIN_CONFIGURATION != 0 {
+        return;
     }
+    if flags & core_graphics::REMOVE == 0 && BLANKING.load(Ordering::SeqCst) {
+        // Its success is checked by the refresh pass (`is_blank`).
+        let _ = CoreGraphics.blank(display);
+    }
+    REFRESH.store(true, Ordering::SeqCst);
 }
 
 #[cfg(target_os = "macos")]
@@ -516,12 +539,33 @@ fn ready_line(blanked: usize, failed: usize) -> String {
     format!("blanked {blanked} {failed}\n")
 }
 
+/// What the helper prints whenever those counts change afterwards (a
+/// display plugged in, woken, refusing or unplugged):
+/// `coverage <black> <refused>`.
+fn coverage_line(blanked: usize, failed: usize) -> String {
+    format!("coverage {blanked} {failed}\n")
+}
+
+/// The line to print after a pass, if the counts changed since `reported`.
+fn coverage_report(reported: &mut (usize, usize), now: (usize, usize)) -> Option<String> {
+    (*reported != now).then(|| {
+        *reported = now;
+        coverage_line(now.0, now.1)
+    })
+}
+
 fn parse_ready(line: &str) -> Result<(usize, usize)> {
+    parse_counts(line, "blanked").context("the screen blanking helper did not start")
+}
+
+fn parse_coverage(line: &str) -> Option<Coverage> {
+    let (blanked, failed) = parse_counts(line, "coverage").ok()?;
+    Some(Coverage { blanked, failed })
+}
+
+fn parse_counts(line: &str, word: &str) -> Result<(usize, usize)> {
     let mut words = line.split_whitespace();
-    ensure!(
-        words.next() == Some("blanked"),
-        "the screen blanking helper did not start"
-    );
+    ensure!(words.next() == Some(word), "expected {word}");
     let mut number = || -> Result<usize> {
         words
             .next()
@@ -576,11 +620,14 @@ pub fn helper(timeout: Duration) -> Result<()> {
     });
     let mut blanking = Blanking::new(CoreGraphics, timeout, Instant::now());
     watch_events(waker.run_loop);
+    BLANKING.store(true, Ordering::SeqCst);
     let (blanked, failed) = blanking.apply();
+    let mut reported = (blanked, failed);
     let mut stdout = std::io::stdout();
     let _ = stdout.write_all(ready_line(blanked, failed).as_bytes());
     let _ = stdout.flush();
     if blanked == 0 {
+        BLANKING.store(false, Ordering::SeqCst);
         blanking.restore();
         bail!("no display could be blanked");
     }
@@ -611,9 +658,16 @@ pub fn helper(timeout: Duration) -> Result<()> {
         pending.push(Signal::Deadline);
         for signal in pending {
             if let Err(reason) = blanking.handle(signal, Instant::now()) {
+                BLANKING.store(false, Ordering::SeqCst);
                 tracing::info!(reason, "screens restored");
                 return Ok(());
             }
+        }
+        // Tell the host when what is black changed, so a display that
+        // appeared and refused is never silently visible.
+        if let Some(line) = coverage_report(&mut reported, blanking.coverage()) {
+            let _ = stdout.write_all(line.as_bytes());
+            let _ = stdout.flush();
         }
     }
 }
@@ -786,6 +840,9 @@ pub struct Blanker {
     child: Option<std::process::Child>,
     heartbeat: Option<tokio::task::JoinHandle<()>>,
     exited: Exited,
+    coverage: tokio::sync::watch::Receiver<Coverage>,
+    /// The helper's first answer.
+    started: Coverage,
 }
 
 impl Blanker {
@@ -814,10 +871,19 @@ impl Blanker {
         let stdin = child.stdin.take().context("helper stdin")?;
         let stdout = child.stdout.take().context("helper stdout")?;
         let (gone, exited) = tokio::sync::watch::channel(false);
+        let (covered, coverage) = tokio::sync::watch::channel(Coverage {
+            blanked: 0,
+            failed: 0,
+        });
         let mut blanker = Self {
             child: Some(child),
             heartbeat: None,
             exited: Exited(exited),
+            coverage,
+            started: Coverage {
+                blanked: 0,
+                failed: 0,
+            },
         };
         // Wait for the helper's answer (after its first pass over the
         // displays) or its exit, whichever comes first: an exit closes its
@@ -831,15 +897,29 @@ impl Blanker {
                 print!("{line}");
                 line.clear();
             }
+            if let Ok((blanked, failed)) = parse_ready(&line) {
+                covered.send_replace(Coverage { blanked, failed });
+            }
             // From here on, the end of its output is the helper's exit
             // (it never closes stdout itself): `Exited` tells the session.
+            // `coverage` lines (what is black changed) go to the session;
+            // the rest is the helper's log.
             std::thread::spawn(move || {
                 let mut output = std::io::stdout();
-                let mut buffer = [0u8; 4096];
+                let mut bytes = Vec::new();
                 // Only the read decides: the host's own stdout failing
                 // says nothing about the helper.
-                while let Ok(count @ 1..) = reader.read(&mut buffer) {
-                    let _ = output.write_all(&buffer[..count]);
+                while let Ok(1..) = reader.read_until(b'\n', &mut bytes) {
+                    let text = String::from_utf8_lossy(&bytes);
+                    match parse_coverage(&text) {
+                        Some(now) => {
+                            covered.send_replace(now);
+                        }
+                        None => {
+                            let _ = output.write_all(&bytes);
+                        }
+                    }
+                    bytes.clear();
                 }
                 let _ = gone.send(true);
             });
@@ -849,6 +929,7 @@ impl Blanker {
         .context("screen blanking helper reader")??;
         let (blanked, failed) = parse_ready(&reply)?;
         let coverage = Coverage { blanked, failed };
+        blanker.started = coverage;
         if blanked == 0 {
             // It restores and exits on its own; `blanker` is reaped on drop.
             let unblanked = coverage.complete().expect_err("nothing is black");
@@ -877,6 +958,19 @@ impl Blanker {
     /// again, whatever the session believes.
     pub fn exited(&self) -> Exited {
         self.exited.clone()
+    }
+
+    /// What was black when the helper answered: changes reported after
+    /// it are news to whoever was told this.
+    pub fn started(&self) -> Coverage {
+        self.started
+    }
+
+    /// What is black, updated whenever the helper reports a change (a
+    /// display plugged in, woken, refusing or unplugged). It may already
+    /// differ from [`Blanker::started`].
+    pub fn coverage(&self) -> tokio::sync::watch::Receiver<Coverage> {
+        self.coverage.clone()
     }
 
     /// The helper still keeps the screens black.
@@ -1101,6 +1195,71 @@ mod tests {
         fake.plug(1);
         drop(started(&fake, start));
         assert_eq!(fake.levels(), [1]);
+    }
+
+    /// A display plugged in mid-session that refuses: the refresh pass
+    /// counts it, and the helper reports each change once.
+    #[test]
+    fn coverage_changes_are_reported_once() {
+        let fake = Fake::default();
+        fake.plug(1);
+        let start = Instant::now();
+        let mut blanking = started(&fake, start);
+        let mut reported = blanking.coverage();
+        assert_eq!(reported, (1, 0));
+        assert_eq!(coverage_report(&mut reported, blanking.coverage()), None);
+        // Plugged in and refusing: the reconfiguration event's pass.
+        fake.plug(2);
+        fake.0.borrow_mut().refuse.insert(2);
+        blanking.handle(Signal::Refresh, start).unwrap();
+        let line = coverage_report(&mut reported, blanking.coverage()).unwrap();
+        assert_eq!(line, "coverage 1 1\n");
+        assert_eq!(
+            parse_coverage(&line),
+            Some(Coverage {
+                blanked: 1,
+                failed: 1
+            })
+        );
+        // Nothing new on the next heartbeat: nothing printed.
+        blanking.handle(Signal::Beat, start).unwrap();
+        assert_eq!(coverage_report(&mut reported, blanking.coverage()), None);
+        // Unplugged: reported too.
+        fake.0.borrow_mut().level.remove(&2);
+        blanking.handle(Signal::Refresh, start).unwrap();
+        assert_eq!(
+            coverage_report(&mut reported, blanking.coverage()).as_deref(),
+            Some("coverage 1 0\n")
+        );
+        assert_eq!(parse_coverage("a log line"), None);
+        assert_eq!(parse_coverage("coverage x 1"), None);
+    }
+
+    /// The host reads `coverage` lines from the helper's output and passes
+    /// the rest on as its log.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_host_follows_the_helpers_coverage() {
+        let (blanker, started) =
+            start_fake("echo 'blanked 2 0'; echo 'log'; echo 'coverage 2 1'; cat >/dev/null")
+                .await
+                .unwrap();
+        assert_eq!(
+            started,
+            Coverage {
+                blanked: 2,
+                failed: 0
+            }
+        );
+        let mut coverage = blanker.coverage();
+        let now = *coverage.wait_for(|now| *now != started).await.unwrap();
+        assert_eq!(
+            now,
+            Coverage {
+                blanked: 2,
+                failed: 1
+            }
+        );
+        blanker.end().await.unwrap();
     }
 
     #[test]

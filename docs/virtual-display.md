@@ -247,6 +247,19 @@ to a second. A display that takes no gamma table (some DisplayLink and
 AirPlay targets) cannot be blanked; the viewer is told how many, and
 `always` refuses the session.
 
+A display that appears mid-session (plugged in, woken) is blanked inside the
+display-reconfiguration callback itself, before the helper does anything
+else; the refresh pass right after checks every display. What remains is the
+time between the panel lighting up and the WindowServer delivering that
+callback to the helper (it configures the display first, then tells its
+clients), plus one frame for the new gamma to apply; it has not been
+measured. Whenever the black/refused counts change, the helper prints
+`coverage <black> <refused>` on its stdout and the host reacts at once: with
+`request` the viewer is told "Privacy mode: 1 new display could not be
+blanked and is visible" (and "every display is black again" once that
+display goes away); with `always` the session ends with `privacy_stopped`
+and the reason.
+
 ## Tests
 
 - Unit (`cargo test`): source planning and fallback decisions

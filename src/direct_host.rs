@@ -73,7 +73,17 @@ struct Blank;
 #[cfg(target_os = "macos")]
 struct Privacy {
     mode: crate::screen_blank::PrivacyMode,
-    current: watch::Sender<Option<crate::screen_blank::Exited>>,
+    current: watch::Sender<Option<Watched>>,
+}
+
+/// The running helper, as the session watches it.
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+struct Watched {
+    exited: crate::screen_blank::Exited,
+    coverage: watch::Receiver<crate::screen_blank::Coverage>,
+    /// The coverage the viewer was last told about.
+    reported: crate::screen_blank::Coverage,
 }
 #[cfg(not(target_os = "macos"))]
 struct Privacy;
@@ -89,7 +99,13 @@ impl Privacy {
 
     /// `blanker` now keeps the screens black: watch it.
     fn watch(&self, blanker: &crate::screen_blank::Blanker) {
-        self.current.send_replace(Some(blanker.exited()));
+        // What the viewer was told at the start; a change since then
+        // (even before this call) is still news.
+        self.current.send_replace(Some(Watched {
+            exited: blanker.exited(),
+            coverage: blanker.coverage(),
+            reported: blanker.started(),
+        }));
     }
 }
 
@@ -482,9 +498,9 @@ async fn stream(
                 )
                 .await;
             }
-            () = privacy_stopped(&privacy) => {
-                if let Some(text) = privacy_lost(&privacy, &mut end_updates)? {
-                    tracing::warn!("privacy mode stopped; ending the session (privacy mode always)");
+            change = privacy_changed(&privacy) => {
+                if let Some(text) = privacy_react(&privacy, change, &mut end_updates)? {
+                    tracing::warn!("the screen is no longer all black; ending the session (privacy mode always)");
                     return end_session(
                         &mut end_updates,
                         session_end.load(Ordering::Acquire),
@@ -693,15 +709,46 @@ fn privacy_failed(error: &anyhow::Error) -> String {
 const PRIVACY_STOPPED: &str =
     "Privacy mode stopped: the host's screen is visible. Reconnect to blank it again";
 
-/// Resolves when the helper keeping the screens black exits; follows a
-/// helper started later in the session, and never resolves without one.
+/// What changed about the helper keeping the screens black.
 #[cfg(target_os = "macos")]
-async fn privacy_stopped(privacy: &Privacy) {
+#[derive(Debug, PartialEq, Eq)]
+enum PrivacyChange {
+    /// It exited: the screens show again.
+    Exited,
+    /// What is black changed (a display plugged in, woken, refusing or
+    /// unplugged).
+    Coverage {
+        from: crate::screen_blank::Coverage,
+        to: crate::screen_blank::Coverage,
+    },
+}
+#[cfg(not(target_os = "macos"))]
+type PrivacyChange = std::convert::Infallible;
+
+/// Resolves when the helper keeping the screens black exits or reports
+/// new coverage; follows a helper started later in the session, and never
+/// resolves without one. Each change is reported once ([`privacy_react`]
+/// records it).
+#[cfg(target_os = "macos")]
+async fn privacy_changed(privacy: &Privacy) -> PrivacyChange {
     let mut current = privacy.current.subscribe();
     loop {
-        let exited = current.borrow_and_update().clone();
+        let watched = current.borrow_and_update().clone();
+        let Some(mut watched) = watched else {
+            if current.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+            continue;
+        };
+        let now = *watched.coverage.borrow_and_update();
+        if now != watched.reported {
+            return PrivacyChange::Coverage {
+                from: watched.reported,
+                to: now,
+            };
+        }
         tokio::select! {
-            // A replacement first: the exit of the helper it replaced is
+            // A replacement first: the news of the helper it replaced is
             // old news.
             biased;
             changed = current.changed() => {
@@ -709,51 +756,101 @@ async fn privacy_stopped(privacy: &Privacy) {
                     std::future::pending::<()>().await;
                 }
             }
-            () = async {
-                match exited {
-                    Some(exited) => exited.wait().await,
-                    None => std::future::pending().await,
+            () = watched.exited.clone().wait() => return PrivacyChange::Exited,
+            changed = watched.coverage.changed() => {
+                // Its reader is gone only once the helper's output ended.
+                if changed.is_err() {
+                    return PrivacyChange::Exited;
                 }
-            } => return,
+            }
         }
     }
 }
 #[cfg(not(target_os = "macos"))]
-async fn privacy_stopped(_privacy: &Privacy) {
+async fn privacy_changed(_privacy: &Privacy) -> PrivacyChange {
     std::future::pending().await
 }
 
-/// The helper exited (see [`privacy_stopped`]): the screens show again. In
-/// `request` mode the viewer is told, and may ask again; in `always` mode
-/// the session must end: the returned text says why.
+/// The text ending an `always` session whose screen is no longer black.
 #[cfg(target_os = "macos")]
-fn privacy_lost(
+const ALWAYS_STOPPED: &str = "This Mac requires privacy mode, and its screen stopped being blanked, so it ended the session to keep it private";
+#[cfg(target_os = "macos")]
+const ALWAYS_NEW_DISPLAY: &str = "This Mac requires privacy mode, and a display attached during the session could not be blanked, so it ended the session to keep it private";
+
+/// The viewer's notice when `new` displays appeared mid-session and
+/// could not be blanked (request mode).
+#[cfg(target_os = "macos")]
+fn new_displays_visible(new: usize) -> String {
+    if new == 1 {
+        "Privacy mode: 1 new display could not be blanked and is visible".into()
+    } else {
+        format!("Privacy mode: {new} new displays could not be blanked and are visible")
+    }
+}
+
+/// React to a [`PrivacyChange`]. In `request` mode the viewer is told
+/// (and may ask again after an exit); in `always` mode a screen that is no
+/// longer all black ends the session: the returned text says why.
+#[cfg(target_os = "macos")]
+fn privacy_react(
     privacy: &Privacy,
+    change: PrivacyChange,
     updates: &mut moq_net::track::Producer,
 ) -> Result<Option<String>> {
-    privacy.current.send_replace(None);
-    crate::prometheus::host::privacy(false);
-    if privacy.mode == crate::screen_blank::PrivacyMode::Always {
-        return Ok(Some(
-            "This Mac requires privacy mode, and its screen stopped being blanked, so it ended the session to keep it private"
-                .into(),
-        ));
-    }
-    tracing::warn!("privacy mode stopped: the screen blanking helper exited");
+    let always = privacy.mode == crate::screen_blank::PrivacyMode::Always;
+    let text = match change {
+        PrivacyChange::Exited => {
+            privacy.current.send_replace(None);
+            crate::prometheus::host::privacy(false);
+            tracing::warn!("privacy mode stopped: the screen blanking helper exited");
+            if always {
+                return Ok(Some(ALWAYS_STOPPED.into()));
+            }
+            PRIVACY_STOPPED.to_owned()
+        }
+        PrivacyChange::Coverage { from, to } => {
+            privacy.current.send_modify(|watched| {
+                if let Some(watched) = watched {
+                    watched.reported = to;
+                }
+            });
+            crate::prometheus::host::privacy(to.blanked > 0);
+            tracing::info!(
+                blanked = to.blanked,
+                refused = to.failed,
+                "privacy mode: displays changed"
+            );
+            if to.failed > from.failed {
+                tracing::warn!(
+                    refused = to.failed,
+                    "privacy mode: a new display cannot be blanked"
+                );
+                if always {
+                    return Ok(Some(ALWAYS_NEW_DISPLAY.into()));
+                }
+                new_displays_visible(to.failed - from.failed)
+            } else if from.failed > 0 && to.failed == 0 && to.blanked > 0 {
+                "Privacy mode: every display is black again".to_owned()
+            } else {
+                return Ok(None);
+            }
+        }
+    };
     let mut group = updates.append_group()?;
     group.write_frame(
         moq_net::Timestamp::now(),
-        serde_json::to_vec(&notice(PRIVACY_STOPPED))?,
+        serde_json::to_vec(&notice(&text))?,
     )?;
     group.finish()?;
     Ok(None)
 }
 #[cfg(not(target_os = "macos"))]
-fn privacy_lost(
+fn privacy_react(
     _privacy: &Privacy,
+    change: PrivacyChange,
     _updates: &mut moq_net::track::Producer,
 ) -> Result<Option<String>> {
-    Ok(None)
+    match change {}
 }
 
 // The adapter owns pressed keys and buttons. Its Drop releases them on
@@ -1020,9 +1117,9 @@ mod tests {
             let (blanker, _) =
                 start_fake("echo 'blanked 1 0'; head -c 1 >/dev/null; exit 3").await?;
             privacy.watch(&blanker);
-            privacy_stopped(&privacy).await;
+            assert_eq!(privacy_changed(&privacy).await, PrivacyChange::Exited);
             let (_broadcast, mut track, mut subscriber) = updates().await?;
-            let ended = privacy_lost(&privacy, &mut track)?;
+            let ended = privacy_react(&privacy, PrivacyChange::Exited, &mut track)?;
             match mode {
                 PrivacyMode::Request => {
                     assert_eq!(ended, None);
@@ -1076,10 +1173,84 @@ mod tests {
         let (new, _) = start_fake("echo 'blanked 1 0'; cat >/dev/null").await?;
         privacy.watch(&new);
         // The old exit has happened; the running helper has not exited.
-        assert!(privacy_stopped(&privacy).now_or_never().is_none());
+        assert!(privacy_changed(&privacy).now_or_never().is_none());
         assert!(new.running());
         new.end().await?;
         let _ = old.end().await;
+        Ok(())
+    }
+
+    /// A display plugged in (or woken) mid-session that refuses blanking:
+    /// the helper says so on its output, and the session is never silent
+    /// about it. `request` tells the viewer; `always` ends the session.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_display_that_stays_visible_is_never_silent() -> Result<()> {
+        use crate::screen_blank::{Coverage, PrivacyMode, start_fake};
+        let coverage = |blanked, failed| Coverage { blanked, failed };
+        for mode in [PrivacyMode::Request, PrivacyMode::Always] {
+            let privacy = Privacy::new(mode);
+            // A log line, a new display that refuses, then (once the test
+            // opens the FIFO) that display unplugged.
+            let directory = tempfile::tempdir()?;
+            let go = directory.path().join("go");
+            let (blanker, started) = start_fake(&format!(
+                "mkfifo '{go}'; echo 'blanked 1 0'; echo 'a log line'; echo 'coverage 1 1'; \
+                 read line < '{go}'; echo 'coverage 1 0'; cat >/dev/null",
+                go = go.display()
+            ))
+            .await?;
+            assert_eq!(started, coverage(1, 0));
+            privacy.watch(&blanker);
+            let (_broadcast, mut track, mut subscriber) = updates().await?;
+            let change = privacy_changed(&privacy).await;
+            assert_eq!(
+                change,
+                PrivacyChange::Coverage {
+                    from: coverage(1, 0),
+                    to: coverage(1, 1)
+                }
+            );
+            let ended = privacy_react(&privacy, change, &mut track)?;
+            if mode == PrivacyMode::Always {
+                let text = ended.context("always mode must end the session")?;
+                assert!(text.contains("could not be blanked"), "{text}");
+                // Let the script go on to reading stdin, whose close ends it.
+                std::fs::write(&go, b"go\n")?;
+                blanker.end().await?;
+                continue;
+            }
+            assert_eq!(ended, None);
+            let update = first_update(&mut subscriber).await?;
+            assert!(
+                matches!(&update, Update::Notice { text } if text == "Privacy mode: 1 new display could not be blanked and is visible"),
+                "{update:?}"
+            );
+            // Reported once.
+            use futures_util::FutureExt;
+            assert!(privacy_changed(&privacy).now_or_never().is_none());
+            // The refusing display goes away: every display is black again.
+            std::fs::write(&go, b"go\n")?;
+            let change = privacy_changed(&privacy).await;
+            assert_eq!(
+                change,
+                PrivacyChange::Coverage {
+                    from: coverage(1, 1),
+                    to: coverage(1, 0)
+                }
+            );
+            assert_eq!(privacy_react(&privacy, change, &mut track)?, None);
+            let update = first_update(&mut subscriber).await?;
+            assert!(
+                matches!(&update, Update::Notice { text } if text.contains("every display is black again")),
+                "{update:?}"
+            );
+            blanker.end().await?;
+        }
+        assert_eq!(
+            new_displays_visible(2),
+            "Privacy mode: 2 new displays could not be blanked and are visible"
+        );
         Ok(())
     }
 
