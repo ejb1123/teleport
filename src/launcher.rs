@@ -408,7 +408,14 @@ struct Approval {
     pairing: Option<crate::protocol::Pairing>,
     session_only: bool,
     presented: bool,
+    /// The identity approved before, when this one would replace it (the
+    /// host was reinstalled, or something impersonates it): the prompt
+    /// warns, and approving replaces the pin only with a fresh sign-in.
+    replaces: Option<String>,
 }
+
+/// The warning on a changed host identity.
+pub(crate) const IDENTITY_CHANGED: &str = "This desktop's identity changed. If you reinstalled Teleport on it, pair again; otherwise someone may be impersonating it.";
 
 impl Approval {
     fn accepts_click(&self, clicks: u8) -> bool {
@@ -518,6 +525,13 @@ struct Launcher {
     sessions: sessions::Sessions,
     connect_requested: bool,
     auth_requested: bool,
+    /// The desktop whose identity changed, opened from the session card's
+    /// Pair again…: its sign-in reads the host's certificate first (a
+    /// system login sends the password only after the new one is approved).
+    identity_changed: Option<String>,
+    /// A new identity the user approved against the warning, for the
+    /// system login that follows: (address, fingerprint).
+    replacing: Option<(String, String)>,
     stream: StreamPreferences,
     codec: usize,
     chroma_444: usize,
@@ -572,6 +586,58 @@ impl Launcher {
         self.raise = true;
         self.status = format!("Sign in to {label} again.");
     }
+    /// The session card's Pair again…: the desktop's sign-in, warning that
+    /// its identity changed. Nothing is trusted until a fresh sign-in and
+    /// the user's approval of the new fingerprint ([`Self::approve`]).
+    fn open_pair_again(&mut self, address: &str) {
+        self.open_sign_in(address, address);
+        self.identity_changed = Some(address.to_owned());
+        self.replacing = None;
+        self.status = IDENTITY_CHANGED.into();
+    }
+    /// Save a fresh sign-in whose new identity the user approved against
+    /// the warning: the saved desktop's pin is replaced, or for a
+    /// session-only sign-in only this session uses it.
+    fn finish_replacement(
+        &mut self,
+        host: &str,
+        mut pairing: crate::protocol::Pairing,
+        session_only: bool,
+    ) {
+        let result = if session_only {
+            session_profile(host, &pairing).map(|(mut profile, directory)| {
+                if let Some(saved) = self.profiles.iter().find(|p| p.address == host) {
+                    profile.name = saved.name.clone();
+                    profile.relay = saved.relay.clone();
+                }
+                self.ephemeral = Some(directory);
+                profile
+            })
+        } else {
+            self.ephemeral = None;
+            match &self.settings_sync.directory {
+                Some(directory) => crate::profiles::replace_identity_in(
+                    host,
+                    &pairing,
+                    &mut self.profiles,
+                    directory,
+                ),
+                None => crate::profiles::replace_identity(host, &pairing, &mut self.profiles),
+            }
+        };
+        pairing.zeroize_secrets();
+        self.replacing = None;
+        self.identity_changed = None;
+        match result {
+            Ok(profile) => {
+                self.selected = Some(profile);
+                self.page = Page::Home;
+                self.status = "Paired again. The new identity is approved.".into();
+                self.connect_requested = true;
+            }
+            Err(error) => self.status = format!("Could not save access: {error:#}"),
+        }
+    }
     fn new(profiles: Vec<Profile>) -> Self {
         Self {
             selected: profiles.last().cloned(),
@@ -590,6 +656,8 @@ impl Launcher {
             sessions: sessions::Sessions::default(),
             connect_requested: false,
             auth_requested: false,
+            identity_changed: None,
+            replacing: None,
             stream: StreamPreferences::default(),
             codec: 0usize,
             chroma_444: 0usize,
@@ -663,29 +731,33 @@ impl Launcher {
                         match outcome {
                             WorkerResult::Observed(result) => {
                                 let fingerprint = result?;
-                                if let Some(pin) = self
+                                let pin = self
                                     .profiles
                                     .iter()
                                     .find(|p| p.address == host)
                                     .context("desktop missing")?
-                                    .trusted_fingerprint()?
-                                {
-                                    anyhow::ensure!(
-                                        pin.eq_ignore_ascii_case(&fingerprint),
-                                        "HOST IDENTITY CHANGED: saved trust was not replaced"
-                                    );
-                                    self.auth_requested = true;
-                                } else {
-                                    self.status =
-                                        "Verify the host fingerprint, then approve or cancel."
-                                            .into();
-                                    self.approval = Some(Approval {
-                                        address: host,
-                                        fingerprint,
-                                        pairing: None,
-                                        session_only: false,
-                                        presented: false,
-                                    });
+                                    .trusted_fingerprint()?;
+                                match pin {
+                                    Some(pin) if pin.eq_ignore_ascii_case(&fingerprint) => {
+                                        self.identity_changed = None;
+                                        self.auth_requested = true;
+                                    }
+                                    replaces => {
+                                        self.status = if replaces.is_some() {
+                                            IDENTITY_CHANGED.into()
+                                        } else {
+                                            "Verify the host fingerprint, then approve or cancel."
+                                                .into()
+                                        };
+                                        self.approval = Some(Approval {
+                                            address: host,
+                                            fingerprint,
+                                            pairing: None,
+                                            session_only: false,
+                                            presented: false,
+                                            replaces,
+                                        });
+                                    }
                                 }
                             }
                             WorkerResult::Authenticated(session, result) => {
@@ -698,13 +770,36 @@ impl Launcher {
                                     .find(|p| p.address == host)
                                     .context("desktop missing")?
                                     .trusted_fingerprint()?;
-                                if let Some(pin) = pin {
-                                    if !pin.eq_ignore_ascii_case(&pairing.fingerprint) {
-                                        pairing.zeroize_secrets();
-                                        anyhow::bail!(
-                                            "HOST IDENTITY CHANGED: saved trust was not replaced"
-                                        );
+                                let changed = pin
+                                    .as_ref()
+                                    .filter(|pin| !pin.eq_ignore_ascii_case(&pairing.fingerprint))
+                                    .cloned();
+                                if let Some(pin) = changed {
+                                    // A fresh sign-in reached another
+                                    // identity: replaced only if the user
+                                    // approves it against the warning (or
+                                    // already did, for a system login).
+                                    let approved = self.replacing.as_ref().is_some_and(
+                                        |(address, approved)| {
+                                            *address == host
+                                                && approved
+                                                    .eq_ignore_ascii_case(&pairing.fingerprint)
+                                        },
+                                    );
+                                    if approved {
+                                        self.finish_replacement(&host, pairing, session);
+                                    } else {
+                                        self.status = IDENTITY_CHANGED.into();
+                                        self.approval = Some(Approval {
+                                            address: host,
+                                            fingerprint: pairing.fingerprint.clone(),
+                                            pairing: Some(pairing),
+                                            session_only: session,
+                                            presented: false,
+                                            replaces: Some(pin),
+                                        });
                                     }
+                                } else if pin.is_some() {
                                     self.selected = Some(authenticated_profile(
                                         &host,
                                         &pairing,
@@ -729,6 +824,7 @@ impl Launcher {
                                         pairing: Some(pairing),
                                         session_only: session,
                                         presented: false,
+                                        replaces: None,
                                     });
                                 }
                             }
@@ -784,6 +880,10 @@ impl Launcher {
         }
         for end in ended {
             self.forget_agent_consent(&end.address);
+            if end.pair_again {
+                self.open_pair_again(&end.address);
+                continue;
+            }
             if end.sign_in {
                 // The session window's Sign in: this desktop's sign-in, in
                 // front.
@@ -812,8 +912,18 @@ impl Launcher {
             if let Some(profile) = self.selected.clone() {
                 let host = profile.address.clone();
                 let result: Result<()> = (|| {
-                    let pin = profile.trusted_fingerprint()?;
-                    if self.mode == AuthMode::System && pin.is_none() {
+                    let changed = self.identity_changed.as_deref() == Some(host.as_str());
+                    let pin = match &self.replacing {
+                        Some((address, approved)) if *address == host => Some(approved.clone()),
+                        _ => profile.trusted_fingerprint()?,
+                    };
+                    let observe = pin.is_none()
+                        || (changed
+                            && self
+                                .replacing
+                                .as_ref()
+                                .is_none_or(|(address, _)| *address != host));
+                    if self.mode == AuthMode::System && observe {
                         let (sender, receiver) = std::sync::mpsc::channel();
                         std::thread::spawn(move || {
                             let result = tokio::runtime::Builder::new_multi_thread()
@@ -1081,6 +1191,19 @@ impl Launcher {
         };
         let host = pending.address.clone();
         let pin = pending.fingerprint.clone();
+        if pending.replaces.is_some() {
+            let mut pending = self.approval.take().expect("checked above");
+            match pending.pairing.take() {
+                Some(pairing) => self.finish_replacement(&host, pairing, pending.session_only),
+                None => {
+                    // A system login: the password goes to the approved
+                    // new identity, and its pairing then replaces the pin.
+                    self.replacing = Some((host, pin));
+                    self.auth_requested = true;
+                }
+            }
+            return;
+        }
         match crate::profiles::approve_fingerprint(&host, &pin, &mut self.profiles) {
             Ok(profile) => {
                 self.selected = Some(profile);
@@ -1255,6 +1378,9 @@ impl Drop for Launcher {
 /// pressed (`client::open_sign_in`): the new launcher opens at that
 /// desktop's sign-in.
 pub const SIGN_IN_ENV: &str = "TELEPORT_SIGN_IN";
+/// With [`SIGN_IN_ENV`]: the desktop's identity changed (the card's Pair
+/// again…), so the sign-in warns and may replace the approved identity.
+pub const PAIR_AGAIN_ENV: &str = "TELEPORT_PAIR_AGAIN";
 
 pub fn run() -> Result<()> {
     let mut launcher = Launcher::new(crate::profiles::load()?);
@@ -1264,7 +1390,11 @@ pub fn run() -> Result<()> {
             .iter()
             .find(|p| p.address == address)
             .map_or_else(|| address.clone(), |p| p.label().to_owned());
-        launcher.open_sign_in(&address, &label);
+        if std::env::var_os(PAIR_AGAIN_ENV).is_some() {
+            launcher.open_pair_again(&address);
+        } else {
+            launcher.open_sign_in(&address, &label);
+        }
     }
     view::run(launcher, "Teleport")
 }
@@ -1455,6 +1585,7 @@ mod tests {
             pairing: None,
             session_only: false,
             presented: false,
+            replaces: None,
         };
         assert!(!approval.accepts_click(1));
         assert!(!approval.accepts_click(2));

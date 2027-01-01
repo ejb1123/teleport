@@ -22,7 +22,7 @@ copies it for a bug report.
 | *Desktop* ended the session | The host disconnected the session on purpose: someone at the host, the idle limit, the owner left (guests), the host stopped sharing (shut down, or its sharing service stopped or restarted), or this client cannot join a shared stream. The host's own words are shown. Teleport does not reconnect against the host's will. | Reconnect, Close |
 | *Desktop* ended the session (sign in) | The host's Teleport account changed, or this device's access was removed, while connected. | Sign in…, Close |
 | Sign in to *desktop* again | The host said it does not accept the saved sign-in: unknown, removed, replaced, expired or already used. Only a host that says so leads here (see "Hosts" below). | Sign in…, Try again, Close |
-| *Desktop*'s identity changed | The desktop's address answered, but with another certificate than the one this device approved: the host was reinstalled or reset, or another computer answers there. Teleport does not connect to it and does not retry on its own; pairing again approves the new identity knowingly. | Pair again…, Try again, Close |
+| *Desktop*'s identity changed | The desktop's address answered, but with another certificate than the one this device approved: the host was reinstalled or reset, or another computer answers there. Teleport does not connect to it and does not retry on its own; pairing again approves the new identity knowingly (see below). | Pair again…, Try again, Close |
 | *Desktop* didn't let this device in | The host said no for now: someone at the host declined a guest or did not answer in time, or it has no room for another session. | Try again, Close |
 | This one-time session has ended | A session-only sign-in or ticket is used up; it cannot connect twice. | Sign in again…, Close |
 | SSH agent sharing paused | A session that shared your SSH agent stopped. Teleport never shares the agent with a new connection without asking. | Reconnect and share agent (this is the consent), Reconnect without it, Disconnect |
@@ -36,6 +36,20 @@ status 3, which the launcher reads). If that launcher has quit in the
 meantime (its end of the session's output is closed), or the session was not
 started by one, a new launcher opens on the desktop's sign-in instead
 (`TELEPORT_SIGN_IN`).
+
+**Pair again…** opens the launcher on the desktop's sign-in with the warning
+"This desktop's identity changed. If you reinstalled Teleport on it, pair
+again; otherwise someone may be impersonating it." (exit status 4, or
+`TELEPORT_PAIR_AGAIN` with `TELEPORT_SIGN_IN`). The saved identity is kept
+until a fresh sign-in (Teleport account password, pairing code, or system
+login) succeeds against the new host and the user approves its new
+fingerprint on that same warning; only then are the pin and the sign-in
+replaced together (the old Wake-on-LAN card is dropped, the name, relay and
+stream settings stay). A system login reads the new certificate first and
+sends the password only after that approval. Cancel keeps the old identity.
+An ordinary sign-in that meets another identity shows the same warning; a
+sign-in never replaces the pin by itself, and editing a desktop's address
+keeps it.
 
 **Esc** while Teleport tries asks first: *Stop connecting?* on the first
 connection, *Disconnect?* once a session could resume.

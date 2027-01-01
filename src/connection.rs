@@ -297,6 +297,10 @@ impl Machine {
     pub fn state(&self) -> &State {
         &self.state
     }
+    /// The host's identity changed: its Sign in is Pair again…
+    pub fn identity_changed(&self) -> bool {
+        self.state == State::IdentityChanged
+    }
     /// Whether the next attempt shares the SSH agent.
     pub fn agent(&self) -> bool {
         self.kind.agent
