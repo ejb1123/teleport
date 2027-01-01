@@ -391,13 +391,14 @@ while IFS= read -r file; do
         load && $1 == "name" { print $2 }')
     [ "${#deps[@]}" -gt 0 ] || continue
     # "SHORT SYMBOL" for each non-weak import.
-    dyld_info -imports "$file" >"$work/imports.raw"
-    # A file dyld_info cannot parse lists no imports at all; that must not
-    # pass as "imports nothing".
-    grep -q -- '-imports:' "$work/imports.raw" ||
-        die "$rel: dyld_info could not read its imports: $(head -n 3 "$work/imports.raw" | tr '\n' ' ')"
-    awk '$1 ~ /^0x/ && !/\[weak-import\]/ {
-        from = $NF; sub(/\)$/, "", from); print from, $2 }' "$work/imports.raw" >"$work/imports"
+    # From the symbol table (nm -m: "(undefined) external _sym (from lib)"),
+    # not dyld_info: dyld_info cannot parse some x86_64 dylibs at all, and
+    # prints chained-fixup imports without the "0x" column, which an earlier
+    # version of this check skipped (58 files' imports were never checked).
+    nm -mu "$file" >"$work/imports.raw" ||
+        die "$rel: nm could not read its imports"
+    awk '/\(from / && !/ weak / { from = $NF; sub(/\)$/, "", from); print from, $3 }' \
+        "$work/imports.raw" >"$work/imports"
     while IFS= read -r short; do
         match=
         for dep in "${deps[@]}"; do
