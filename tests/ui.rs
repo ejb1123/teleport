@@ -1,5 +1,7 @@
 #![cfg(target_os = "linux")]
 
+mod support;
+
 use std::{
     io::BufRead,
     process::{Child, Command, Stdio},
@@ -49,6 +51,11 @@ fn teleport(display: &str) -> Command {
     command
 }
 
+/// Find the top-level window whose title contains `title_fragment`. A
+/// title is announced by X events (CreateNotify on the root, PropertyNotify
+/// on the window), so the test blocks on those. The remote desktop must
+/// also have painted its toolbar: pixels have no X event (no DAMAGE
+/// extension), so that part alone is polled.
 fn desktop_window(
     connection: &RustConnection,
     root: u32,
@@ -56,7 +63,7 @@ fn desktop_window(
     title_fragment: &str,
     old: Option<u32>,
 ) -> u32 {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut deadline = None;
     let mut observed = std::collections::BTreeSet::new();
     let name = connection
         .intern_atom(false, b"_NET_WM_NAME")
@@ -64,11 +71,13 @@ fn desktop_window(
         .reply()
         .unwrap()
         .atom;
+    watch_root(connection, root);
     loop {
         assert!(
             process.0.try_wait().unwrap().is_none(),
             "native process exited before expected window: {title_fragment}"
         );
+        let mut unpainted = false;
         for window in connection
             .query_tree(root)
             .unwrap()
@@ -79,6 +88,16 @@ fn desktop_window(
             if old == Some(window) {
                 continue;
             }
+            // Title changes from now on are events. Selected before the
+            // title is read, so none is missed; the window may be gone.
+            let _ = connection
+                .change_window_attributes(
+                    window,
+                    &xproto::ChangeWindowAttributesAux::new()
+                        .event_mask(xproto::EventMask::PROPERTY_CHANGE),
+                )
+                .unwrap()
+                .check();
             for atom in [name, xproto::AtomEnum::WM_NAME.into()] {
                 if let Ok(property) = connection
                     .get_property(false, window, atom, xproto::AtomEnum::ANY, 0, 1024)
@@ -92,6 +111,7 @@ fn desktop_window(
                         if title_fragment == "Teleport - Remote Desktop"
                             && !toolbar_visible(connection, window, 1280)
                         {
+                            unpainted = true;
                             continue;
                         }
                         return window;
@@ -102,12 +122,67 @@ fn desktop_window(
                 }
             }
         }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for native window: {title_fragment}; observed titles: {observed:?}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
+        if unpainted {
+            // Painting has no X event: poll for it.
+            let deadline =
+                *deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(30));
+            assert!(
+                Instant::now() < deadline,
+                "native window never painted: {title_fragment}; observed titles: {observed:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        } else {
+            // Until a window is created or a title changes.
+            support::next_x_event(connection, &format!("a window titled {title_fragment:?}"));
+        }
     }
+}
+
+/// Have the X server report top-level windows created, configured and
+/// destroyed (CreateNotify, ConfigureNotify, DestroyNotify) to this
+/// connection.
+fn watch_root(connection: &RustConnection, root: u32) {
+    connection
+        .change_window_attributes(
+            root,
+            &xproto::ChangeWindowAttributesAux::new()
+                .event_mask(xproto::EventMask::SUBSTRUCTURE_NOTIFY),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+}
+
+/// Block on X events until `done()`. The connection must already receive
+/// the events that announce every change `done` looks at ([`watch_root`]):
+/// it is checked first, then again after each event.
+fn wait_x(connection: &RustConnection, mut done: impl FnMut() -> bool) {
+    while !done() {
+        support::next_x_event(connection, "a window change");
+    }
+}
+
+/// Wait until the X server has destroyed `window` (a client that exited
+/// leaves its windows until the server reads the disconnect).
+fn wait_destroyed(connection: &RustConnection, root: u32, window: u32) {
+    watch_root(connection, root);
+    wait_x(connection, || {
+        !connection
+            .query_tree(root)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .children
+            .contains(&window)
+    });
+}
+
+/// Drop every event the X server has sent so far (a round trip first, so
+/// all of them have arrived). Not a wait: what follows waits for events
+/// that only a later action can cause.
+fn discard_events(connection: &RustConnection) {
+    connection.get_input_focus().unwrap().reply().unwrap();
+    while connection.poll_for_event().unwrap().is_some() {}
 }
 
 fn click(connection: &RustConnection, root: u32, window: u32, x: i16, y: i16) {
@@ -150,15 +225,8 @@ fn click(connection: &RustConnection, root: u32, window: u32, x: i16, y: i16) {
 }
 
 fn wait_exit(process: &mut Process) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(status) = process.0.try_wait().unwrap() {
-            assert!(status.success(), "native UI failed: {status}");
-            break;
-        }
-        assert!(Instant::now() < deadline, "native UI did not close");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let status = process.0.wait().unwrap();
+    assert!(status.success(), "native UI failed: {status}");
 }
 
 fn type_ascii(connection: &RustConnection, root: u32, window: u32, text: &str) {
@@ -385,26 +453,7 @@ enum LauncherAuthentication {
 #[ignore = "requires Xvfb and GStreamer runtime plugins"]
 fn local_windows_start_without_gpu_or_sdl_workarounds() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
-    let mut display = Process(
-        Command::new("Xvfb")
-            .args([
-                "-displayfd",
-                "1",
-                "-screen",
-                "0",
-                "1600x1000x24",
-                "-nolisten",
-                "tcp",
-            ])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let mut number = String::new();
-    std::io::BufReader::new(display.0.stdout.take().unwrap())
-        .read_line(&mut number)
-        .unwrap();
-    let display_name = format!(":{}", number.trim());
+    let (_display, display_name) = xvfb("1600x1000x24");
     let (connection, screen) = x11rb::connect(Some(&display_name)).unwrap();
     let root = connection.setup().roots[screen].root;
     for (command, title) in [
@@ -454,31 +503,9 @@ fn launcher_authentication(mode: LauncherAuthentication) {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let config = temp.path().join("config");
     let identity = temp.path().join("identity");
-    let mut display = Process(
-        Command::new("Xvfb")
-            .args([
-                "-displayfd",
-                "1",
-                "-screen",
-                "0",
-                "1600x1000x24",
-                "-nolisten",
-                "tcp",
-            ])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let mut number = String::new();
-    std::io::BufReader::new(display.0.stdout.take().unwrap())
-        .read_line(&mut number)
-        .unwrap();
-    let display_name = format!(":{}", number.trim());
+    let (_display, display_name) = xvfb("1600x1000x24");
     let (connection, screen) = x11rb::connect(Some(&display_name)).unwrap();
     let root = connection.setup().roots[screen].root;
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let address = socket.local_addr().unwrap().to_string();
-    drop(socket);
     let mut host = Process(
         teleport(&display_name)
             .args([
@@ -492,19 +519,16 @@ fn launcher_authentication(mode: LauncherAuthentication) {
                 "--fps",
                 "30",
                 "--listen",
-                &address,
+                support::ANY_PORT,
                 "--identity-dir",
             ])
             .arg(&identity)
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !identity.join("admin.sock").exists() {
-        assert!(host.0.try_wait().unwrap().is_none(), "test host exited");
-        assert!(Instant::now() < deadline, "host admin socket unavailable");
-        std::thread::sleep(Duration::from_millis(30));
-    }
+    // Its admin socket is open by its ready line.
+    let (address, mut host_output) = support::host_ready(&mut host.0);
     const PASSWORD: &str = "Work test passphrase 2468";
     let admin = |request: serde_json::Value| {
         use std::io::{Read, Write};
@@ -580,6 +604,8 @@ fn launcher_authentication(mode: LauncherAuthentication) {
     // Drafts survive an actual application restart without requiring auth.
     launcher.0.kill().unwrap();
     launcher.0.wait().unwrap();
+    // Not to find the old launcher's window below.
+    wait_destroyed(&connection, root, window);
     launcher = Process(
         teleport(&display_name)
             .arg("launcher")
@@ -593,17 +619,7 @@ fn launcher_authentication(mode: LauncherAuthentication) {
             .unwrap(),
     );
     // The launcher and the client it starts log to this pipe.
-    let (log_sender, log) = std::sync::mpsc::channel::<String>();
-    let output = launcher.0.stdout.take().unwrap();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(output)
-            .lines()
-            .map_while(Result::ok)
-        {
-            println!("{line}");
-            let _ = log_sender.send(line);
-        }
-    });
+    let mut log = support::Output::follow(&mut launcher.0, "launcher");
     let window = desktop_window(&connection, root, &mut launcher, "Teleport", None);
     wait_blue(&connection, window, 485, 95, "saved desktop Connect button");
     click(&connection, root, window, 520, 97);
@@ -679,20 +695,18 @@ fn launcher_authentication(mode: LauncherAuthentication) {
     let deadline = Instant::now() + Duration::from_secs(15);
     let saved_pairing = if support_mode {
         // Approving the host's fingerprint cannot admit a guest by itself.
-        let approval = loop {
-            let status = sessions();
-            assert_eq!(status["sessions"], serde_json::json!([]));
-            assert_eq!(status["devices"], serde_json::json!([]));
-            let approvals = status["approvals"].as_array().unwrap();
-            if !approvals.is_empty() {
-                assert_eq!(approvals.len(), 1);
-                assert_eq!(approvals[0]["name"], "Quick Support");
-                assert_eq!(approvals[0]["support"]["keyboard_mouse"], !view_only);
-                break approvals[0]["id"].as_u64().unwrap();
-            }
-            assert!(Instant::now() < deadline, "no guest approval request");
-            std::thread::sleep(Duration::from_millis(30));
-        };
+        // The host logs the request once it is listed.
+        host_output.expect("the guest's approval request", |line| {
+            line.contains("guest asks to join; waiting for approval")
+        });
+        let status = sessions();
+        assert_eq!(status["sessions"], serde_json::json!([]));
+        assert_eq!(status["devices"], serde_json::json!([]));
+        let approvals = status["approvals"].as_array().unwrap();
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0]["name"], "Quick Support");
+        assert_eq!(approvals[0]["support"]["keyboard_mouse"], !view_only);
+        let approval = approvals[0]["id"].as_u64().unwrap();
         admin(serde_json::json!({"AnswerGuest": {"id": approval, "allow": true}}));
         serde_json::Value::Null
     } else if !remember {
@@ -741,17 +755,10 @@ fn launcher_authentication(mode: LauncherAuthentication) {
     assert_ne!(desktop, window);
     // New profiles match the client: the launcher asks for it, and the host
     // answers the negotiation with a configuration.
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let (mut requested, mut acknowledged) = (false, false);
-    while !(requested && acknowledged) {
-        let line = log
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .expect("launcher did not start a matching, negotiated session");
-        requested |= line.contains(
-            "starting session with stream settings --width match --fps match --bitrate auto",
-        );
-        acknowledged |= line.contains("host acknowledged video configuration");
-    }
+    log.expect_all(&[
+        "starting session with stream settings --width match --fps match --bitrate auto",
+        "host acknowledged video configuration",
+    ]);
     let session_tickets = || {
         std::fs::read_dir(temp.path())
             .unwrap()
@@ -803,30 +810,19 @@ fn launcher_authentication(mode: LauncherAuthentication) {
         .check()
         .unwrap();
     click(&connection, root, window, 520, 97);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while connection
-        .query_tree(root)
-        .unwrap()
-        .reply()
-        .unwrap()
-        .children
-        .contains(&desktop)
-    {
-        assert!(
-            Instant::now() < deadline,
-            "launcher did not disconnect streaming child"
-        );
-        std::thread::sleep(Duration::from_millis(30));
-    }
+    wait_destroyed(&connection, root, desktop);
     if !remember {
+        // The host logs the end of its sessions once its list is empty;
+        // an earlier end (if any) is followed by a later one.
         loop {
+            host_output.expect("the session's end", |line| {
+                line.contains("last session left")
+            });
             let status = sessions();
             if status["sessions"].as_array().unwrap().is_empty() {
                 check_session_profile(&status);
                 break;
             }
-            assert!(Instant::now() < deadline, "session remained connected");
-            std::thread::sleep(Duration::from_millis(30));
         }
         // The saved identity pin alone cannot reconnect a session.
         wait_blue(
@@ -907,31 +903,9 @@ fn launcher_authentication(mode: LauncherAuthentication) {
 #[ignore = "requires Xvfb, UDP and GStreamer runtime plugins"]
 fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
     let temp = tempfile::tempdir().unwrap();
-    let mut display = Process(
-        Command::new("Xvfb")
-            .args([
-                "-displayfd",
-                "1",
-                "-screen",
-                "0",
-                "1600x1000x24",
-                "-nolisten",
-                "tcp",
-            ])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let mut number = String::new();
-    std::io::BufReader::new(display.0.stdout.take().unwrap())
-        .read_line(&mut number)
-        .unwrap();
-    let display_name = format!(":{}", number.trim());
+    let (_display, display_name) = xvfb("1600x1000x24");
     let (connection, screen) = x11rb::connect(Some(&display_name)).unwrap();
     let root = connection.setup().roots[screen].root;
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let address = socket.local_addr().unwrap().to_string();
-    drop(socket);
     let pairing = temp.path().join("pairing.json");
     let mut host = Process(
         teleport(&display_name)
@@ -946,23 +920,15 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
                 "--fps",
                 "30",
                 "--listen",
-                &address,
+                support::ANY_PORT,
                 "--pairing-file",
             ])
             .arg(&pairing)
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while std::fs::read(&pairing)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .is_none()
-    {
-        assert!(host.0.try_wait().unwrap().is_none(), "host exited");
-        assert!(Instant::now() < deadline, "host never published pairing");
-        std::thread::sleep(Duration::from_millis(30));
-    }
+    let (address, _host_output) = support::host_ready(&mut host.0);
     let mut client = Process(
         teleport(&display_name)
             .args(["client", &address, "--software-decoder", "--pairing-file"])
@@ -972,9 +938,17 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
             .env("SDL_RENDER_DRIVER", "opengl")
             .env("TELEPORT_THEME", "dark")
             .env("SDL_OPENGL_LIBRARY", "/nonexistent/libGL.so")
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
+    // Each "desktop connected" line the client prints (the launcher reads
+    // the same lines): a reconnect is observed, not waited for.
+    let mut client_output = support::Output::follow(&mut client.0, "client");
+    let connected = |output: &mut support::Output, what: &str| {
+        output.expect(what, |line| line.contains("desktop connected"));
+    };
+    connected(&mut client_output, "the first session");
     let first = desktop_window(
         &connection,
         root,
@@ -1093,19 +1067,15 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
     // Fullscreen fills the local display. Chrome overlays the video and hides
     // after the pointer leaves it; returning to the top reveals local controls.
     let original = connection.get_geometry(first).unwrap().reply().unwrap();
-    click(&connection, root, first, 830, 40);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let fullscreen_width = loop {
+    // Size changes arrive as ConfigureNotify.
+    watch_root(&connection, root);
+    let size = || {
         let geometry = connection.get_geometry(first).unwrap().reply().unwrap();
-        if geometry.width == 1600 && geometry.height == 1000 {
-            break geometry.width;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "fullscreen did not cover the display"
-        );
-        std::thread::sleep(Duration::from_millis(30));
+        (geometry.width, geometry.height)
     };
+    click(&connection, root, first, 830, 40);
+    wait_x(&connection, || size() == (1600, 1000));
+    let fullscreen_width: i16 = 1600;
     let move_pointer = |x, y| {
         let position = connection
             .translate_coordinates(first, root, x, y)
@@ -1129,7 +1099,7 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
     };
     move_pointer(500, 500);
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !rendered_pixel(&connection, first, fullscreen_width as i16 / 2, 1, 0x2d69e0) {
+    while !rendered_pixel(&connection, first, fullscreen_width / 2, 1, 0x2d69e0) {
         assert!(
             Instant::now() < deadline,
             "fullscreen toolbar did not collapse"
@@ -1138,26 +1108,20 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
     }
     move_pointer(800, 1);
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !toolbar_visible(&connection, first, fullscreen_width as i16) {
+    while !toolbar_visible(&connection, first, fullscreen_width) {
         assert!(Instant::now() < deadline, "top edge did not reveal toolbar");
         std::thread::sleep(Duration::from_millis(30));
     }
-    click(
-        &connection,
-        root,
-        first,
-        fullscreen_width as i16 / 2 + 190,
-        40,
-    );
+    click(&connection, root, first, fullscreen_width / 2 + 190, 40);
+    wait_x(&connection, || size() == (original.width, original.height));
+    // The window has its size back, but the client lays the toolbar out for
+    // it only on its next frame: click the monitor button once it is drawn
+    // there. Painting has no X event (no DAMAGE extension): poll the pixels.
     let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let geometry = connection.get_geometry(first).unwrap().reply().unwrap();
-        if geometry.width == original.width && geometry.height == original.height {
-            break;
-        }
+    while !toolbar_visible(&connection, first, original.width as i16) {
         assert!(
             Instant::now() < deadline,
-            "fullscreen did not restore window size"
+            "toolbar not drawn at the restored size"
         );
         std::thread::sleep(Duration::from_millis(30));
     }
@@ -1193,41 +1157,37 @@ fn native_toolbar_monitor_reconnect_disconnect_and_launcher() {
         ),
         first
     );
-    connection
-        .change_window_attributes(
-            root,
-            &xproto::ChangeWindowAttributesAux::new()
-                .event_mask(xproto::EventMask::SUBSTRUCTURE_NOTIFY),
-        )
-        .unwrap()
-        .check()
-        .unwrap();
+    watch_root(&connection, root);
+    // `first` is alive: no DestroyNotify for it so far is about it.
+    discard_events(&connection);
     click(&connection, root, first, 868, 40);
-    // SDL may reuse the same X resource ID after rebuilding its video context.
-    // Observe actual destruction, then wait for a newly connected desktop title.
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if let Some(x11rb::protocol::Event::DestroyNotify(event)) =
-            connection.poll_for_event().unwrap()
-            && event.window == first
-        {
-            break;
+    // Reconnecting keeps the session window: the connection card shows in
+    // it and the new session takes it over.
+    connected(&mut client_output, "the reconnected session");
+    // Every event so far has arrived (a round trip): none destroyed `first`.
+    connection.get_input_focus().unwrap().reply().unwrap();
+    while let Some(event) = connection.poll_for_event().unwrap() {
+        if let x11rb::protocol::Event::DestroyNotify(event) = event {
+            assert_ne!(
+                event.window, first,
+                "reconnect destroyed the session window"
+            );
         }
-        assert!(
-            Instant::now() < deadline,
-            "reconnect did not destroy the old session window"
-        );
-        std::thread::sleep(Duration::from_millis(20));
     }
-    let second = desktop_window(
-        &connection,
-        root,
-        &mut client,
-        "Teleport - Remote Desktop",
-        None,
+    assert_eq!(
+        desktop_window(
+            &connection,
+            root,
+            &mut client,
+            "Teleport - Remote Desktop",
+            None,
+        ),
+        first
     );
-    click(&connection, root, second, 900, 40);
+    click(&connection, root, first, 900, 40);
     wait_exit(&mut client);
+    // Not to take the client's window for the launcher's ("Teleport").
+    wait_destroyed(&connection, root, first);
 
     let mut launcher = Process(
         teleport(&display_name)
@@ -1288,19 +1248,66 @@ fn wait_profiles(
     index: &std::path::Path,
     ready: impl Fn(&serde_json::Value) -> bool,
 ) -> serde_json::Value {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    wait_files(
+        index.parent().unwrap(),
+        "profiles were not saved as expected",
+        || {
+            std::fs::read(index)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .filter(|value| ready(value))
+        },
+    )
+}
+
+/// Wait until `check` answers, checking again on every file system event
+/// (inotify) in `directory` (watched once it exists) and its parent: every
+/// write, rename or removal, not a clock.
+fn wait_files<T>(
+    directory: &std::path::Path,
+    failure: &str,
+    mut check: impl FnMut() -> Option<T>,
+) -> T {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let events = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+    assert!(events >= 0, "inotify unavailable");
+    let events = unsafe { OwnedFd::from_raw_fd(events) };
+    let watch = |path: &std::path::Path| {
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mask = libc::IN_CREATE
+            | libc::IN_CLOSE_WRITE
+            | libc::IN_MOVED_TO
+            | libc::IN_DELETE
+            | libc::IN_ATTRIB;
+        // Fails while the directory does not exist yet; tried again after
+        // every event.
+        unsafe { libc::inotify_add_watch(events.as_raw_fd(), path.as_ptr(), mask) };
+    };
+    if let Some(parent) = directory.parent() {
+        watch(parent);
+    }
+    // Only for something that never happens: the test fails instead of
+    // hanging. Nothing signals "never".
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        if let Ok(bytes) = std::fs::read(index)
-            && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
-            && ready(&value)
-        {
+        // Watched before checking, so no change after the check is missed.
+        watch(directory);
+        if let Some(value) = check() {
             return value;
         }
-        assert!(
-            Instant::now() < deadline,
-            "profiles were not saved as expected"
-        );
-        std::thread::sleep(Duration::from_millis(30));
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "{failure}");
+        let mut poll = libc::pollfd {
+            fd: events.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        unsafe { libc::poll(&mut poll, 1, left.as_millis().min(i32::MAX as u128) as i32) };
+        let mut buffer = [0u8; 4096];
+        while unsafe { libc::read(events.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) }
+            > 0
+        {}
     }
 }
 
@@ -1312,26 +1319,7 @@ fn native_launcher_edits_relay_settings() {
     use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let config = temp.path().join("config");
-    let mut display = Process(
-        Command::new("Xvfb")
-            .args([
-                "-displayfd",
-                "1",
-                "-screen",
-                "0",
-                "1600x1000x24",
-                "-nolisten",
-                "tcp",
-            ])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let mut number = String::new();
-    std::io::BufReader::new(display.0.stdout.take().unwrap())
-        .read_line(&mut number)
-        .unwrap();
-    let display_name = format!(":{}", number.trim());
+    let (_display, display_name) = xvfb("1600x1000x24");
     let (connection, screen) = x11rb::connect(Some(&display_name)).unwrap();
     let root = connection.setup().roots[screen].root;
     let mut launcher = Process(
@@ -1410,8 +1398,10 @@ fn native_launcher_edits_relay_settings() {
     wait_field_focus(&connection, window, 275);
     type_ascii(&connection, root, window, "second-relay-key");
     press_keysym(&connection, root, 0xff0d);
+    // The launcher saves the profile, then removes the replaced key: wait
+    // for both.
     let saved = wait_profiles(&index, |value| {
-        value[0]["relay"]["key_file"].as_str() != first_key.to_str()
+        value[0]["relay"]["key_file"].as_str() != first_key.to_str() && !first_key.exists()
     });
     let relay = &saved[0]["relay"];
     assert_eq!(relay["url"], "moqt://relay.example:4444");
@@ -1430,8 +1420,10 @@ fn native_launcher_edits_relay_settings() {
         press_keysym(&connection, root, 0xff08);
     }
     click(&connection, root, window, 220, 410);
-    wait_profiles(&index, |value| value[0].get("relay").is_none());
-    assert!(!second_key.exists(), "removed relay kept its key file");
+    // As above: the key goes after the profile is saved.
+    wait_profiles(&index, |value| {
+        value[0].get("relay").is_none() && !second_key.exists()
+    });
     drop(launcher);
 }
 
@@ -1459,53 +1451,26 @@ fn native_launcher_shows_relay_presence() {
     std::fs::create_dir_all(&config).unwrap();
     std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o700)).unwrap();
     let identity = temp.path().join("identity");
-    let mut display = Process(
-        Command::new("Xvfb")
-            .args([
-                "-displayfd",
-                "1",
-                "-screen",
-                "0",
-                "1600x1000x24",
-                "-nolisten",
-                "tcp",
-            ])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let mut number = String::new();
-    std::io::BufReader::new(display.0.stdout.take().unwrap())
-        .read_line(&mut number)
-        .unwrap();
-    let display_name = format!(":{}", number.trim());
+    let (_display, display_name) = xvfb("1600x1000x24");
     let (connection, screen) = x11rb::connect(Some(&display_name)).unwrap();
     let root = connection.setup().roots[screen].root;
-    let free_udp = || {
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        socket.local_addr().unwrap().to_string()
-    };
-    let relay_address = free_udp();
     let mut relay = Process(
         teleport(&display_name)
-            .args(["relay", "--listen", &relay_address, "--key", KEY])
+            .args(["relay", "--listen", support::ANY_PORT, "--key", KEY])
             .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    let mut lines = std::io::BufReader::new(relay.0.stdout.take().unwrap()).lines();
-    let relay_fingerprint = lines
-        .by_ref()
-        .map_while(Result::ok)
-        .find_map(|line| line.strip_prefix("RELAY FINGERPRINT ").map(str::to_owned))
-        .expect("relay did not print its fingerprint");
-    std::thread::spawn(move || for _ in lines.map_while(Result::ok) {});
+    let support::Relay {
+        address: relay_address,
+        fingerprint: relay_fingerprint,
+        output: _relay_output,
+    } = support::relay_ready(&mut relay.0);
     let relay_url = format!("moqt://{relay_address}");
-    let log = temp.path().join("host.log");
     let mut host = Process(
         teleport(&display_name)
             .args(["host", "--source", "test", "--encoder", "software"])
-            .args(["--listen", &free_udp(), "--width", "640"])
+            .args(["--listen", support::ANY_PORT, "--width", "640"])
             .arg("--export-legacy-pairing")
             .arg("--identity-dir")
             .arg(&identity)
@@ -1516,18 +1481,14 @@ fn native_launcher_shows_relay_presence() {
                 &relay_fingerprint,
             ])
             .args(["--relay-key", KEY])
-            .stdout(std::fs::File::create(&log).unwrap())
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !std::fs::read_to_string(&log)
-        .unwrap_or_default()
-        .contains("connected to relay")
-    {
-        assert!(Instant::now() < deadline, "host did not connect to relay");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let (_, mut host_output) = support::host_ready(&mut host.0);
+    host_output.expect("the relay connection", |line| {
+        line.contains("connected to relay")
+    });
     let pairing = std::fs::read(identity.join("pairing.json")).unwrap();
     let fingerprint = serde_json::from_slice::<serde_json::Value>(&pairing).unwrap()["fingerprint"]
         .as_str()
@@ -1587,29 +1548,7 @@ fn native_launcher_shows_relay_presence() {
 #[ignore = "requires Xvfb, UDP and GStreamer runtime plugins; prints timings"]
 fn windowed_presentation_latency() {
     let temp = tempfile::tempdir().unwrap();
-    let mut display = Process(
-        Command::new("Xvfb")
-            .args([
-                "-displayfd",
-                "1",
-                "-screen",
-                "0",
-                "1600x1000x24",
-                "-nolisten",
-                "tcp",
-            ])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let mut number = String::new();
-    std::io::BufReader::new(display.0.stdout.take().unwrap())
-        .read_line(&mut number)
-        .unwrap();
-    let display_name = format!(":{}", number.trim());
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let address = socket.local_addr().unwrap().to_string();
-    drop(socket);
+    let (_display, display_name) = xvfb("1600x1000x24");
     let pairing = temp.path().join("pairing.json");
     let fps = std::env::var("TELEPORT_TEST_FPS").unwrap_or_else(|_| "60".into());
     let frames = (fps.parse::<u32>().unwrap() * 10).to_string();
@@ -1626,23 +1565,15 @@ fn windowed_presentation_latency() {
                 "--fps",
                 &fps,
                 "--listen",
-                &address,
+                support::ANY_PORT,
                 "--pairing-file",
             ])
             .arg(&pairing)
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while std::fs::read(&pairing)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .is_none()
-    {
-        assert!(host.0.try_wait().unwrap().is_none(), "host exited");
-        assert!(Instant::now() < deadline, "host never published pairing");
-        std::thread::sleep(Duration::from_millis(30));
-    }
+    let (address, _host_output) = support::host_ready(&mut host.0);
     let output = teleport(&display_name)
         .args([
             "client",
@@ -1658,9 +1589,15 @@ fn windowed_presentation_latency() {
         .arg(&pairing)
         .env("NO_COLOR", "1")
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .output()
         .unwrap();
-    let log = String::from_utf8_lossy(&output.stdout);
+    // The error a failed client prints goes to stderr: keep it in the log.
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     let summary = log
         .lines()
         .find(|line| line.contains("video presentation summary"))
@@ -1683,19 +1620,63 @@ fn windowed_presentation_latency() {
     drop(host);
 }
 
-fn xvfb(size: &str) -> (Process, String) {
-    let mut display = Process(
+/// An Xvfb server for one test, stopped with SIGTERM so it removes its
+/// lock file and socket (SIGKILL leaves both behind).
+struct Xvfb(Child);
+impl Drop for Xvfb {
+    fn drop(&mut self) {
+        unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
+        let _ = self.0.wait();
+    }
+}
+
+/// Start an Xvfb server; returns it and its display name, once it accepts
+/// connections (`-displayfd`).
+///
+/// Each server gets a display number no other server of this test run has
+/// had, chosen here rather than by Xvfb. Left to pick (`-displayfd` alone),
+/// a starting server could take the number of one still shutting down, or
+/// take over a stale lock another was taking over too; the loser's cleanup
+/// then removed the winner's lock and socket, and later clients of the
+/// live server failed ("x11 not available", "XIO: fatal IO error 11").
+fn xvfb(size: &str) -> (Xvfb, String) {
+    start_xvfb(&XVFB_DISPLAYS, size)
+}
+
+/// Display numbers for this binary's servers (tests/smoke.rs uses 300…).
+static XVFB_DISPLAYS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(200);
+
+fn start_xvfb(next: &std::sync::atomic::AtomicU32, size: &str) -> (Xvfb, String) {
+    // Never a number with a lock file: a live server's, or a stale one
+    // (SIGKILL) that taking over would race.
+    let number = loop {
+        let number = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !std::path::Path::new(&format!("/tmp/.X{number}-lock")).exists()
+            && !std::path::Path::new(&format!("/tmp/.X11-unix/X{number}")).exists()
+        {
+            break number;
+        }
+    };
+    let name = format!(":{number}");
+    let mut display = Xvfb(
         Command::new("Xvfb")
+            .arg(&name)
             .args(["-displayfd", "1", "-screen", "0", size, "-nolisten", "tcp"])
             .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    let mut number = String::new();
+    // Written once it accepts connections; nothing if it fails to start.
+    let mut ready = String::new();
     std::io::BufReader::new(display.0.stdout.take().unwrap())
-        .read_line(&mut number)
+        .read_line(&mut ready)
         .unwrap();
-    (display, format!(":{}", number.trim()))
+    assert_eq!(
+        ready.trim(),
+        number.to_string(),
+        "Xvfb did not start on {name}"
+    );
+    (display, name)
 }
 
 /// Whether some client holds the pointer grab on this display (SDL's
@@ -1761,9 +1742,6 @@ fn hidden_host_pointer_locks_the_client_mouse() {
         .unwrap()
         .check()
         .unwrap();
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let address = socket.local_addr().unwrap().to_string();
-    drop(socket);
     let pairing = temp.path().join("pairing.json");
     let mut host = Process(
         teleport(&host_name)
@@ -1779,23 +1757,15 @@ fn hidden_host_pointer_locks_the_client_mouse() {
                 "--fps",
                 "30",
                 "--listen",
-                &address,
+                support::ANY_PORT,
                 "--pairing-file",
             ])
             .arg(&pairing)
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while std::fs::read(&pairing)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .is_none()
-    {
-        assert!(host.0.try_wait().unwrap().is_none(), "host exited");
-        assert!(Instant::now() < deadline, "host never published pairing");
-        std::thread::sleep(Duration::from_millis(30));
-    }
+    let (address, _host_output) = support::host_ready(&mut host.0);
     let (_client_display, client_name) = xvfb("1600x1000x24");
     let (connection, screen) = x11rb::connect(Some(&client_name)).unwrap();
     let root = connection.setup().roots[screen].root;
@@ -1968,11 +1938,8 @@ fn stats_graph_and_warnings_are_drawn() {
     const WARNING: u32 = 0x301a12;
     let temp = tempfile::tempdir().unwrap();
     let (_display, display_name) = xvfb("1600x1000x24");
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let address = socket.local_addr().unwrap().to_string();
-    drop(socket);
     let pairing = temp.path().join("pairing.json");
-    let _host = Process(
+    let mut host = Process(
         teleport(&display_name)
             .args([
                 "host",
@@ -1985,22 +1952,15 @@ fn stats_graph_and_warnings_are_drawn() {
                 "--fps",
                 "30",
                 "--listen",
-                &address,
+                support::ANY_PORT,
                 "--pairing-file",
             ])
             .arg(&pairing)
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while std::fs::read(&pairing)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .is_none()
-    {
-        assert!(Instant::now() < deadline, "host never published pairing");
-        std::thread::sleep(Duration::from_millis(30));
-    }
+    let (address, _host_output) = support::host_ready(&mut host.0);
     let (connection, screen) = x11rb::connect(Some(&display_name)).unwrap();
     let root = connection.setup().roots[screen].root;
     for warnings in [true, false] {
@@ -2034,6 +1994,7 @@ fn stats_graph_and_warnings_are_drawn() {
         }
         assert_eq!(seen, warnings, "warning shown: {seen}, enabled: {warnings}");
         drop(client);
-        std::thread::sleep(Duration::from_millis(500));
+        // Not to find this client's window for the next one.
+        wait_destroyed(&connection, root, window);
     }
 }

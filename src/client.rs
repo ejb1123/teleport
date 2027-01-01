@@ -170,14 +170,24 @@ pub struct Options {
     /// Peer-to-peer path for `--route auto` (src/p2p.rs).
     #[command(flatten)]
     pub p2p: crate::p2p::ClientArgs,
-    /// Retry dropped sessions until the connection window is closed.
+    /// Reconnect on its own after the connection drops, until the window
+    /// is closed. Without it the window stays open and offers Reconnect.
     #[arg(long)]
     pub reconnect: bool,
+    /// The sign-in is single-use (the launcher's session-only sign-in): a
+    /// dropped session cannot be resumed and the window offers to sign in
+    /// again instead.
+    #[arg(long, hide = true)]
+    pub single_use: bool,
+    /// Keyboard capture was on when the last session stopped: the next one
+    /// in this window takes it again.
+    #[arg(skip)]
+    pub resume_keyboard_capture: bool,
     /// Permit explicit text clipboard transfers using the toolbar.
     #[arg(long)]
     pub clipboard: bool,
-    /// Ask the host to turn its monitors off while connected (privacy mode;
-    /// hosts started with `--privacy-mode request`).
+    /// Ask the host to turn its monitors off (black on macOS hosts) while
+    /// connected (privacy mode; hosts started with `--privacy-mode request`).
     #[arg(long)]
     pub privacy: bool,
     /// Ask the host for an extra virtual monitor sized to this display; it
@@ -286,6 +296,8 @@ pub struct Options {
     /// --record-metrics).
     #[arg(long, value_name = "DIR")]
     pub metrics_dir: Option<PathBuf>,
+    #[command(flatten)]
+    pub prometheus: crate::prometheus::ClientOption,
     /// Which pad the host emulates for each local controller: `auto` (a
     /// DualShock 4 or DualSense for PlayStation controllers, otherwise an
     /// Xbox 360 pad), `xbox`, `ds4`, `dualsense`, or `off`. Hosts without
@@ -467,16 +479,28 @@ struct Link {
 /// transport failed, never after a host answered. Every path authenticates
 /// the host by its pinned certificate; the relay path always adds end-to-end
 /// encryption.
-async fn connect(options: &Options) -> Result<Link> {
+async fn connect(options: &Options, progress: &Progress) -> Result<Link> {
     let started = Instant::now();
     let link = match options.effective_route()? {
-        crate::relay::Route::Direct => connect_via(options, SessionPath::Direct, None).await?,
-        crate::relay::Route::Relay => connect_via(options, SessionPath::Relay, None).await?,
-        crate::relay::Route::Auto => match connect_direct_or_p2p(options).await? {
-            Some(link) => link,
-            None => connect_via(options, SessionPath::Relay, None)
-                .await
-                .context("direct path unavailable and relay failed")?,
+        crate::relay::Route::Direct => {
+            connect_via(options, SessionPath::Direct, None, progress).await?
+        }
+        crate::relay::Route::Relay => {
+            connect_via(options, SessionPath::Relay, None, progress).await?
+        }
+        crate::relay::Route::Auto => match connect_direct_or_p2p(options, progress).await? {
+            Fallback::Connected(link) => *link,
+            Fallback::Relay { identity_changed } => {
+                match connect_via(options, SessionPath::Relay, None, progress).await {
+                    Ok(link) => link,
+                    Err(error) => {
+                        return Err(with_identity_changed(
+                            error.context("direct path unavailable and relay failed"),
+                            identity_changed,
+                        ));
+                    }
+                }
+            }
         },
     };
     tracing::info!(
@@ -488,15 +512,40 @@ async fn connect(options: &Options) -> Result<Link> {
     Ok(link)
 }
 
+/// How `--route auto` went before the relay.
+enum Fallback {
+    Connected(Box<Link>),
+    /// Both failed at the transport level; the relay may be tried.
+    /// `identity_changed`: the direct address answered with another
+    /// certificate than the approved one ([`crate::direct_dial::IdentityChanged`]).
+    Relay {
+        identity_changed: bool,
+    },
+}
+
+/// An attempt that found nothing to connect to, after the direct address
+/// answered with another identity: that is the reason the card gives
+/// (pair again), not "can't reach". A host that answered and turned the
+/// attempt away keeps its own reason.
+fn with_identity_changed(error: anyhow::Error, identity_changed: bool) -> anyhow::Error {
+    use crate::connection::{Failure, failure};
+    if identity_changed && matches!(failure(&error), None | Some(Failure::Unreachable)) {
+        error.context(Failure::IdentityChanged)
+    } else {
+        error
+    }
+}
+
 /// `--route auto` before the relay: the direct address (for at most
 /// [`DIRECT_ATTEMPT`]) and, at the same time, a peer-to-peer path signalled
-/// through the relay. The first to connect wins. `None` means both failed at
-/// the transport level and the relay may be tried; an error from a host that
-/// answered is returned as is.
-async fn connect_direct_or_p2p(options: &Options) -> Result<Option<Link>> {
+/// through the relay. The first to connect wins. [`Fallback::Relay`] means
+/// both failed at the transport level and the relay may be tried; an error
+/// from a host that answered is returned as is.
+async fn connect_direct_or_p2p(options: &Options, progress: &Progress) -> Result<Fallback> {
     let unreachable = |error: &anyhow::Error| error.downcast_ref::<DirectUnreachable>().is_some();
-    let direct = connect_via(options, SessionPath::Direct, Some(DIRECT_ATTEMPT));
-    let p2p = connect_via(options, SessionPath::P2p(None), None);
+    let mut identity_changed = false;
+    let direct = connect_via(options, SessionPath::Direct, Some(DIRECT_ATTEMPT), progress);
+    let p2p = connect_via(options, SessionPath::P2p(None), None, progress);
     tokio::pin!(direct, p2p);
     let (mut direct_done, mut p2p_done) = (false, !options.p2p.enabled());
     while !(direct_done && p2p_done) {
@@ -504,18 +553,20 @@ async fn connect_direct_or_p2p(options: &Options) -> Result<Option<Link>> {
             result = &mut direct, if !direct_done => {
                 direct_done = true;
                 match result {
-                    Ok(link) => return Ok(Some(link)),
-                    Err(error) if unreachable(&error) => tracing::info!(
-                        error = format!("{error:#}"),
-                        "direct path unavailable"
-                    ),
+                    Ok(link) => return Ok(Fallback::Connected(Box::new(link))),
+                    Err(error) if unreachable(&error) => {
+                        identity_changed |= error
+                            .downcast_ref::<crate::direct_dial::IdentityChanged>()
+                            .is_some();
+                        tracing::info!(error = format!("{error:#}"), "direct path unavailable");
+                    }
                     Err(error) => return Err(error),
                 }
             }
             result = &mut p2p, if !p2p_done => {
                 p2p_done = true;
                 match result {
-                    Ok(link) => return Ok(Some(link)),
+                    Ok(link) => return Ok(Fallback::Connected(Box::new(link))),
                     Err(error) if error.downcast_ref::<crate::p2p::Unavailable>().is_some() => tracing::info!(
                         error = format!("{error:#}"),
                         "peer-to-peer path unavailable"
@@ -526,20 +577,39 @@ async fn connect_direct_or_p2p(options: &Options) -> Result<Option<Link>> {
         }
     }
     tracing::info!("direct path unavailable; trying the relay");
-    Ok(None)
+    Ok(Fallback::Relay { identity_changed })
+}
+
+/// How far a connection attempt got (`crate::connection::Stage`), for the
+/// session window's card; headless runs pass [`Progress::none`].
+#[derive(Clone)]
+struct Progress(Option<std::sync::Arc<dyn Fn(crate::connection::Stage) + Send + Sync>>);
+
+impl Progress {
+    fn none() -> Self {
+        Self(None)
+    }
+    fn report(&self, stage: crate::connection::Stage) {
+        if let Some(report) = &self.0 {
+            report(stage);
+        }
+    }
 }
 
 async fn connect_via(
     options: &Options,
     path: SessionPath,
     direct_timeout: Option<Duration>,
+    progress: &Progress,
 ) -> Result<Link> {
+    use crate::connection::{Failure, Stage};
     let mut path = path;
     let agent_path = options
         .forward_ssh_agent
         .then(crate::ssh_agent::agent_path)
-        .transpose()?;
-    let (pairing, ticket) = options.credential()?;
+        .transpose()
+        .context(Failure::Unsupported)?;
+    let (pairing, ticket) = options.credential().context(Failure::NoSignIn)?;
     ensure!(
         !options.address.contains('/') && !options.address.contains('@'),
         "use host:port, not a URL"
@@ -651,12 +721,10 @@ async fn connect_via(
             session
         }
         _ => {
-            let client = config
-                .init()?
-                .with_publisher(&outgoing)
-                .with_subscriber(incoming.clone());
             tracing::info!(address = %options.address, "connecting with pinned TLS certificate");
-            let attempt = client.connect(url);
+            // Dialled so that a host's close reason reaches the errors below
+            // (see `direct_dial`).
+            let attempt = crate::direct_dial::connect(&config, url, &outgoing, incoming.clone());
             let result = match direct_timeout {
                 Some(limit) => match tokio::time::timeout(limit, attempt).await {
                     Ok(result) => result,
@@ -670,48 +738,63 @@ async fn connect_via(
             match result {
                 Ok(session) => session,
                 Err(error) if direct_timeout.is_some() => {
-                    return Err(anyhow::Error::from(error).context(DirectUnreachable));
+                    return Err(error.context(DirectUnreachable));
+                }
+                Err(error)
+                    if error
+                        .downcast_ref::<crate::direct_dial::IdentityChanged>()
+                        .is_some() =>
+                {
+                    return Err(error.context(Failure::IdentityChanged));
                 }
                 Err(error) => {
-                    return Err(anyhow::Error::from(error).context(
+                    return Err(error.context(Failure::Unreachable).context(
                         "QUIC connection failed; check address, saved sign-in and UDP firewall",
                     ));
                 }
             }
         }
     };
-    let incoming_broadcasts = incoming.consume();
-    let announced = incoming_broadcasts.announced_broadcast("desktop");
-    tokio::pin!(announced);
-    let mut waiting = Box::pin(tokio::time::sleep(Duration::from_secs(3)));
-    let remote = loop {
-        break tokio::select! {
-            result = &mut announced => result.context("host did not announce desktop")?,
-            error = session.closed() => anyhow::bail!("host rejected or closed this session: {error}; check saved credentials and requested features (a guest may have been denied or not approved in time){}", if options.forward_ssh_agent { "; SSH forwarding requires a current host with --allow-ssh-agent" } else { "" }),
-            // Guests wait for the host to approve them (docs/guests.md).
-            _ = &mut waiting => {
-                tracing::info!("waiting for the host; a guest's connection waits until the host approves it");
-                waiting = Box::pin(tokio::time::sleep(Duration::from_secs(3600)));
-                continue;
-            }
-        };
+    // Something answered for this desktop; it now checks the sign-in.
+    progress.report(Stage::SigningIn);
+    // A relayed host may still turn the session away after the handshake
+    // (a ticket already used): it says so beside the session.
+    let relay_refused = async {
+        match &relay {
+            Some(relay) => crate::relay::refused(&relay.refusal).await,
+            None => std::future::pending().await,
+        }
     };
-    let desktop: Desktop = tokio::select! {
-        result = async {
-            let mut metadata = remote.track("desktop")?.subscribe(None).await?;
-            let mut group = metadata.recv_group().await?.context("desktop metadata missing")?;
-            Ok::<_, anyhow::Error>(serde_json::from_slice(&protocol::read_frame(&mut group, protocol::MAX_CONTROL).await?.context("empty desktop metadata")?)?)
-        } => result?,
-        error = session.closed() => anyhow::bail!("host closed the session before desktop negotiation: {error}"),
+    let metadata = desktop_metadata(&incoming, session.closed());
+    let metadata = async {
+        tokio::select! {
+            result = metadata => result,
+            refused = relay_refused => Err(crate::refusal::error(&refused)),
+        }
     };
-    ensure!(
-        desktop.version == protocol::VERSION,
-        "incompatible Teleport version"
-    );
-    ensure!(
-        !options.forward_ssh_agent || desktop.ssh_agent,
-        "host does not support or allow SSH agent forwarding; update it and explicitly enable --allow-ssh-agent"
-    );
+    let (remote, desktop) = metadata.await.map_err(|error| {
+        if options.forward_ssh_agent && crate::connection::failure(&error).is_none() {
+            error.context("SSH forwarding requires a current host with --allow-ssh-agent")
+        } else {
+            error
+        }
+    })?;
+    progress.report(Stage::Starting);
+    if desktop.version != protocol::VERSION {
+        return Err(anyhow::anyhow!(
+            "incompatible Teleport version (host protocol {}, this client {})",
+            desktop.version,
+            protocol::VERSION
+        )
+        .context(Failure::Version));
+    }
+    // Settings this host cannot serve: the card says so instead of retrying.
+    let unsupported = |error: anyhow::Error| error.context(Failure::Unsupported);
+    if options.forward_ssh_agent && !desktop.ssh_agent {
+        return Err(unsupported(anyhow::anyhow!(
+            "host does not support or allow SSH agent forwarding; update it and explicitly enable --allow-ssh-agent"
+        )));
+    }
     let ssh_agent = match (agent_path, agent_responses) {
         (Some(path), Some(responses)) => {
             let requests = tokio::time::timeout(
@@ -730,10 +813,11 @@ async fn connect_via(
         _ => None,
     };
     protocol::validate_video_size(desktop.width, desktop.height)?;
-    ensure!(
-        desktop.dynamic_range == options.dynamic_range,
-        "host did not negotiate requested dynamic range; HDR is never inferred from an SDR stream"
-    );
+    if desktop.dynamic_range != options.dynamic_range {
+        return Err(unsupported(anyhow::anyhow!(
+            "host did not negotiate requested dynamic range; HDR is never inferred from an SDR stream"
+        )));
+    }
     let mut desktop = desktop;
     if options.smoke_legacy_host {
         // Behave like a client from before codec selection.
@@ -750,12 +834,14 @@ async fn connect_via(
         &desktop,
         &client_decoders(options),
     );
-    ensure!(
-        desktop.shared_stream
-            || decision.codec != protocol::VideoCodec::Av1
-            || (desktop.codec_selection && desktop.av1),
-        "host cannot stream AV1; update the host or choose another --codec"
-    );
+    if !(desktop.shared_stream
+        || decision.codec != protocol::VideoCodec::Av1
+        || (desktop.codec_selection && desktop.av1))
+    {
+        return Err(unsupported(anyhow::anyhow!(
+            "host cannot stream AV1; update the host or choose another --codec"
+        )));
+    }
     // Desktop audio: this client's choice over the host's defaults, with
     // hosts that negotiate it; Opus 128 otherwise.
     // A shared stream's audio is the first session's choice: play it as it
@@ -816,12 +902,13 @@ async fn connect_via(
         protocol::AudioSettings::default()
     };
     audio_settings.validate()?;
-    ensure!(
-        !desktop.shared_stream || decision.codec == desktop.codec,
-        "the host is already streaming {} to another session; reconnect with --codec auto or --codec {}",
-        desktop.codec.label(),
-        desktop.codec.label().to_ascii_lowercase().replace('.', "")
-    );
+    if desktop.shared_stream && decision.codec != desktop.codec {
+        return Err(unsupported(anyhow::anyhow!(
+            "the host is already streaming {} to another session; reconnect with --codec auto or --codec {}",
+            desktop.codec.label(),
+            desktop.codec.label().to_ascii_lowercase().replace('.', "")
+        )));
+    }
     // A shared stream's 4:4:4 and 10-bit are the first session's choice
     // too: shown as they are, or the session ends here when this client
     // cannot decode them (docs/guests.md).
@@ -840,6 +927,7 @@ async fn connect_via(
         tokio::task::spawn_blocking(move || media::prepare_decoder(software, shared))
             .await
             .context("decoder probe failed")?
+            .context(Failure::Unsupported)
             .with_context(|| {
             format!(
                 "the host is already streaming {} to another session, which this client cannot decode",
@@ -884,11 +972,12 @@ async fn connect_via(
         desktop.chroma_444 = decision.chroma_444 && desktop.chroma_444_selection;
         desktop.ten_bit = decision.ten_bit && desktop.ten_bit_selection;
     }
-    ensure!(
-        desktop.codec == decision.codec,
-        "host did not negotiate {}; update the host or select H.264",
-        decision.codec.label()
-    );
+    if desktop.codec != decision.codec {
+        return Err(unsupported(anyhow::anyhow!(
+            "host did not negotiate {}; update the host or select H.264",
+            decision.codec.label()
+        )));
+    }
     tracing::info!(
         codec = decision.codec.label(),
         chroma_444 = desktop.chroma_444,
@@ -1067,6 +1156,15 @@ fn client_decoders(options: &Options) -> stream_settings::ClientDecoders {
 }
 
 pub fn run(mut options: Options, runtime: &Runtime) -> Result<()> {
+    {
+        let _runtime = runtime.enter();
+        crate::prometheus::start_logged(
+            crate::prometheus::Role::Client,
+            options.prometheus.prometheus.as_deref(),
+            crate::prometheus::CLIENT_SPARE,
+            None,
+        );
+    }
     if options.pairing_file.is_none() && options.ticket_file.is_none() {
         let saved =
             crate::host_command::Target::by_address(&options.address, options.relay.is_some())?;
@@ -1078,79 +1176,857 @@ pub fn run(mut options: Options, runtime: &Runtime) -> Result<()> {
             options.route = Some(saved.route);
         }
     }
-    prepare(&options)?;
-    let mut last_error = None;
     let mut layout = multi_display::Layout::default();
-    loop {
-        let link = if options.headless_frames.is_some() {
-            Some(
-                runtime
-                    .block_on(async {
-                        tokio::time::timeout(options.connect_timeout(), connect(&options)).await
-                    })
-                    .context("connection timed out")??,
+    if options.headless_frames.is_some() {
+        prepare(&options)?;
+        let link = runtime
+            .block_on(async {
+                tokio::time::timeout(
+                    options.connect_timeout(),
+                    connect(&options, &Progress::none()),
+                )
+                .await
+            })
+            .context("connection timed out")??;
+        return match run_session(&mut options, runtime, link, &mut layout, None)? {
+            SessionEnd::Stopped(stopped) => Err(anyhow::anyhow!(stopped.detail)),
+            _ => Ok(()),
+        };
+    }
+    // One window for the whole session: it shows the connection card while
+    // not connected and stays open when the connection drops.
+    let mut window = session_window(&options)?;
+    register_render_wake();
+    let (signal_sender, signals) = std::sync::mpsc::channel();
+    crate::net_watch::start(signal_sender.clone(), wake_render_loop, runtime);
+    let kind = crate::connection::Kind {
+        auto: options.reconnect,
+        single_use: options.single_use || options.ticket_file.is_some(),
+        agent: options.forward_ssh_agent,
+    };
+    let (mut machine, mut command) = match prepare(&options) {
+        Ok(()) => crate::connection::Machine::start(kind),
+        Err(error) if options.exit_after_frames.is_some() => return Err(error),
+        Err(error) => {
+            tracing::warn!(
+                error = format!("{error:#}"),
+                "cannot connect with these settings"
+            );
+            (
+                crate::connection::Machine::blocked(kind, format!("{error:#}")),
+                crate::connection::Command::Redraw,
             )
-        } else {
-            connect_window(&options, runtime, last_error.as_deref())?
-        };
-        let Some(link) = link else {
-            return Ok(());
-        };
-        let mut session_options = options.clone();
-        if options.headless_frames.is_none() {
-            layout.connect(&link.host_fingerprint, options.ticket_file.is_none());
-            if options.monitor.is_none() && !options.privacy {
-                session_options.monitor = layout.primary(&link.desktop);
-            }
         }
-        let end = run_session(&mut session_options, runtime, link, &mut layout);
+    };
+    let mut backdrop = Backdrop::None;
+    loop {
+        let between = Between {
+            runtime,
+            signals: &signals,
+            signal_sender: &signal_sender,
+        };
+        let link = match between.run(
+            &mut window,
+            &mut options,
+            &mut machine,
+            command,
+            &mut backdrop,
+        )? {
+            Next::Connected(link) => *link,
+            Next::Close => return Ok(()),
+            Next::SignIn => {
+                drop(window);
+                return open_sign_in(&options, machine.identity_changed());
+            }
+        };
+        machine.connected();
+        crate::prometheus::client::connected();
+        // The new session presents on its own layer.
+        backdrop = Backdrop::None;
+        let mut session_options = options.clone();
+        layout.connect(&link.host_fingerprint, options.ticket_file.is_none());
+        if options.monitor.is_none() && !options.privacy {
+            session_options.monitor = layout.primary(&link.desktop);
+        }
+        let end = run_session(
+            &mut session_options,
+            runtime,
+            link,
+            &mut layout,
+            Some(&mut window),
+        );
         // Settings changed in the session (its Stream settings panel) stay
         // for the reconnects that follow.
         let previous = std::mem::replace(&mut options, session_options);
         options.monitor = previous.monitor;
-        match end {
-            Ok(SessionEnd::Closed) => return Ok(()),
-            Ok(SessionEnd::Reconnect | SessionEnd::Restart(_)) if options.forward_ssh_agent => {
-                anyhow::bail!(
-                    "SSH forwarding was revoked; start a new client with --forward-ssh-agent to explicitly enable it again"
-                )
+        // A scripted run (`--exit-after-frames`) has nobody to answer the
+        // card: a session that stops before its frames is its failure.
+        let end = match end {
+            Ok(SessionEnd::Stopped(stopped)) if options.exit_after_frames.is_some() => {
+                return Err(anyhow::anyhow!(stopped.detail)
+                    .context("the session stopped before --exit-after-frames was reached"));
             }
-            Ok(SessionEnd::Reconnect) => last_error = Some("Reconnecting at your request".into()),
+            Err(error) if options.exit_after_frames.is_some() => return Err(error),
+            end => end,
+        };
+        use crate::connection::Ended;
+        crate::prometheus::client::ended(match &end {
+            Ok(SessionEnd::Closed) => "closed",
+            Ok(SessionEnd::Reconnect) => "requested",
+            Ok(SessionEnd::Restart(_)) => "settings",
+            Ok(SessionEnd::Stopped(stopped)) => {
+                crate::prometheus::client::end_label(&stopped.ended)
+            }
+            Err(error) if error.downcast_ref::<crate::connection::Lost>().is_some() => "dropped",
+            Err(_) => "failed",
+        });
+        command = match end {
+            Ok(SessionEnd::Closed) => return Ok(()),
+            Ok(SessionEnd::Reconnect) => machine.ended(Ended::Requested, None),
             Ok(SessionEnd::Restart(status)) => {
                 // A new codec or decoder is probed before connecting, as at
                 // start; settings this client cannot use fall back.
-                last_error = Some(match prepare(&options) {
+                let status = match prepare(&options) {
                     Ok(()) => status,
                     Err(error) => {
                         tracing::warn!(
                             error = format!("{error:#}"),
                             "new stream settings unusable"
                         );
+                        let resume = options.resume_keyboard_capture;
                         options = previous;
+                        options.resume_keyboard_capture = resume;
                         format!(
-                            "New stream settings unusable ({error:#}); reconnecting with the previous ones"
+                            "These stream settings don't work on this device ({error:#}). Reconnecting with the previous ones."
                         )
                     }
-                });
+                };
+                machine.ended(Ended::Settings(status), None)
             }
-            Err(error) if options.reconnect && options.headless_frames.is_none() => {
-                tracing::warn!(%error, "session lost; reconnecting");
-                last_error = Some(format!("{error:#}"));
+            Ok(SessionEnd::Stopped(stopped)) => {
+                let Stopped {
+                    ended,
+                    detail,
+                    backdrop: last,
+                } = *stopped;
+                backdrop = last;
+                machine.ended(ended, Some(detail))
             }
-            Err(error) => return Err(error),
-        }
+            Err(error) => {
+                let ended = session_error(&error);
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    ?ended,
+                    "session stopped; the window stays open"
+                );
+                machine.ended(ended, Some(format!("{error:#}")))
+            }
+        };
     }
 }
 
+/// How a running session stopped: as the host said
+/// (`Update::SessionEnded`), or, without a word from it, a drop. Hosts that
+/// predate `SessionEnded` end sessions without one, so their kicks read as
+/// drops (docs/reconnecting.md, "Host compatibility").
+fn stopped_by(
+    host_ended: Option<(protocol::EndReason, Option<String>)>,
+) -> crate::connection::Ended {
+    match host_ended {
+        Some((reason, text)) => crate::connection::Ended::ByHost { reason, text },
+        None => crate::connection::Ended::Dropped,
+    }
+}
+
+/// How a session that failed stopped: a lost connection (marked
+/// [`crate::connection::Lost`]) is a drop and may reconnect; a host that
+/// did not serve it as asked (marked `Failure::Unsupported`) is the host's;
+/// anything else failed in this client.
+fn session_error(error: &anyhow::Error) -> crate::connection::Ended {
+    use crate::connection::{Ended, Failure, failure};
+    if error.downcast_ref::<crate::connection::Lost>().is_some() {
+        Ended::Dropped
+    } else if failure(error) == Some(Failure::Unsupported) {
+        Ended::Unsupported
+    } else {
+        Ended::Failed
+    }
+}
+
+/// Wait for the host's desktop and read its metadata.
+///
+/// A typed refusal in its place ([`protocol::Refused`]) fails with
+/// [`Failure::Refused`](crate::connection::Failure::Refused): only that may
+/// ask for a sign-in. The connection closing first without one is a drop
+/// ([`Failure::Unreachable`](crate::connection::Failure::Unreachable)) and
+/// is tried again: hosts that predate refusals close the same way when
+/// they restart, lose the network or decline a guest.
+async fn desktop_metadata<E: std::fmt::Display>(
+    incoming: &moq_net::origin::Producer,
+    closed: impl std::future::Future<Output = E>,
+) -> Result<(moq_net::broadcast::Consumer, Desktop)> {
+    use crate::connection::Failure;
+    tokio::pin!(closed);
+    let dropped = |error: E, when: &str| {
+        anyhow::anyhow!("{error}")
+            .context(Failure::Unreachable)
+            .context(format!(
+                "the host closed the connection {when}; trying again"
+            ))
+    };
+    let incoming_broadcasts = incoming.consume();
+    let announced = incoming_broadcasts.announced_broadcast("desktop");
+    tokio::pin!(announced);
+    // Only for the log: a guest's connection waits, without a limit, until
+    // the host's owner approves it (docs/guests.md).
+    let waiting = tokio::time::sleep(Duration::from_secs(3));
+    tokio::pin!(waiting);
+    let mut logged = false;
+    let remote = loop {
+        break tokio::select! {
+            result = &mut announced => result.context("host did not announce desktop")?,
+            error = &mut closed => return Err(dropped(error, "before the desktop was announced")),
+            _ = &mut waiting, if !logged => {
+                tracing::info!("waiting for the host; a guest's connection waits until the host approves it");
+                logged = true;
+                continue;
+            }
+        };
+    };
+    let metadata = tokio::select! {
+        result = async {
+            let mut metadata = remote.track("desktop")?.subscribe(None).await?;
+            let mut group = metadata.recv_group().await?.context("desktop metadata missing")?;
+            protocol::read_frame(&mut group, protocol::MAX_CONTROL).await?.context("empty desktop metadata")
+        } => result?,
+        error = &mut closed => return Err(dropped(error, "before desktop negotiation")),
+    };
+    if let Some(refused) = protocol::Refused::parse(&metadata) {
+        return Err(crate::refusal::error(&refused));
+    }
+    Ok((remote, serde_json::from_slice(&metadata)?))
+}
+
+/// Exit status of a session that asks the launcher to sign in again
+/// (src/launcher/sessions.rs).
+pub const SIGN_IN_EXIT: i32 = 3;
+/// Exit status of a session whose host's identity changed and that asks
+/// the launcher to pair again (src/launcher/sessions.rs).
+pub const PAIR_AGAIN_EXIT: i32 = 4;
+
+/// The card's Sign in: the launcher that started this session opens its
+/// sign-in for the desktop (it reads this window's exit status); if that
+/// launcher has quit, or there was none, a new launcher opens at the
+/// desktop's sign-in ([`crate::launcher::SIGN_IN_ENV`]).
+/// `pair_again`: the host's identity changed (the card's Pair again…), so
+/// the launcher warns and may replace the approved identity.
+fn open_sign_in(options: &Options, pair_again: bool) -> Result<()> {
+    if std::env::var_os("TELEPORT_LAUNCHER_SESSION").is_some() {
+        match tell_launcher(&mut std::io::stdout().lock(), &options.address) {
+            Ok(()) => std::process::exit(if pair_again {
+                PAIR_AGAIN_EXIT
+            } else {
+                SIGN_IN_EXIT
+            }),
+            // Its end of this window's output is closed: nobody would
+            // read the exit status, and the window would just vanish.
+            Err(error) => {
+                tracing::info!(%error, "the launcher is gone; opening Teleport to sign in")
+            }
+        }
+    }
+    launcher_at_sign_in(crate::self_exe()?, &options.address, pair_again)
+        .spawn()
+        .context("could not open Teleport to sign in")?;
+    Ok(())
+}
+
+/// Tell the launcher that started this window (its pipe on our stdout)
+/// that a sign-in is wanted: fails once that launcher has quit (the pipe's
+/// reader is gone, so the write fails with a broken pipe).
+fn tell_launcher(launcher: &mut impl std::io::Write, address: &str) -> std::io::Result<()> {
+    writeln!(launcher, "sign-in requested for {address}")?;
+    launcher.flush()
+}
+
+/// `teleport launcher`, opening at `address`'s sign-in.
+fn launcher_at_sign_in(
+    exe: std::path::PathBuf,
+    address: &str,
+    pair_again: bool,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(exe);
+    if pair_again {
+        command.env(crate::launcher::PAIR_AGAIN_ENV, "1");
+    } else {
+        command.env_remove(crate::launcher::PAIR_AGAIN_ENV);
+    }
+    command
+        .arg("launcher")
+        .env(crate::launcher::SIGN_IN_ENV, address)
+        // Not a session of the new launcher's: it must not look like one.
+        .env_remove("TELEPORT_LAUNCHER_SESSION")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null());
+    command
+}
+
+/// How the time between sessions ended.
+enum Next {
+    Connected(Box<Link>),
+    Close,
+    SignIn,
+}
+
+/// The desktop's name as the window title shows it.
+fn desktop_label(options: &Options) -> String {
+    let title = window_title(options);
+    title
+        .trim_end_matches(" - Teleport - Remote Desktop")
+        .to_owned()
+}
+
+/// The saved desktop's Wake-on-LAN information, with every profile for its
+/// wake relays.
+fn saved_wake(
+    options: &Options,
+) -> Option<(crate::profiles::Profile, Vec<crate::profiles::Profile>)> {
+    if options.ticket_file.is_some() {
+        return None;
+    }
+    let profiles = crate::profiles::load().ok()?;
+    let profile = profiles
+        .iter()
+        .find(|profile| {
+            profile.address == options.address
+                && profile
+                    .wake
+                    .as_ref()
+                    .is_some_and(|wake| wake.mac().is_some())
+        })?
+        .clone();
+    Some((profile, profiles))
+}
+
+/// Aborts a task when dropped.
+struct Abort<T>(tokio::task::JoinHandle<T>);
+impl<T> Drop for Abort<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The window between sessions: the connection card over the last frame,
+/// attempts started on signals (`crate::connection`).
+struct Between<'a> {
+    runtime: &'a Runtime,
+    signals: &'a std::sync::mpsc::Receiver<crate::connection::Signal>,
+    signal_sender: &'a std::sync::mpsc::Sender<crate::connection::Signal>,
+}
+
+impl Between<'_> {
+    fn run(
+        &self,
+        window: &mut SessionWindow,
+        options: &mut Options,
+        machine: &mut crate::connection::Machine,
+        first: crate::connection::Command,
+        backdrop: &mut Backdrop,
+    ) -> Result<Next> {
+        use crate::connection::{Action, Command, Signal, Stage};
+        use crate::connection_card::{Card, Interaction, Layout, Palette};
+        let (sdl, video, canvas) = window;
+        // Changes from before this card are no news to it.
+        while self.signals.try_recv().is_ok() {}
+        let ttf = sdl2::ttf::init().map_err(anyhow::Error::msg)?;
+        let mut card = Card::new(&ttf);
+        let mut pump = sdl.event_pump().map_err(anyhow::Error::msg)?;
+        let creator = canvas.texture_creator();
+        let wake = saved_wake(options);
+        let context = crate::connection::Context {
+            name: desktop_label(options),
+            wake: wake.is_some(),
+            relay: options.relay.is_some(),
+        };
+        let mut theme = crate::appearance::Theme::system();
+        let mut theme_refresh: Option<std::sync::mpsc::Receiver<crate::appearance::Theme>> = None;
+        let mut interaction = Interaction::default();
+        let mut layout = Layout::default();
+        let mut keyboard_focus = false;
+        let mut attempt: Option<(
+            Abort<Result<Link>>,
+            std::sync::Arc<std::sync::atomic::AtomicU8>,
+        )> = None;
+        let mut waking: Option<Abort<bool>> = None;
+        // Relay presence: a host coming online is a signal to connect.
+        let _presence = self.watch_presence(options);
+        let mut backdrop_texture = match &*backdrop {
+            Backdrop::Pixels {
+                width,
+                height,
+                rgba,
+            } => {
+                let mut texture =
+                    creator.create_texture_static(PixelFormatEnum::RGBA32, *width, *height)?;
+                texture.update(None, rgba, *width as usize * 4)?;
+                Some(texture)
+            }
+            _ => None,
+        };
+        if let Backdrop::Metal { presenter, .. } = backdrop {
+            // The session's own layers (toolbar, stats, cursor) go.
+            for layer in crate::hdr_present::UiLayer::ALL {
+                presenter.set_layer(layer, None)?;
+            }
+        }
+        let mut commands = std::collections::VecDeque::from([first]);
+        let mut dirty = true;
+        loop {
+            WAKE_QUEUED.store(false, Ordering::Release);
+            let now = Instant::now();
+            while let Some(command) = commands.pop_front() {
+                dirty = true;
+                match command {
+                    Command::Nothing | Command::Redraw => {}
+                    Command::Attempt => {
+                        options.forward_ssh_agent = machine.agent();
+                        let stage = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+                        let reported = stage.clone();
+                        let progress = Progress(Some(std::sync::Arc::new(move |stage: Stage| {
+                            reported.fetch_max(stage as u8, Ordering::AcqRel);
+                            wake_render_loop();
+                        })));
+                        let options = options.clone();
+                        tracing::info!(address = %options.address, "connecting");
+                        attempt = Some((
+                            Abort(self.runtime.spawn(async move {
+                                let result = tokio::time::timeout(
+                                    options.connect_timeout(),
+                                    connect(&options, &progress),
+                                )
+                                .await
+                                .map_err(|_| {
+                                    anyhow::anyhow!("connection timed out")
+                                        .context(crate::connection::Failure::Unreachable)
+                                })
+                                .and_then(|result| result);
+                                wake_render_loop();
+                                result
+                            })),
+                            stage,
+                        ));
+                    }
+                    Command::Close => return Ok(Next::Close),
+                    Command::SignIn => return Ok(Next::SignIn),
+                    Command::Wake => {
+                        if let Some((profile, profiles)) = wake.clone() {
+                            waking = Some(Abort(self.runtime.spawn(async move {
+                                // The existing Wake: magic packets, then wait
+                                // (bounded) for the desktop to answer.
+                                let awake = crate::wake::wake_saved(
+                                    profile,
+                                    profiles,
+                                    Duration::from_secs(120),
+                                    |status| tracing::info!(%status, "waking the desktop"),
+                                )
+                                .await
+                                .unwrap_or_else(|error| {
+                                    tracing::warn!(error = format!("{error:#}"), "wake failed");
+                                    false
+                                });
+                                wake_render_loop();
+                                awake
+                            })));
+                        }
+                    }
+                    Command::Copy => {
+                        if let Some(detail) = machine.detail() {
+                            let _ = video.clipboard().set_clipboard_text(detail);
+                        }
+                    }
+                }
+            }
+            if let Some((task, stage)) = &attempt {
+                let reached = match stage.load(Ordering::Acquire) {
+                    2 => Some(Stage::Starting),
+                    1 => Some(Stage::SigningIn),
+                    _ => None,
+                };
+                if let Some(reached) = reached {
+                    commands.push_back(machine.stage(reached));
+                }
+                if task.0.is_finished() {
+                    let (task, _) = attempt.take().expect("attempt checked above");
+                    let result = self
+                        .runtime
+                        .block_on(async { (&mut { task }.0).await })
+                        .map_err(anyhow::Error::from)
+                        .and_then(|result| result);
+                    match result {
+                        Ok(link) => return Ok(Next::Connected(Box::new(link))),
+                        // Scripted runs (`--exit-after-frames`): nobody
+                        // answers the card, so the failure is the result.
+                        Err(error) if options.exit_after_frames.is_some() => {
+                            return Err(error.context("could not connect"));
+                        }
+                        Err(error) => {
+                            tracing::warn!(error = format!("{error:#}"), "connection failed");
+                            commands.push_back(machine.failed(
+                                crate::connection::failure(&error),
+                                format!("{error:#}"),
+                                now,
+                            ));
+                        }
+                    }
+                }
+            }
+            if waking.as_ref().is_some_and(|task| task.0.is_finished()) {
+                let task = waking.take().expect("checked above");
+                let awake = self
+                    .runtime
+                    .block_on(async { (&mut { task }.0).await })
+                    .unwrap_or(false);
+                commands.push_back(machine.woke(awake));
+            }
+            while let Ok(signal) = self.signals.try_recv() {
+                tracing::debug!(?signal, "reconnect signal");
+                commands.push_back(machine.signal(signal, now));
+            }
+            if machine.fallback_at().is_some_and(|at| at <= now) {
+                commands.push_back(machine.signal(Signal::Fallback, now));
+            }
+            if let Some(next) = theme_refresh
+                .as_ref()
+                .and_then(|refresh| refresh.try_recv().ok())
+            {
+                theme = next;
+                theme_refresh = None;
+                dirty = true;
+            }
+            if !commands.is_empty() {
+                continue;
+            }
+            if dirty {
+                dirty = false;
+                let view = machine.view(&context);
+                let output = canvas.output_size().map_err(anyhow::Error::msg)?;
+                let window_size = canvas.window().size();
+                let scale = output.0 as f32 / window_size.0.max(1) as f32;
+                let shown = Interaction {
+                    focus: interaction.focus.filter(|_| keyboard_focus),
+                    ..interaction
+                };
+                let (image, placed) =
+                    card.render(&view, shown, Palette::of(theme), output, scale)?;
+                layout = placed;
+                draw_between(
+                    canvas,
+                    &creator,
+                    backdrop,
+                    backdrop_texture.as_mut(),
+                    &image,
+                    theme,
+                )?;
+            }
+            // Sleep until something happens: input, a wake from an attempt,
+            // a signal or a theme read. Only the bounded fallback retry has
+            // a deadline (see `crate::connection::fallback_delay`).
+            let event = match machine.fallback_at() {
+                Some(at) => {
+                    let wait = at.saturating_duration_since(Instant::now());
+                    pump.wait_event_timeout(wait.as_millis().clamp(1, u128::from(u32::MAX)) as u32)
+                }
+                None => Some(pump.wait_event()),
+            };
+            let scale = {
+                let output = canvas.output_size().map_err(anyhow::Error::msg)?;
+                output.0 as f32 / canvas.window().size().0.max(1) as f32
+            };
+            let at = |x: i32, y: i32| ((x as f32 * scale) as i32, (y as f32 * scale) as i32);
+            for event in event.into_iter().chain(pump.poll_iter()) {
+                match event {
+                    SdlEvent::Quit { .. } => return Ok(Next::Close),
+                    SdlEvent::Window { win_event, .. } => match win_event {
+                        WindowEvent::Close => return Ok(Next::Close),
+                        WindowEvent::FocusGained => {
+                            commands.push_back(machine.signal(Signal::FocusGained, Instant::now()));
+                            if theme_refresh.is_none() {
+                                // Reading the system theme can take a moment.
+                                let (sender, receiver) = std::sync::mpsc::channel();
+                                theme_refresh = Some(receiver);
+                                std::thread::spawn(move || {
+                                    let _ = sender.send(crate::appearance::Theme::system());
+                                    wake_render_loop();
+                                });
+                            }
+                        }
+                        WindowEvent::Leave => {
+                            if interaction.hover.take().is_some() {
+                                dirty = true;
+                            }
+                        }
+                        _ => dirty = true,
+                    },
+                    SdlEvent::MouseMotion { x, y, .. } => {
+                        let (x, y) = at(x, y);
+                        let hover = layout.hit(x, y);
+                        if hover != interaction.hover {
+                            interaction.hover = hover;
+                            dirty = true;
+                        }
+                    }
+                    SdlEvent::MouseButtonDown {
+                        mouse_btn: MouseButton::Left,
+                        x,
+                        y,
+                        ..
+                    } => {
+                        let (x, y) = at(x, y);
+                        interaction.pressed = layout.hit(x, y);
+                        interaction.hover = interaction.pressed;
+                        keyboard_focus = false;
+                        dirty = true;
+                    }
+                    SdlEvent::MouseButtonUp {
+                        mouse_btn: MouseButton::Left,
+                        x,
+                        y,
+                        ..
+                    } => {
+                        let (x, y) = at(x, y);
+                        let released = layout.hit(x, y);
+                        if let Some(action) = interaction.pressed.take()
+                            && released == Some(action)
+                        {
+                            commands.push_back(machine.act(action));
+                        }
+                        dirty = true;
+                    }
+                    SdlEvent::KeyDown {
+                        keycode: Some(key),
+                        keymod,
+                        repeat: false,
+                        ..
+                    } => match key {
+                        Keycode::Escape => commands.push_back(machine.escape()),
+                        Keycode::Return | Keycode::KpEnter => {
+                            let action = if keyboard_focus {
+                                interaction.focus
+                            } else {
+                                machine.view(&context).primary()
+                            };
+                            if let Some(action) = action {
+                                commands.push_back(machine.act(action));
+                            }
+                        }
+                        Keycode::Space if keyboard_focus => {
+                            if let Some(action) = interaction.focus {
+                                commands.push_back(machine.act(action));
+                            }
+                        }
+                        Keycode::Tab => {
+                            let order = layout.order();
+                            if !order.is_empty() {
+                                let current = interaction
+                                    .focus
+                                    .filter(|_| keyboard_focus)
+                                    .and_then(|focus| order.iter().position(|a| *a == focus));
+                                let back = keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD);
+                                let next = match (current, back) {
+                                    (None, false) => 0,
+                                    (None, true) => order.len() - 1,
+                                    (Some(index), false) => (index + 1) % order.len(),
+                                    (Some(index), true) => (index + order.len() - 1) % order.len(),
+                                };
+                                interaction.focus = Some(order[next]);
+                                keyboard_focus = true;
+                                dirty = true;
+                            }
+                        }
+                        Keycode::C
+                            if keymod.intersects(
+                                Mod::LGUIMOD | Mod::RGUIMOD | Mod::LCTRLMOD | Mod::RCTRLMOD,
+                            ) =>
+                        {
+                            commands.push_back(machine.act(Action::Copy));
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Follow the host's signed relay presence while not connected; its
+    /// turning online is a [`Signal::HostOnline`].
+    fn watch_presence(&self, options: &Options) -> Option<(Abort<()>, Abort<()>)> {
+        let relay = options.relay.clone()?;
+        let (pairing, _) = options.credential().ok()?;
+        let endpoint = crate::relay::Endpoint {
+            url: relay,
+            fingerprint: options.relay_fingerprint.clone(),
+            key: options.relay_key.clone(),
+        };
+        let (sender, mut receiver) = tokio::sync::watch::channel(crate::presence::State::Unknown);
+        let watch = self.runtime.spawn(crate::presence::watch(
+            endpoint,
+            pairing.fingerprint,
+            sender,
+        ));
+        let signals = self.signal_sender.clone();
+        let forward = self.runtime.spawn(async move {
+            while receiver.changed().await.is_ok() {
+                if *receiver.borrow_and_update() == crate::presence::State::Online {
+                    if signals.send(crate::connection::Signal::HostOnline).is_err() {
+                        break;
+                    }
+                    wake_render_loop();
+                }
+            }
+        });
+        Some((Abort(watch), Abort(forward)))
+    }
+}
+
+/// Present the card: over the retained Metal frame as a UI layer, or on the
+/// SDL canvas over the last frame's pixels.
+fn draw_between(
+    canvas: &mut sdl2::render::Canvas<sdl2::video::Window>,
+    creator: &sdl2::render::TextureCreator<sdl2::video::WindowContext>,
+    backdrop: &mut Backdrop,
+    pixels: Option<&mut sdl2::render::Texture<'_>>,
+    image: &crate::connection_card::Image,
+    theme: crate::appearance::Theme,
+) -> Result<()> {
+    let output = canvas.output_size().map_err(anyhow::Error::msg)?;
+    if let Backdrop::Metal { presenter, frame } = backdrop {
+        let (width, height) = image.size();
+        let outcome = image.surface.with_lock(|rgba| {
+            presenter.set_layer(
+                crate::hdr_present::UiLayer::Card,
+                Some(&crate::hdr_present::Overlay {
+                    rect: Rect::new(0, 0, width, height),
+                    width,
+                    height,
+                    stride: image.surface.pitch() as usize,
+                    rgba,
+                }),
+            )
+        });
+        let destination = fit(frame.width, frame.height, output);
+        let presented = outcome.and_then(|()| match &frame.surface {
+            Some(surface) => presenter.present_surface(surface, destination, &[], output),
+            None => {
+                let hdr = frame
+                    .hdr
+                    .as_ref()
+                    .context("missing high-precision planes")?;
+                presenter.present(
+                    &crate::hdr_present::P010Frame {
+                        width: frame.width,
+                        height: frame.height,
+                        y: &hdr.y,
+                        uv: &hdr.uv,
+                        y_stride: hdr.y_stride,
+                        uv_stride: hdr.uv_stride,
+                    },
+                    destination,
+                    &[],
+                    output,
+                )
+            }
+        });
+        match presented {
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                // Without its layer the SDL canvas below shows the card.
+                tracing::info!(
+                    error = format!("{error:#}"),
+                    "last frame dropped from the card"
+                );
+                *backdrop = Backdrop::None;
+            }
+        }
+    }
+    canvas.set_logical_size(0, 0)?;
+    canvas.set_draw_color(if pixels.is_some() {
+        sdl2::pixels::Color::RGB(12, 15, 20)
+    } else {
+        theme.surface
+    });
+    canvas.clear();
+    if let Some(texture) = pixels {
+        canvas
+            .copy(texture, None, None)
+            .map_err(anyhow::Error::msg)?;
+    }
+    let mut overlay = creator.create_texture_from_surface(&image.surface)?;
+    overlay.set_blend_mode(sdl2::render::BlendMode::Blend);
+    canvas
+        .copy(&overlay, None, None)
+        .map_err(anyhow::Error::msg)?;
+    // Test hook: the window exactly as drawn, for checking the card in the
+    // real window (HiDPI, theme) without screen capture.
+    if let Some(path) = std::env::var_os("TELEPORT_CARD_SNAPSHOT") {
+        let (width, height) = output;
+        let mut rgb = canvas
+            .read_pixels(None, PixelFormatEnum::RGB24)
+            .map_err(anyhow::Error::msg)?;
+        save_bmp(std::path::Path::new(&path), width, height, &mut rgb)?;
+    }
+    canvas.present();
+    Ok(())
+}
+
+/// The largest rectangle of the frame's aspect centred in `output`.
+fn fit(width: u32, height: u32, output: (u32, u32)) -> Rect {
+    let scale = (output.0 as f64 / width.max(1) as f64).min(output.1 as f64 / height.max(1) as f64);
+    let w = (width as f64 * scale).round().max(1.0) as u32;
+    let h = (height as f64 * scale).round().max(1.0) as u32;
+    Rect::new(
+        ((output.0 - w.min(output.0)) / 2) as i32,
+        ((output.1 - h.min(output.1)) / 2) as i32,
+        w,
+        h,
+    )
+}
+
 /// How a session ended.
-#[derive(Debug, PartialEq, Eq)]
 enum SessionEnd {
     Closed,
     /// The toolbar's Reconnect.
     Reconnect,
     /// The Stream settings panel applies settings fixed at connect; the
-    /// status for the connecting window.
+    /// status for the connection card.
     Restart(String),
+    /// The connection dropped or the host ended the session; the window
+    /// stays open.
+    Stopped(Box<Stopped>),
+}
+
+struct Stopped {
+    ended: crate::connection::Ended,
+    /// The technical reason, behind the card's Details.
+    detail: String,
+    backdrop: Backdrop,
+}
+
+/// What the connection card is drawn over: the session's last frame.
+enum Backdrop {
+    None,
+    /// The window as it last showed the video (SDL presentation).
+    Pixels {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    /// Metal presentation: its layer and the last frame stay; the card is a
+    /// UI layer over them.
+    Metal {
+        presenter: Box<crate::hdr_present::HdrPresenter>,
+        frame: Box<media::Image>,
+    },
 }
 
 /// Checks and decoder probes before connecting (with `options` as they are
@@ -1183,156 +2059,6 @@ fn prepare(options: &Options) -> Result<()> {
     )?;
     client_decoders(options);
     Ok(())
-}
-
-fn connect_window(
-    options: &Options,
-    runtime: &Runtime,
-    previous: Option<&str>,
-) -> Result<Option<Link>> {
-    let (sdl, video) = crate::windowing::init()?;
-    let ttf = sdl2::ttf::init().map_err(anyhow::Error::msg)?;
-    let font = ttf
-        .load_font(crate::launcher::font_path()?, 18)
-        .map_err(anyhow::Error::msg)?;
-    let window = video
-        .window("Teleport - Connecting", 760, 275)
-        .position_centered()
-        .build()?;
-    let window = crate::windowing::with_icon(window);
-    let mut canvas = crate::windowing::software(window)?;
-    let creator = canvas.texture_creator();
-    let mut pump = sdl.event_pump().map_err(anyhow::Error::msg)?;
-    let mut status = previous
-        .unwrap_or("Connecting securely to your host…")
-        .to_owned();
-    let mut retry_at = Instant::now();
-    let mut failures = 0_u32;
-    let mut task: Option<tokio::task::JoinHandle<Result<Link>>> = None;
-    loop {
-        for event in pump.poll_iter() {
-            if let SdlEvent::MouseButtonDown {
-                mouse_btn: MouseButton::Left,
-                x,
-                y,
-                ..
-            } = event
-            {
-                if Rect::new(18, 205, 150, 42).contains_point((x, y)) {
-                    if let Some(task) = task.take() {
-                        task.abort();
-                    }
-                    retry_at = Instant::now();
-                    status = "Retrying connection…".into();
-                }
-                if Rect::new(188, 205, 150, 42).contains_point((x, y)) {
-                    if let Some(task) = task.take() {
-                        task.abort();
-                    }
-                    return Ok(None);
-                }
-            }
-            if matches!(
-                event,
-                SdlEvent::Quit { .. }
-                    | SdlEvent::KeyDown {
-                        keycode: Some(Keycode::Escape),
-                        ..
-                    }
-            ) {
-                if let Some(task) = task {
-                    task.abort();
-                }
-                return Ok(None);
-            }
-        }
-        if task.is_none() && Instant::now() >= retry_at {
-            let options = options.clone();
-            task = Some(runtime.spawn(async move {
-                tokio::time::timeout(options.connect_timeout(), connect(&options))
-                    .await
-                    .context("connection timed out; check UDP 4443 and host address")?
-            }));
-        }
-        if task.as_ref().is_some_and(|t| t.is_finished()) {
-            match runtime.block_on(task.take().unwrap())? {
-                Ok(link) => return Ok(Some(link)),
-                Err(error) => {
-                    status = format!("{error:#}");
-                    tracing::warn!(%error, "connection failed");
-                    if options.reconnect {
-                        // A brief network blip should cost well under a second;
-                        // a host that is down is polled every 3 s at most.
-                        let delay = Duration::from_millis(250)
-                            .saturating_mul(1 << failures.min(4))
-                            .min(Duration::from_secs(3));
-                        failures += 1;
-                        retry_at = Instant::now() + delay;
-                    } else {
-                        retry_at = Instant::now() + Duration::from_secs(86400);
-                    }
-                }
-            }
-        }
-        canvas.set_draw_color(sdl2::pixels::Color::RGB(18, 23, 32));
-        canvas.clear();
-        for (row, text) in [
-            match options.effective_route() {
-                Ok(crate::relay::Route::Auto) => {
-                    format!("Connecting to {} (direct, then relay)", options.address)
-                }
-                Ok(crate::relay::Route::Relay) => {
-                    format!("Connecting to {} through the relay", options.address)
-                }
-                _ => format!("Connecting to {}", options.address),
-            },
-            status.chars().take(85).collect(),
-            if options.reconnect {
-                "Retries automatically. Close this window or press Esc to cancel.".into()
-            } else {
-                "Close this window to return. Use --reconnect for automatic retries.".into()
-            },
-        ]
-        .iter()
-        .enumerate()
-        {
-            let surface = font
-                .render(text)
-                .blended(sdl2::pixels::Color::RGB(225, 232, 245))?;
-            let texture = creator.create_texture_from_surface(&surface)?;
-            canvas
-                .copy(
-                    &texture,
-                    None,
-                    Rect::new(
-                        18,
-                        30 + row as i32 * 48,
-                        surface.width().min(724),
-                        surface.height(),
-                    ),
-                )
-                .map_err(anyhow::Error::msg)?;
-        }
-        for (x, label) in [(18, "Retry now"), (188, "Cancel")] {
-            canvas.set_draw_color(sdl2::pixels::Color::RGB(38, 61, 87));
-            canvas
-                .fill_rect(Rect::new(x, 205, 150, 42))
-                .map_err(anyhow::Error::msg)?;
-            let surface = font
-                .render(label)
-                .blended(sdl2::pixels::Color::RGB(230, 237, 248))?;
-            let texture = creator.create_texture_from_surface(&surface)?;
-            canvas
-                .copy(
-                    &texture,
-                    None,
-                    Rect::new(x + 12, 215, surface.width(), surface.height()),
-                )
-                .map_err(anyhow::Error::msg)?;
-        }
-        canvas.present();
-        std::thread::sleep(Duration::from_millis(30));
-    }
 }
 
 /// When each `Update::Pong` arrived, stamped by the update reader so the
@@ -1727,11 +2453,15 @@ fn sdr_presenter(
     }
 }
 
+/// One session in the window (none for headless runs). The window outlives
+/// it: a dropped connection returns [`SessionEnd::Stopped`] with the last
+/// frame, and the caller shows the connection card in the same window.
 fn run_session(
     options: &mut Options,
     runtime: &Runtime,
     link: Link,
     layout: &mut multi_display::Layout,
+    window: Option<&mut SessionWindow>,
 ) -> Result<SessionEnd> {
     let session_path = link.path;
     tracing::info!(path = session_path.as_str(), width = link.desktop.width, height = link.desktop.height, source = %link.desktop.source, "desktop connected; Ctrl+Alt+Q quits locally");
@@ -1740,11 +2470,7 @@ fn run_session(
     }
     // Choose the presentation format from the actual renderer, not the decoder
     // name. NV12 is useful only when SDL can convert it with its GPU renderer.
-    let mut window_state = if options.headless_frames.is_none() {
-        Some(session_window(options)?)
-    } else {
-        None
-    };
+    let mut window_state = window;
     let prefer_nv12 = if let Some((_, _, canvas)) = window_state.as_mut() {
         // Any accelerated renderer that passes the NV12 probe (OpenGL on Linux,
         // Metal on macOS) converts on the GPU; RGB24 would cost a CPU
@@ -1763,6 +2489,7 @@ fn run_session(
         link.desktop.dynamic_range == protocol::DynamicRange::Sdr
     };
     let stream_stats = std::sync::Arc::new(crate::stats::StreamStats::default());
+    crate::prometheus::client::attach(&stream_stats);
     stream_stats
         .stream_fps
         .store(link.desktop.fps.into(), Ordering::Relaxed);
@@ -1956,11 +2683,13 @@ fn run_session(
     // (it may never come if the host cannot watch its cursor); readiness
     // still waits for the requested monitor and video configuration.
     let local_cursor = desktop.local_cursor && !options.embedded_cursor;
-    if desktop.keyframe_requests {
+    // macOS hosts take keyframe requests from no one, but privacy mode
+    // from the features message.
+    if sends_features(&desktop, options.privacy) {
         send(
             &events,
             Event::ClientFeatures {
-                keyframe_requests: true,
+                keyframe_requests: desktop.keyframe_requests,
                 pointer_datagrams,
                 local_cursor,
                 // Played on the local controller (headless runs log it).
@@ -1976,11 +2705,16 @@ fn run_session(
                 guests: desktop.guests,
                 // Checked against a shared stream's format in connect_via.
                 video_formats: !options.smoke_legacy_formats,
+                // Removed on purpose: Update::SessionEnded says why.
+                session_end: true,
             },
         )?;
     }
-    if options.privacy && !desktop.privacy_mode {
-        tracing::warn!("this host does not offer privacy mode; its monitors stay on");
+    if options.privacy
+        && let Some(text) = privacy_refusal(&desktop)
+    {
+        tracing::warn!("{text}");
+        let _ = local_notices.try_send(Update::Notice { text: text.into() });
     }
     if options.virtual_monitor && !desktop.virtual_monitor {
         tracing::warn!("this host cannot add a virtual monitor");
@@ -2522,6 +3256,7 @@ fn run_session(
                     warning_count += 1;
                     tracing::warn!(%text, "session warning");
                 }
+                crate::prometheus::client::second(count as u64, probe_rtts.last().copied());
                 if let Some(recorder) = recorder.as_mut() {
                     recorder.stream(stream_description(
                         &desktop,
@@ -2679,24 +3414,25 @@ fn run_session(
         }
         return Ok(SessionEnd::Closed);
     }
-    let (sdl, video, mut canvas) = window_state.take().context("session window missing")?;
+    let (sdl, video, canvas) = window_state.take().context("session window missing")?;
+    let (sdl, video) = (&*sdl, &*video);
     // Rebind after moving the canvas so the presenter always drops first,
     // while its SDL window and renderer-owned GL context are still alive.
     #[cfg(target_os = "linux")]
     let mut zero_copy = zero_copy;
     #[cfg(windows)]
     let mut d3d11 = d3d11;
-    let presentation = configure_presentation(&video, &canvas, options.vsync);
+    let presentation = configure_presentation(video, canvas, options.vsync);
     tracing::info!(presentation, "session presentation sync");
     // Dropped with the session: the host removes its pads when it ends.
-    let mut controllers = controllers::Controllers::new(&sdl, options.gamepad_type);
+    let mut controllers = controllers::Controllers::new(sdl, options.gamepad_type);
     #[cfg(target_os = "macos")]
     let mut receiver = controllers
         .available()
         .then(xow::Bridge::installed)
         .flatten();
     let mut graphics_name =
-        graphics_renderer(&video).unwrap_or_else(|| "Not exposed by this backend".into());
+        graphics_renderer(video).unwrap_or_else(|| "Not exposed by this backend".into());
     tracing::info!(graphics = %graphics_name, "local graphics device");
     if ["llvmpipe", "softpipe", "software rasterizer"]
         .iter()
@@ -2821,7 +3557,7 @@ fn run_session(
     let mut placement: Option<crate::fullscreen::Placement> = None;
     if displays.wanted() && desktop.multimonitor {
         placement = Some(crate::fullscreen::Placement::capture(canvas.window()));
-        let restore = displays.reconnect(&video, canvas.window_mut());
+        let restore = displays.reconnect(video, canvas.window_mut());
         if let Err(error) = restore {
             displays.stop();
             if let Some(saved) = placement.take() {
@@ -2882,6 +3618,12 @@ fn run_session(
     let mut settings_view: Option<(Rect, usize)> = None;
     // Settings that need a reconnect, applied: the connecting window's status.
     let mut restart: Option<String> = None;
+    // The connection dropped, or the host ended the session on purpose.
+    let mut stopped: Option<anyhow::Error> = None;
+    let mut host_ended: Option<(protocol::EndReason, Option<String>)> = None;
+    if options.resume_keyboard_capture {
+        notice = toggle_keyboard_capture(&mut keyboard_capture, Some(canvas.window().clone()));
+    }
     'running: loop {
         if snapshot_after.is_some_and(|after| total_frames as u64 >= after) {
             snapshot_after = None;
@@ -2968,7 +3710,7 @@ fn run_session(
         }
         remote_cursor.apply(over_video, pointer_lock.active());
         if !switching
-            && let Err(error) = displays.rebuild_if_due(&video, canvas.window(), &desktop, runtime)
+            && let Err(error) = displays.rebuild_if_due(video, canvas.window(), &desktop, runtime)
         {
             displays.stop();
             notice = format!("Could not restore additional displays: {error}");
@@ -2988,14 +3730,36 @@ fn run_session(
             notice = "Microphone stopped; reconnect to retry".into();
             microphone = None;
         }
-        check_network(&mut network, runtime)?;
-        ensure!(
-            !awaiting_initial || initial_settings_started.elapsed() < Duration::from_secs(15),
-            "host did not apply the requested display/video settings within 15 seconds"
-        );
+        // The window stays either way: the caller shows the connection card
+        // over the last frame.
+        match network_end(&mut network, &mut updates, runtime) {
+            None => (),
+            Some(NetworkEnd::ByHost(reason, text)) => {
+                tracing::info!(
+                    ?reason,
+                    text = text.as_deref().unwrap_or_default(),
+                    "the host ended this session"
+                );
+                host_ended = Some((reason, text));
+                break 'running;
+            }
+            Some(NetworkEnd::Lost(error)) => {
+                stopped = Some(error);
+                break 'running;
+            }
+        }
+        // A failure bound, not a wait: the host acknowledges the settings
+        // with `Update::Desktop`; one that never does is the host's doing
+        // (the card says it can't stream them), not this device's.
+        if awaiting_initial && initial_settings_started.elapsed() >= Duration::from_secs(15) {
+            return Err(anyhow::anyhow!(
+                "host did not apply the requested display/video settings within 15 seconds"
+            )
+            .context(crate::connection::Failure::Unsupported));
+        }
         if last_display_poll.elapsed() >= DISPLAY_POLL {
             last_display_poll = Instant::now();
-            local_display = stream_settings::LocalDisplay::of_window(&canvas);
+            local_display = stream_settings::LocalDisplay::of_window(canvas);
             // Moved to another display, mode changed, resized or fullscreen
             // toggled: follow it once it settles and only if the stream changes.
             if let Some(negotiation) = negotiation.as_mut()
@@ -3138,6 +3902,15 @@ fn run_session(
                 Update::Notice { text } => {
                     tracing::info!(%text, "host notice");
                     notice = text.chars().take(160).collect();
+                }
+                Update::SessionEnded { reason, text } => {
+                    tracing::info!(
+                        ?reason,
+                        text = text.as_deref().unwrap_or_default(),
+                        "the host ended this session"
+                    );
+                    host_ended = Some((reason, text));
+                    break 'running;
                 }
                 Update::Cursor { cursor } => {
                     auto_lock.host_cursor(cursor.is_none());
@@ -3542,10 +4315,10 @@ fn run_session(
                         if !chrome.fullscreen() {
                             placement =
                                 Some(crate::fullscreen::Placement::capture(canvas.window()));
-                            crate::fullscreen::enter(canvas.window_mut(), &video, local)?;
+                            crate::fullscreen::enter(canvas.window_mut(), video, local)?;
                             chrome.set_fullscreen(true);
                         }
-                        if let Err(error) = displays.start(&video, local, &desktop, runtime) {
+                        if let Err(error) = displays.start(video, local, &desktop, runtime) {
                             displays.stop();
                             notice = format!("Additional displays unavailable: {error}");
                         }
@@ -3620,10 +4393,10 @@ fn run_session(
                                 .window()
                                 .display_index()
                                 .map_err(anyhow::Error::msg)?;
-                            crate::fullscreen::enter(canvas.window_mut(), &video, local)?;
+                            crate::fullscreen::enter(canvas.window_mut(), video, local)?;
                             chrome.set_fullscreen(true);
                             if desktop.multimonitor
-                                && let Err(error) = displays.start(&video, local, &desktop, runtime)
+                                && let Err(error) = displays.start(video, local, &desktop, runtime)
                             {
                                 displays.stop();
                                 notice = format!("Additional displays unavailable: {error}");
@@ -4251,7 +5024,7 @@ fn run_session(
                 #[cfg(target_os = "linux")]
                 if !ZeroCopy::draw_or_download(
                     &mut zero_copy,
-                    &mut canvas,
+                    canvas,
                     _frame,
                     destination,
                     &pipeline,
@@ -4697,6 +5470,7 @@ fn run_session(
                     warning_count += 1;
                     tracing::warn!(%text, "session warning");
                 }
+                crate::prometheus::client::second(total_frames as u64, rtt);
                 if let Some(recorder) = recorder.as_mut() {
                     recorder.stream(stream_description(
                         &desktop,
@@ -4783,7 +5557,7 @@ fn run_session(
                 let latency =
                     rtt.map_or_else(|| "— ms".into(), |v| format!("{} ms", v.as_millis()));
                 state.draw(
-                    &mut canvas,
+                    canvas,
                     window_size.0,
                     theme,
                     |canvas, label, rect, color| {
@@ -4801,12 +5575,7 @@ fn run_session(
                     &latency,
                 )?;
             } else {
-                crate::appearance::rounded(
-                    &mut canvas,
-                    reveal_rect(window_size.0),
-                    theme.accent,
-                    2,
-                )?;
+                crate::appearance::rounded(canvas, reveal_rect(window_size.0), theme.accent, 2)?;
             }
         }
         let mut toast_text = if notice_fresh {
@@ -4930,7 +5699,7 @@ fn run_session(
             // Notices and control hints share one slot.
             if let Some(panel) = placed.toast {
                 text_panel(
-                    &mut canvas,
+                    canvas,
                     panel,
                     theme.background,
                     theme.border,
@@ -4941,7 +5710,7 @@ fn run_session(
             // G22: concise warnings over the top left of the video.
             if let Some(panel) = placed.warnings {
                 text_panel(
-                    &mut canvas,
+                    canvas,
                     panel,
                     Color::RGB(48, 26, 18),
                     Color::RGB(214, 128, 60),
@@ -4953,7 +5722,7 @@ fn run_session(
             if let Some(panel) = placed.guests {
                 let lines: Vec<&str> = guest_lines.iter().map(String::as_str).collect();
                 text_panel(
-                    &mut canvas,
+                    canvas,
                     panel,
                     Color::RGB(16, 30, 50),
                     Color::RGB(88, 160, 232),
@@ -4991,13 +5760,7 @@ fn run_session(
                 "F8 stats"
             });
             if !metal || snapshot_request.window {
-                stats_panel.draw(
-                    &mut canvas,
-                    &creator,
-                    &mut session_fonts,
-                    &mut text_cache,
-                    panel,
-                )?;
+                stats_panel.draw(canvas, &creator, &mut session_fonts, &mut text_cache, panel)?;
             }
         }
         let mut metal_cursor = None;
@@ -5038,7 +5801,7 @@ fn run_session(
         }
         if snapshot_request.window {
             snapshot_request.window = false;
-            notice = match save_window_snapshot(&mut canvas) {
+            notice = match save_window_snapshot(canvas) {
                 Ok(path) => format!(
                     "Window saved ({}x{} pt, {}x{} px): {}",
                     window_size.0,
@@ -5060,7 +5823,7 @@ fn run_session(
                     } else {
                         reveal_rect(window_size.0)
                     };
-                    let pixels = read_hdr_overlay(&mut canvas, rect, window_size)?;
+                    let pixels = read_hdr_overlay(canvas, rect, window_size)?;
                     presenter.set_layer(UiLayer::Chrome, Some(&pixels.overlay()))?;
                     metal_chrome = Some(chrome_key);
                 }
@@ -5070,7 +5833,7 @@ fn run_session(
                         .zip(panels)
                     {
                         let pixels = rect
-                            .map(|r| read_hdr_overlay(&mut canvas, r, window_size))
+                            .map(|r| read_hdr_overlay(canvas, r, window_size))
                             .transpose()?;
                         presenter.set_layer(
                             layer,
@@ -5232,6 +5995,70 @@ fn run_session(
         "frame pacing summary"
     );
     let _ = events.try_send(Event::ReleaseAll);
+    // Nothing stays pressed locally either; the next session in this window
+    // takes the keyboard again if it had it.
+    controllers.release_all();
+    options.resume_keyboard_capture = keyboard_capture.active();
+    if stopped.is_some() || host_ended.is_some() {
+        let backdrop = match (hdr_presenter.take(), hdr_frame.take()) {
+            (Some(presenter), Some(frame)) => Backdrop::Metal {
+                presenter: Box::new(presenter),
+                frame: Box::new(frame),
+            },
+            _ => (|| -> Result<Backdrop> {
+                // Draw the last frame alone and keep a copy of it.
+                canvas.set_logical_size(0, 0)?;
+                canvas.set_draw_color(sdl2::pixels::Color::RGB(12, 15, 20));
+                canvas.clear();
+                let output = canvas.output_size().map_err(anyhow::Error::msg)?;
+                let destination = chrome.video_rect(output, size);
+                #[allow(unused_mut)]
+                let mut drawn = false;
+                if let Some(texture) = &texture {
+                    canvas
+                        .copy(texture, None, destination)
+                        .map_err(anyhow::Error::msg)?;
+                    drawn = true;
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(frame) = gpu_frame.as_ref() {
+                    drawn |= ZeroCopy::draw_or_download(
+                        &mut zero_copy,
+                        canvas,
+                        frame,
+                        destination,
+                        &pipeline,
+                    )?;
+                }
+                if !drawn {
+                    return Ok(Backdrop::None);
+                }
+                let rgba = canvas
+                    .read_pixels(None, PixelFormatEnum::RGBA32)
+                    .map_err(anyhow::Error::msg)?;
+                Ok(Backdrop::Pixels {
+                    width: output.0,
+                    height: output.1,
+                    rgba,
+                })
+            })()
+            .unwrap_or_else(|error| {
+                tracing::debug!(error = format!("{error:#}"), "last frame not kept");
+                Backdrop::None
+            }),
+        };
+        let ended = stopped_by(host_ended);
+        let detail = stopped.map_or_else(
+            || "the host ended this session".to_owned(),
+            |error| format!("{error:#}"),
+        );
+        tracing::warn!(%detail, "session stopped; the window stays open");
+        return Ok(SessionEnd::Stopped(Box::new(Stopped {
+            ended,
+            detail,
+            backdrop,
+        })));
+    }
     // Disconnect also triggers host-side release of every held key/button.
     Ok(match restart {
         Some(status) => SessionEnd::Restart(status),
@@ -6060,12 +6887,47 @@ fn text_pixel_rect(rect: Rect, logical: (u32, u32), output: (u32, u32)) -> Rect 
     )
 }
 
+/// An error once the session's network task ended: always marked
+/// [`crate::connection::Lost`], so the window reconnects rather than giving up.
 fn check_network(network: &mut Network, runtime: &Runtime) -> Result<()> {
     if network.0.is_finished() {
-        runtime.block_on(&mut network.0)??;
-        anyhow::bail!("network session ended");
+        let result = match runtime.block_on(&mut network.0) {
+            Ok(Ok(())) => Err(anyhow::anyhow!("network session ended")),
+            Ok(Err(error)) => Err(error),
+            Err(error) => Err(error.into()),
+        };
+        return result.context(crate::connection::Lost);
     }
     Ok(())
+}
+
+/// How a session's network task ended, once it has.
+#[derive(Debug)]
+enum NetworkEnd {
+    /// It received `Update::SessionEnded` before the connection went.
+    ByHost(protocol::EndReason, Option<String>),
+    /// Without a word from the host: a drop ([`check_network`]).
+    Lost(anyhow::Error),
+}
+
+/// [`check_network`] for the session loop, which checks the network before
+/// it reads the update queue: a host that ends a session publishes
+/// `SessionEnded` and then closes, so the network task may already have
+/// ended with the host's word still queued. Every update the task received
+/// is in the queue once it has ended (it sends before it reads on), so the
+/// queue is read to the end here and a `SessionEnded` in it decides.
+fn network_end(
+    network: &mut Network,
+    updates: &mut mpsc::Receiver<Update>,
+    runtime: &Runtime,
+) -> Option<NetworkEnd> {
+    let error = check_network(network, runtime).err()?;
+    while let Ok(update) = updates.try_recv() {
+        if let Update::SessionEnded { reason, text } = update {
+            return Some(NetworkEnd::ByHost(reason, text));
+        }
+    }
+    Some(NetworkEnd::Lost(error))
 }
 
 /// Zero-copy presenter bound to the session window's GL context: CUDA→GL on
@@ -6659,9 +7521,11 @@ fn send(events: &mpsc::Sender<Event>, event: Event) -> Result<()> {
             tracing::debug!(?event, "input queue full; dropping superseded event");
             Ok(())
         }
+        // The network task is gone or stalled: the connection is lost.
         Err(error) => Err(anyhow::anyhow!(
             "input queue full or disconnected; ending session rather than losing key events: {error}"
-        )),
+        )
+        .context(crate::connection::Lost)),
     }
 }
 /// Wire number of a mouse button (X11 numbering). Back and forward only go
@@ -6675,6 +7539,34 @@ fn button(button: MouseButton, extra_buttons: bool) -> Option<u8> {
         MouseButton::X2 if extra_buttons => Some(protocol::BUTTON_FORWARD),
         _ => None,
     }
+}
+
+/// Whether to send `Event::ClientFeatures`: hosts taking keyframe requests
+/// (every Linux host) read it, macOS hosts read privacy mode from it, and
+/// hosts advertising `session_end` (macOS, Windows) read that from it.
+fn sends_features(desktop: &Desktop, privacy: bool) -> bool {
+    desktop.keyframe_requests || desktop.session_end || (privacy && desktop.privacy_mode)
+}
+
+/// Why a session that asked for privacy mode (`--privacy`, launcher "Host
+/// screen: private") does not get it; `None` if the host offers it.
+fn privacy_refusal(desktop: &Desktop) -> Option<&'static str> {
+    if desktop.privacy_mode {
+        return None;
+    }
+    Some(
+        if desktop.guests
+            && desktop
+                .access
+                .is_some_and(|access| access.role == protocol::Role::Guest)
+        {
+            "Host screen stays visible: only the desktop's owner can make it private"
+        } else if desktop.guests {
+            "Host screen stays visible: privacy mode is for the session leading the stream, or this host does not allow it (--privacy-mode request)"
+        } else {
+            "Host screen stays visible: this host does not allow privacy mode (an administrator can turn it on: Privacy mode setting, or --privacy-mode request)"
+        },
+    )
 }
 
 #[cfg(test)]
@@ -7116,5 +8008,449 @@ mod tests {
                 .downcast_ref::<DirectUnreachable>()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn privacy_reaches_macos_hosts_and_refusals_say_why() {
+        // A macOS direct host: no keyframe requests, privacy offered.
+        let mac = Desktop {
+            privacy_mode: true,
+            ..Default::default()
+        };
+        assert!(sends_features(&mac, true));
+        assert!(!sends_features(&mac, false), "nothing to say");
+        assert_eq!(privacy_refusal(&mac), None);
+        let linux = Desktop {
+            keyframe_requests: true,
+            ..Default::default()
+        };
+        assert!(sends_features(&linux, false));
+        // Not offered: one viewer (direct host) or a shared desktop's guest.
+        let off = privacy_refusal(&Desktop::default()).unwrap();
+        assert!(off.contains("--privacy-mode request"), "{off}");
+        let guest = Desktop {
+            guests: true,
+            access: Some(protocol::SessionAccess {
+                role: protocol::Role::Guest,
+                permissions: Default::default(),
+                control: protocol::ControlHolder::Host,
+                others: 0,
+            }),
+            ..Default::default()
+        };
+        assert!(privacy_refusal(&guest).unwrap().contains("owner"));
+    }
+
+    /// The host side of [`desktop_metadata`]: a `desktop` broadcast on the
+    /// origin the client reads, with `metadata` as its metadata.
+    fn announce(
+        origin: &moq_net::origin::Producer,
+        metadata: &[u8],
+    ) -> Result<(moq_net::broadcast::Producer, moq_net::track::Producer)> {
+        let mut broadcast = origin.create_broadcast("desktop", moq_net::broadcast::Route::new())?;
+        let mut track = broadcast.create_track("desktop", None)?;
+        let mut group = track.append_group()?;
+        group.write_frame(moq_net::Timestamp::now(), metadata.to_vec())?;
+        group.finish()?;
+        broadcast.set_route(moq_net::broadcast::Route::announced())?;
+        Ok((broadcast, track))
+    }
+
+    #[tokio::test]
+    async fn only_a_typed_refusal_asks_for_a_sign_in() -> Result<()> {
+        use crate::connection::{Failure, Kind, Machine, State, failure};
+        use protocol::Refusal;
+        let auto = Kind {
+            auto: true,
+            single_use: false,
+            agent: false,
+        };
+        for (refusal, state) in [
+            (Refusal::AuthRejected, State::SignIn),
+            (Refusal::Expired, State::SignIn),
+            (Refusal::SingleUseSpent, State::SignIn),
+            (Refusal::NotApproved, State::Declined(Refusal::NotApproved)),
+            (Refusal::Full, State::Declined(Refusal::Full)),
+            (Refusal::Unsupported, State::Incompatible { version: false }),
+        ] {
+            // As a host sends it (src/refusal.rs).
+            let origin = moq_net::Origin::random().produce();
+            let _published = crate::refusal::publish(
+                &origin,
+                &protocol::Refused::new(refusal, Some("Ask the host")),
+            )?;
+            let error = desktop_metadata(&origin, std::future::pending::<String>())
+                .await
+                .err()
+                .context("a refusal must fail the connection")?;
+            assert_eq!(failure(&error), Some(Failure::Refused(refusal)));
+            assert!(format!("{error:#}").contains("Ask the host"), "{error:#}");
+            let (mut machine, _) = Machine::start(auto);
+            machine.failed(failure(&error), format!("{error:#}"), Instant::now());
+            assert_eq!(machine.state(), &state, "{refusal:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_close_without_a_refusal_is_a_drop_and_tried_again() -> Result<()> {
+        use crate::connection::{Command, Failure, Kind, Machine, Signal, State, failure};
+        // An older host turning the connection away, restarting or losing
+        // the network: the connection closes before the desktop, no reason.
+        let origin = moq_net::Origin::random().produce();
+        let error = desktop_metadata(&origin, async { "closed by peer: unauthorized" })
+            .await
+            .err()
+            .context("a close must fail the connection")?;
+        assert_eq!(failure(&error), Some(Failure::Unreachable));
+        let now = Instant::now();
+        let (mut machine, _) = Machine::start(Kind {
+            auto: true,
+            single_use: false,
+            agent: false,
+        });
+        machine.failed(failure(&error), format!("{error:#}"), now);
+        assert_eq!(machine.state(), &State::Unreachable);
+        assert_eq!(
+            machine.signal(Signal::NetworkChanged, now),
+            Command::Attempt
+        );
+        // Announced, then closed before the metadata arrived: the same.
+        let origin = moq_net::Origin::random().produce();
+        let mut broadcast = origin.create_broadcast("desktop", moq_net::broadcast::Route::new())?;
+        let _track = broadcast.create_track("desktop", None)?;
+        broadcast.set_route(moq_net::broadcast::Route::announced())?;
+        let error = desktop_metadata(&origin, async { "connection lost" })
+            .await
+            .err()
+            .context("a close must fail the connection")?;
+        assert_eq!(failure(&error), Some(Failure::Unreachable));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_desktop_reads_as_one() -> Result<()> {
+        let origin = moq_net::Origin::random().produce();
+        let desktop = Desktop {
+            version: protocol::VERSION,
+            width: 1920,
+            height: 1080,
+            session_end: true,
+            ..Default::default()
+        };
+        let _host = announce(&origin, &serde_json::to_vec(&desktop)?)?;
+        let (_, read) = desktop_metadata(&origin, std::future::pending::<String>()).await?;
+        assert_eq!((read.width, read.height), (1920, 1080));
+        // Hosts that send SessionEnded only when told hear about it.
+        assert!(sends_features(&read, false));
+        Ok(())
+    }
+
+    /// A host that predates `SessionEnded` kicking this client: it sends a
+    /// notice and closes. The window cannot tell that from a drop, so it
+    /// reconnects (or offers to): the documented limitation
+    /// (docs/reconnecting.md). Nothing in the client fails on the way.
+    #[test]
+    fn an_older_host_kicking_this_client_reads_as_a_drop() -> Result<()> {
+        use crate::connection::{Command, Context as Card, Ended, Kind, Machine, State, Why};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        // Broadcasts start their own tasks on the runtime.
+        let _runtime = runtime.enter();
+        let origin = moq_net::Origin::random().produce();
+        let mut broadcast = origin.create_broadcast("desktop", moq_net::broadcast::Route::new())?;
+        let mut updates = broadcast.create_track(
+            "updates",
+            moq_net::track::Info::default().with_ordered(true),
+        )?;
+        broadcast.set_route(moq_net::broadcast::Route::announced())?;
+        let track = runtime.block_on(async {
+            origin
+                .consume()
+                .announced_broadcast("desktop")
+                .await
+                .context("not announced")?
+                .track("updates")?
+                .subscribe(None)
+                .await
+                .map_err(anyhow::Error::from)
+        })?;
+        let (sender, mut received) = mpsc::channel(4);
+        let (stopped, stop) = tokio::sync::oneshot::channel();
+        let mut network = Network(runtime.spawn(async move {
+            let result = receive_updates(track, sender, PongArrivals(Default::default())).await;
+            let _ = stopped.send(());
+            result
+        }));
+        // The kick, as such a host does it: a notice, then the connection
+        // goes (its tracks with it).
+        let mut group = updates.append_group()?;
+        group.write_frame(
+            moq_net::Timestamp::now(),
+            serde_json::to_vec(&Update::Notice {
+                text: "You were disconnected by the host".into(),
+            })?,
+        )?;
+        group.finish()?;
+        drop((updates, broadcast, origin));
+        // The network task's own signal that it ended.
+        runtime.block_on(stop)?;
+        let mut host_ended = None;
+        while let Ok(update) = received.try_recv() {
+            match update {
+                Update::SessionEnded { reason, text } => host_ended = Some((reason, text)),
+                Update::Notice { text } => assert!(text.contains("disconnected")),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let error = check_network(&mut network, &runtime)
+            .err()
+            .context("the ended network task must stop the session")?;
+        // The windowed path (`run_session`) and the error path agree.
+        assert_eq!(stopped_by(host_ended), Ended::Dropped);
+        assert_eq!(session_error(&error), Ended::Dropped);
+        let card = Card {
+            name: "Studio".into(),
+            wake: false,
+            relay: false,
+        };
+        for (auto, state) in [
+            (true, State::Reconnecting(Why::Dropped)),
+            (false, State::Lost),
+        ] {
+            let kind = Kind {
+                auto,
+                single_use: false,
+                agent: false,
+            };
+            let (mut machine, _) = Machine::start(kind);
+            machine.connected();
+            let command = machine.ended(Ended::Dropped, Some(format!("{error:#}")));
+            assert_eq!(command == Command::Attempt, auto);
+            assert_eq!(machine.state(), &state);
+            let view = machine.view(&card);
+            assert!(!view.title.is_empty() && !view.buttons.is_empty());
+        }
+        Ok(())
+    }
+
+    /// A host that ends this session on purpose: `SessionEnded`, then the
+    /// connection goes. The session loop (`run_session`) checks the network
+    /// before it reads its update queue, so the task has ended with the
+    /// host's word still queued; that word decides, as in the loop.
+    #[test]
+    fn a_session_ended_then_closed_is_the_hosts_end_not_a_drop() -> Result<()> {
+        use crate::connection::{Command, Ended, Kind, Machine};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let _runtime = runtime.enter();
+        let origin = moq_net::Origin::random().produce();
+        let mut broadcast = origin.create_broadcast("desktop", moq_net::broadcast::Route::new())?;
+        let mut updates = broadcast.create_track(
+            "updates",
+            moq_net::track::Info::default().with_ordered(true),
+        )?;
+        broadcast.set_route(moq_net::broadcast::Route::announced())?;
+        let track = runtime.block_on(async {
+            origin
+                .consume()
+                .announced_broadcast("desktop")
+                .await
+                .context("not announced")?
+                .track("updates")?
+                .subscribe(None)
+                .await
+                .map_err(anyhow::Error::from)
+        })?;
+        let (sender, mut received) = mpsc::channel(4);
+        let (stopped, stop) = tokio::sync::oneshot::channel();
+        let mut network = Network(runtime.spawn(async move {
+            let result = receive_updates(track, sender, PongArrivals(Default::default())).await;
+            let _ = stopped.send(());
+            result
+        }));
+        for update in [
+            Update::Notice {
+                text: "Someone at the host disconnected you".into(),
+            },
+            Update::SessionEnded {
+                reason: protocol::EndReason::ByHost,
+                text: Some("Someone at the host disconnected you".into()),
+            },
+        ] {
+            let mut group = updates.append_group()?;
+            group.write_frame(moq_net::Timestamp::now(), serde_json::to_vec(&update)?)?;
+            group.finish()?;
+        }
+        // The host keeps the track until the client has left (host.rs
+        // `close_after_notice`): its last word is delivered, then the
+        // connection goes.
+        updates.finish()?;
+        drop((updates, broadcast, origin));
+        runtime.block_on(stop)?;
+        // Nothing read from the queue yet: the loop's order.
+        let Some(NetworkEnd::ByHost(reason, text)) =
+            network_end(&mut network, &mut received, &runtime)
+        else {
+            panic!("the host's SessionEnded must decide");
+        };
+        assert_eq!(reason, protocol::EndReason::ByHost);
+        let ended = stopped_by(Some((reason, text)));
+        assert!(matches!(ended, Ended::ByHost { .. }), "{ended:?}");
+        let (mut machine, _) = Machine::start(Kind {
+            auto: true,
+            single_use: false,
+            agent: false,
+        });
+        machine.connected();
+        assert_ne!(machine.ended(ended, None), Command::Attempt);
+        Ok(())
+    }
+
+    /// The same close without `SessionEnded` stays a drop.
+    #[test]
+    fn a_network_end_without_the_hosts_word_is_lost() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (stopped, stop) = tokio::sync::oneshot::channel();
+        // A current-thread runtime: the task has finished by the time its
+        // signal is read.
+        let mut network = Network(runtime.spawn(async move {
+            let _ = stopped.send(());
+            Err(anyhow::anyhow!("connection lost"))
+        }));
+        let (sender, mut received) = mpsc::channel(4);
+        sender.try_send(Update::Notice {
+            text: "hello".into(),
+        })?;
+        drop(sender);
+        runtime.block_on(stop)?;
+        let Some(NetworkEnd::Lost(error)) = network_end(&mut network, &mut received, &runtime)
+        else {
+            panic!("a close without the host's word is a drop");
+        };
+        assert_eq!(session_error(&error), crate::connection::Ended::Dropped);
+        Ok(())
+    }
+
+    /// Sign in… with the launcher still there: it reads the request (and
+    /// the exit status). Once it has quit, the write fails, so the window
+    /// opens a launcher at this desktop's sign-in instead of vanishing.
+    #[test]
+    fn sign_in_reaches_a_launcher_or_opens_one() -> Result<()> {
+        // Stand-ins for the launcher's pipe: a real pipe's read end can
+        // outlive `drop` in a process another test forks meanwhile, so the
+        // broken pipe (EPIPE, what a write to a pipe without readers gets)
+        // is given directly.
+        let mut told = Vec::new();
+        tell_launcher(&mut told, "studio:4443")?;
+        assert_eq!(told, b"sign-in requested for studio:4443\n");
+        struct Gone;
+        impl std::io::Write for Gone {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let error = tell_launcher(&mut Gone, "studio:4443")
+            .err()
+            .context("a launcher that quit cannot be told")?;
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+
+        let command = launcher_at_sign_in("teleport".into(), "studio:4443", false);
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [std::ffi::OsStr::new("launcher")]
+        );
+        let envs: Vec<_> = command.get_envs().collect();
+        assert!(envs.contains(&(
+            std::ffi::OsStr::new(crate::launcher::SIGN_IN_ENV),
+            Some(std::ffi::OsStr::new("studio:4443"))
+        )));
+        assert!(envs.contains(&(std::ffi::OsStr::new("TELEPORT_LAUNCHER_SESSION"), None)));
+        assert!(envs.contains(&(std::ffi::OsStr::new(crate::launcher::PAIR_AGAIN_ENV), None)));
+        // Pair again… opens it warning that the identity changed.
+        let command = launcher_at_sign_in("teleport".into(), "studio:4443", true);
+        assert!(command.get_envs().any(|(key, value)| key
+            == std::ffi::OsStr::new(crate::launcher::PAIR_AGAIN_ENV)
+            && value.is_some()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_host_that_never_applied_the_settings_is_not_this_devices_failure() {
+        use crate::connection::{Ended, Failure, Lost};
+        let unapplied = anyhow::anyhow!("host did not apply the requested settings")
+            .context(Failure::Unsupported);
+        assert_eq!(session_error(&unapplied), Ended::Unsupported);
+        assert_eq!(session_error(&anyhow::anyhow!("decoder")), Ended::Failed);
+        assert_eq!(
+            session_error(&anyhow::anyhow!("gone").context(Lost)),
+            Ended::Dropped
+        );
+    }
+
+    /// A Mac that has not allowed Screen Recording: its refusal, as the
+    /// direct host sends it, reaches the card as "can't be shared yet",
+    /// with Try again and no retry on its own.
+    #[tokio::test]
+    async fn a_host_without_screen_recording_says_so() -> Result<()> {
+        use crate::connection::{
+            Action, Context as Card, Failure, Kind, Machine, Signal, State, failure,
+        };
+        let origin = moq_net::Origin::random().produce();
+        let mut desktop = origin.create_broadcast("desktop", moq_net::broadcast::Route::new())?;
+        let mut metadata = desktop.create_track("desktop", None)?;
+        let refused = protocol::Refused::new(
+            protocol::Refusal::HostPermission,
+            Some("This Mac does not let Teleport record its screen yet."),
+        );
+        crate::direct_host::refuse_session(async {}, &mut desktop, &mut metadata, &refused).await?;
+        let error = desktop_metadata(&origin, std::future::pending::<String>())
+            .await
+            .err()
+            .context("a refusal must fail the connection")?;
+        assert_eq!(
+            failure(&error),
+            Some(Failure::Refused(protocol::Refusal::HostPermission))
+        );
+        assert!(
+            format!("{error:#}").contains("record its screen"),
+            "{error:#}"
+        );
+        let now = Instant::now();
+        let (mut machine, _) = Machine::start(Kind {
+            auto: true,
+            single_use: false,
+            agent: false,
+        });
+        machine.failed(failure(&error), format!("{error:#}"), now);
+        assert_eq!(
+            machine.state(),
+            &State::Declined(protocol::Refusal::HostPermission)
+        );
+        assert_eq!(
+            machine.signal(Signal::NetworkChanged, now),
+            crate::connection::Command::Nothing
+        );
+        let view = machine.view(&Card {
+            name: "EJ's Mac".into(),
+            wake: false,
+            relay: false,
+        });
+        assert_eq!(view.title, "EJ's Mac can't be shared yet");
+        assert!(
+            view.body[0].contains("Screen Recording isn't allowed"),
+            "{}",
+            view.body[0]
+        );
+        assert!(view.body[0].contains("Teleport → Settings → This Mac"));
+        assert_eq!(view.primary(), Some(Action::Retry));
+        Ok(())
     }
 }

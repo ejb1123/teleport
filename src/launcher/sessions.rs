@@ -28,6 +28,12 @@ pub(super) struct Ended {
     pub success: bool,
     /// The session used a single-use sign-in (now deleted).
     pub single_use: bool,
+    /// The session window asked to sign in to the desktop again
+    /// (`crate::client::SIGN_IN_EXIT`).
+    pub sign_in: bool,
+    /// ...because the desktop's identity changed: Pair again…
+    /// (`crate::client::PAIR_AGAIN_EXIT`).
+    pub pair_again: bool,
 }
 
 /// A status line from one session's client output.
@@ -132,18 +138,20 @@ impl Sessions {
                 });
             }
             if let Some(exit) = session.process.try_wait()? {
-                exited.push((address.clone(), exit.success()));
+                exited.push((address.clone(), exit.success(), exit.code()));
             }
         }
         let ended = exited
             .into_iter()
-            .filter_map(|(address, success)| {
+            .filter_map(|(address, success, code)| {
                 let session = self.0.remove(&address)?;
                 Some(Ended {
                     label: session.label,
                     single_use: session.ephemeral.is_some(),
                     address,
                     success,
+                    sign_in: code == Some(crate::client::SIGN_IN_EXIT),
+                    pair_again: code == Some(crate::client::PAIR_AGAIN_EXIT),
                 })
             })
             .collect();
@@ -159,6 +167,8 @@ impl Sessions {
             label: session.label,
             success: status.is_ok_and(|status| status.success()),
             single_use: session.ephemeral.is_some(),
+            sign_in: false,
+            pair_again: false,
         })
     }
     /// End every session that depends on a single-use sign-in the launcher

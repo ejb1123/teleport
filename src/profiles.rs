@@ -495,25 +495,85 @@ pub fn save_pairing(
     save_pairing_in(address, pairing, profiles, &directory()?)
 }
 
-fn save_pairing_in(
+pub(crate) fn save_pairing_in(
     address: &str,
     pairing: &crate::protocol::Pairing,
     profiles: &mut Vec<Profile>,
     directory: &Path,
 ) -> Result<Profile> {
+    store_pairing(address, pairing, profiles, directory, Trust::Keep)
+}
+
+/// Replace a saved desktop's approved identity with the one `pairing`
+/// carries: the host was reinstalled or reset. Only for a pairing that a
+/// fresh sign-in or pairing just produced (the account password or a
+/// pairing code proved the host), after the user approved the new
+/// fingerprint on the launcher's *identity changed* warning. The old pin
+/// and its sign-in are replaced together, only once the new sign-in is
+/// saved; what was learned from the old identity (its Wake-on-LAN card)
+/// is dropped. Fails if the desktop is not saved or its identity did not
+/// change, so it never stands in for a first approval.
+pub fn replace_identity(
+    address: &str,
+    pairing: &crate::protocol::Pairing,
+    profiles: &mut Vec<Profile>,
+) -> Result<Profile> {
+    replace_identity_in(address, pairing, profiles, &directory()?)
+}
+
+pub(crate) fn replace_identity_in(
+    address: &str,
+    pairing: &crate::protocol::Pairing,
+    profiles: &mut Vec<Profile>,
+    directory: &Path,
+) -> Result<Profile> {
+    store_pairing(address, pairing, profiles, directory, Trust::Replace)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Trust {
+    /// A pinned identity must match.
+    Keep,
+    /// The pinned identity is replaced ([`replace_identity`]).
+    Replace,
+}
+
+fn store_pairing(
+    address: &str,
+    pairing: &crate::protocol::Pairing,
+    profiles: &mut Vec<Profile>,
+    directory: &Path,
+    trust: Trust,
+) -> Result<Profile> {
     validate_address(address)?;
     pairing.validate()?;
     let _lock = lock_and_reload(directory, profiles)?;
     let previous = profiles.iter().find(|profile| profile.address == address);
-    if let Some(previous) = previous
-        && let Some(pin) = previous.trusted_fingerprint()?
-    {
-        ensure!(
-            moq_native::tls::parse_fingerprint(&pin)?
-                == moq_native::tls::parse_fingerprint(&pairing.fingerprint)?,
-            "HOST IDENTITY CHANGED: refusing to replace saved trust"
-        );
-    }
+    let pin = previous
+        .map(Profile::trusted_fingerprint)
+        .transpose()?
+        .flatten();
+    let same = |pin: &str| -> Result<bool> {
+        Ok(moq_native::tls::parse_fingerprint(pin)?
+            == moq_native::tls::parse_fingerprint(&pairing.fingerprint)?)
+    };
+    let replaced = match (trust, &pin) {
+        (Trust::Keep, Some(pin)) => {
+            ensure!(
+                same(pin)?,
+                "HOST IDENTITY CHANGED: refusing to replace saved trust"
+            );
+            None
+        }
+        (Trust::Keep, None) => None,
+        (Trust::Replace, Some(pin)) => {
+            ensure!(!same(pin)?, "this desktop's identity did not change");
+            previous.and_then(|profile| profile.pairing_file.clone())
+        }
+        (Trust::Replace, None) => {
+            anyhow::bail!("this desktop has no approved identity to replace")
+        }
+    };
     prepare_directory(directory)?;
     let pairing_file = directory.join(format!("device-{:016x}.json", rand::random::<u64>()));
     private_write(&pairing_file, &serde_json::to_vec(&pairing)?)?;
@@ -524,8 +584,11 @@ fn save_pairing_in(
         fingerprint: Some(pairing.fingerprint.to_ascii_lowercase()),
         // Signing in again keeps how the desktop is reached.
         relay: previous.and_then(|profile| profile.relay.clone()),
-        // The pin is unchanged (checked above), so the host is the same.
-        wake: previous.and_then(|profile| profile.wake.clone()),
+        // The pin is unchanged (checked above), so the host is the same;
+        // a replaced identity's wake card is not trusted for the new one.
+        wake: previous
+            .filter(|_| trust == Trust::Keep)
+            .and_then(|profile| profile.wake.clone()),
         // Connection settings belong to the desktop, not to the sign-in.
         stream: previous.and_then(|profile| profile.stream.clone()),
     };
@@ -538,6 +601,10 @@ fn save_pairing_in(
         &serde_json::to_vec_pretty(&updated)?,
     )?;
     *profiles = updated;
+    // The replaced identity's sign-in is for a host that is gone.
+    if let Some(old) = replaced.filter(|old| old.parent() == Some(directory)) {
+        let _ = std::fs::remove_file(old);
+    }
     Ok(profile)
 }
 
@@ -1414,6 +1481,65 @@ mod tests {
             fingerprint: fingerprint.to_owned(),
             device_key: None,
         }
+    }
+
+    /// A reinstalled host: a normal sign-in never replaces the pin; an
+    /// explicit replacement does, keeping the desktop's name, relay and
+    /// stream settings, dropping the old sign-in and wake card, and never
+    /// stands in for a first approval or an unchanged identity.
+    #[test]
+    fn a_changed_identity_is_replaced_only_explicitly() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut profiles = Vec::new();
+        super::save_desktop_in("Studio", "studio:4443", &mut profiles, dir.path())?;
+        // No approved identity yet: nothing to replace.
+        assert!(
+            super::replace_identity_in(
+                "studio:4443",
+                &pairing(&"ab".repeat(32)),
+                &mut profiles,
+                dir.path()
+            )
+            .is_err()
+        );
+        let old = super::save_pairing_in(
+            "studio:4443",
+            &pairing(&"ab".repeat(32)),
+            &mut profiles,
+            dir.path(),
+        )?;
+        let old_file = old.pairing_file.clone().unwrap();
+        let reinstalled = pairing(&"cd".repeat(32));
+        let refused =
+            super::save_pairing_in("studio:4443", &reinstalled, &mut profiles, dir.path())
+                .err()
+                .expect("a sign-in must not replace the pin");
+        assert!(format!("{refused}").contains("IDENTITY CHANGED"));
+        assert_eq!(
+            super::load_in(dir.path())?[0].trusted_fingerprint()?,
+            Some("ab".repeat(32))
+        );
+        // The same identity is not a replacement.
+        assert!(
+            super::replace_identity_in(
+                "studio:4443",
+                &pairing(&"ab".repeat(32)),
+                &mut profiles,
+                dir.path()
+            )
+            .is_err()
+        );
+        let new =
+            super::replace_identity_in("studio:4443", &reinstalled, &mut profiles, dir.path())?;
+        let saved = super::load_in(dir.path())?;
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].label(), "Studio");
+        assert_eq!(saved[0].trusted_fingerprint()?, Some("cd".repeat(32)));
+        assert_eq!(saved[0].pairing_file, new.pairing_file);
+        assert!(saved[0].wake.is_none());
+        assert!(!old_file.exists(), "the old sign-in is removed");
+        assert!(new.pairing_file.unwrap().exists());
+        Ok(())
     }
 
     #[test]

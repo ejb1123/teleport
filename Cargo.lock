@@ -2730,7 +2730,7 @@ dependencies = [
 [[package]]
 name = "moq-net"
 version = "0.2.20"
-source = "git+https://github.com/ejb1123/moq?rev=a9f1502854b60c2ee3b8cdf62a80cab1e4eceec8#a9f1502854b60c2ee3b8cdf62a80cab1e4eceec8"
+source = "git+https://github.com/ejb1123/moq?rev=f463436912cea3c363bd152bc806692ac89f3ec0#f463436912cea3c363bd152bc806692ac89f3ec0"
 dependencies = [
  "arrayvec",
  "bytes",

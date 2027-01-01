@@ -1,4 +1,7 @@
 #![cfg(target_os = "linux")]
+
+mod support;
+
 use std::{
     io::{BufRead, Write},
     process::{Child, Command, Stdio},
@@ -54,15 +57,12 @@ fn host_settings_configure_account_support_devices_and_mfa() {
     let display = format!(":{}", number.trim());
     let home = tempfile::tempdir_in("/tmp").unwrap();
     let directory = home.path().join(".local/state/teleport/host");
-    let reservation = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let address = reservation.local_addr().unwrap().to_string();
-    drop(reservation);
     let mut host = Process(
         Command::new(&binary)
             .args([
                 "host",
                 "--listen",
-                &address,
+                support::ANY_PORT,
                 "--source",
                 "test",
                 "--encoder",
@@ -75,17 +75,12 @@ fn host_settings_configure_account_support_devices_and_mfa() {
                 "--identity-dir",
             ])
             .arg(&directory)
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    until(|| {
-        assert!(
-            host.0.try_wait().unwrap().is_none(),
-            "synthetic host exited"
-        );
-        directory.join("admin.sock").exists()
-    });
+    // Its admin socket is open by its ready line.
+    let (address, _host_output) = support::host_ready(&mut host.0);
     let mut manager = Process(
         Command::new(std::fs::canonicalize(&binary).unwrap())
             .arg("host-manager")
@@ -241,12 +236,7 @@ fn host_settings_configure_account_support_devices_and_mfa() {
             .unwrap(),
     );
     writeln!(login.0.stdin.take().unwrap(), "publictestpassword123").unwrap();
-    until(|| {
-        login.0.try_wait().unwrap().is_some_and(|s| {
-            assert!(s.success(), "account sign-in failed");
-            true
-        })
-    });
+    assert!(login.0.wait().unwrap().success(), "account sign-in failed");
     until(|| status()["devices"].as_array().unwrap().len() == 1);
     section(&mut click, DEVICES);
     // Select the device row, then revoke (two clicks: confirmation).

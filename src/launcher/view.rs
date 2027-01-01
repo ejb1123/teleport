@@ -6,8 +6,14 @@ use egui::{
 use egui_software_backend::{App, SoftwareBackend, SoftwareBackendAppConfiguration};
 #[cfg(target_os = "linux")]
 pub(super) mod host;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod host_parts;
+#[cfg(target_os = "macos")]
+pub(super) mod mac_host;
 #[cfg(target_os = "linux")]
 use host::HostSection;
+#[cfg(target_os = "macos")]
+use mac_host::MacSection;
 const BLUE: Color32 = Color32::from_rgb(36, 99, 232);
 const WIDTH: f32 = 640.;
 /// The Settings window: a sidebar of sections beside their content.
@@ -22,11 +28,13 @@ pub(super) enum Section {
     Stream(usize),
     #[cfg(target_os = "linux")]
     Host(HostSection),
+    #[cfg(target_os = "macos")]
+    Mac(MacSection),
 }
 
 /// Sidebar groups and their entries, in order.
 pub(super) fn sections() -> Vec<(&'static str, Vec<(&'static str, Section)>)> {
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(unused_mut))]
     let mut groups = vec![(
         "STREAM",
         SETTINGS_TABS
@@ -47,8 +55,30 @@ pub(super) fn sections() -> Vec<(&'static str, Vec<(&'static str, Section)>)> {
             ("Configuration", Section::Host(HostSection::Configuration)),
         ],
     ));
+    #[cfg(target_os = "macos")]
+    groups.push((
+        "THIS MAC (SHARING)",
+        vec![
+            ("Sharing", Section::Mac(MacSection::Sharing)),
+            ("Account", Section::Mac(MacSection::Account)),
+            ("Options", Section::Mac(MacSection::Options)),
+        ],
+    ));
     groups
 }
+
+/// The sidebar position of `section`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn tab_of(section: Section) -> usize {
+    sections()
+        .into_iter()
+        .flat_map(|(_, entries)| entries)
+        .position(|(_, s)| s == section)
+        .unwrap_or(0)
+}
+/// The home screen's "finish setting up" strip (macOS).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const BANNER: f32 = 52.;
 const ROW: f32 = 82.;
 const HEADER: f32 = 56.;
 const FOOT: f32 = 62.;
@@ -299,6 +329,9 @@ impl App for Desktop {
         if let Err(err) = app.poll() {
             app.status = err.to_string();
         }
+        if std::mem::take(&mut app.raise) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
         app.draw(ui);
         // Before connecting: the selected desktop's own settings.
         app.sync_stream_settings();
@@ -315,7 +348,8 @@ impl App for Desktop {
         {
             ui.ctx().request_repaint();
         }
-        let interval = if app.worker.is_some() || app.power.is_some() || app.host_shown() {
+        // Host settings repaint when their followers or replies say so.
+        let interval = if app.worker.is_some() || app.power.is_some() {
             Some(Duration::from_millis(100))
         } else if !app.sessions.is_empty() {
             Some(Duration::from_millis(500))
@@ -355,7 +389,7 @@ impl Launcher {
         match self.page {
             Page::Home => [
                 WIDTH,
-                HEADER + FOOT + ROW * self.profiles.len().clamp(2, 7) as f32,
+                HEADER + self.banner() + FOOT + ROW * self.profiles.len().clamp(2, 7) as f32,
             ],
             Page::Add | Page::Edit => [WIDTH, 350.],
             Page::Delete => [WIDTH, 300.],
@@ -364,16 +398,21 @@ impl Launcher {
             Page::Settings => SETTINGS_SIZE,
         }
     }
-    /// Whether a Host settings section is on screen (it refreshes every second).
-    fn host_shown(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        if self.page == Page::Settings
-            && self.approval.is_none()
-            && matches!(self.section(), Section::Host(_))
-        {
-            return true;
+    /// The height of the home screen's banner (update the service, or
+    /// finish setting up), when it shows.
+    fn banner(&self) -> f32 {
+        #[cfg(target_os = "macos")]
+        if self.mac.banner().is_some() {
+            return BANNER;
         }
-        false
+        0.
+    }
+    /// Open Settings at a This Mac section.
+    #[cfg(target_os = "macos")]
+    pub(super) fn open_mac_settings(&mut self, section: MacSection) {
+        self.page = Page::Settings;
+        self.settings_tab = tab_of(Section::Mac(section));
+        self.status.clear();
     }
     fn section(&self) -> Section {
         sections()
@@ -405,6 +444,9 @@ impl Launcher {
                 .any(|e| matches!(e, egui::Event::WindowFocused(true)))
         }) {
             configure(root.ctx(), crate::appearance::dark_mode());
+            // Back from System Settings, perhaps: what macOS allows now.
+            #[cfg(target_os = "macos")]
+            self.mac.focused();
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(root.visuals().panel_fill))
@@ -464,6 +506,8 @@ impl Launcher {
     fn cancel(&mut self) {
         #[cfg(target_os = "linux")]
         self.host.clear_secrets();
+        #[cfg(target_os = "macos")]
+        self.mac.clear_secrets();
         self.page = Page::Home;
         self.secret.zeroize();
         self.relay_key.zeroize();
@@ -479,6 +523,80 @@ impl Launcher {
         self.agent_consent.select(&profile.address);
         self.selected = Some(profile.clone());
         self.ephemeral = None;
+    }
+    /// The sharing banner below the header (`MacHost::banner`): finish
+    /// setting up, update or reinstall the service, an install's progress
+    /// and its result.
+    #[cfg(target_os = "macos")]
+    fn setup_banner(&mut self, ui: &mut Ui, w: f32) {
+        use mac_host::{BannerAction, BannerEnd};
+        let Some(banner) = self.mac.banner() else {
+            return;
+        };
+        let strip = rect(0., HEADER, w, BANNER);
+        ui.painter().rect_filled(
+            strip,
+            0,
+            if ui.visuals().dark_mode {
+                Color32::from_rgb(52, 46, 30)
+            } else {
+                Color32::from_rgb(255, 247, 224)
+            },
+        );
+        line(ui, HEADER + BANNER, 0.);
+        let y = HEADER + BANNER / 2.;
+        // The line, shortened to the room left of the buttons.
+        let room = w - 23. - if banner.button.is_some() { 206. } else { 80. };
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            banner.text.clone(),
+            FontId::proportional(15.),
+            ui.visuals().text_color(),
+        );
+        job.wrap.max_width = room;
+        job.wrap.max_rows = 1;
+        let galley = ui.painter().layout_job(job);
+        let shown = rect(23., y - galley.size().y / 2., room, galley.size().y);
+        ui.painter()
+            .galley(shown.min, galley, ui.visuals().text_color());
+        if banner.text.len() > 60 || banner.hover.is_some() {
+            let hover = banner.hover.as_ref().map_or(banner.text.clone(), |more| {
+                format!("{}\n\n{more}", banner.text)
+            });
+            ui.interact(shown, egui::Id::new("banner-text"), Sense::hover())
+                .on_hover_text(hover);
+        }
+        if let Some((label, action)) = &banner.button {
+            let clicked = button(ui, rect(w - 186., y - 16., 116., 32.), label, true)
+                .on_hover_text(banner.hover.clone().unwrap_or_default())
+                .clicked();
+            if clicked {
+                let ctx = ui.ctx().clone();
+                match action {
+                    BannerAction::Install => self.mac.install(&ctx),
+                    BannerAction::SetUp => self.open_mac_settings(MacSection::Account),
+                    BannerAction::Reveal(path) => self.mac.reveal(path),
+                }
+            }
+        }
+        let (symbol, hint) = match banner.end {
+            BannerEnd::Details => ("⚙", "Details in Settings → This Mac"),
+            BannerEnd::Dismiss => ("✕", "Don't show this again"),
+            BannerEnd::Clear => ("✕", "Close"),
+        };
+        if ui
+            .place(
+                rect(w - 60., y - 16., 40., 32.),
+                Button::new(symbol).frame(false),
+            )
+            .on_hover_text(hint)
+            .clicked()
+        {
+            match banner.end {
+                BannerEnd::Details => self.open_mac_settings(MacSection::Sharing),
+                BannerEnd::Dismiss => self.mac.dismiss(),
+                BannerEnd::Clear => self.mac.clear_result(),
+            }
+        }
     }
     fn home(&mut self, ui: &mut Ui) {
         let w = ui.max_rect().width();
@@ -501,18 +619,25 @@ impl Launcher {
             self.focus = true;
         }
         line(ui, HEADER, 0.);
+        #[cfg(target_os = "macos")]
+        self.mac.update(ui.ctx());
+        let top = HEADER + self.banner();
+        #[cfg(target_os = "macos")]
+        if top > HEADER {
+            self.setup_banner(ui, w);
+        }
         if self.profiles.is_empty() {
-            text(ui, 26., HEADER + 58., "No desktops yet", 20., ink);
+            text(ui, 26., top + 58., "No desktops yet", 20., ink);
             text(
                 ui,
                 26.,
-                HEADER + 90.,
+                top + 90.,
                 "Add a desktop by name and address. Sign in when you connect.",
                 15.,
                 dim,
             );
         }
-        let list = rect(0., HEADER, w, foot - HEADER);
+        let list = rect(0., top, w, foot - top);
         ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("desktops")
@@ -729,9 +854,19 @@ impl Launcher {
             #[cfg(target_os = "linux")]
             self.open_host_settings();
         }
+        #[cfg(target_os = "macos")]
+        if ui
+            .place(
+                rect(172., foot + 12., 124., 38.),
+                Button::new("Share this Mac").frame(false),
+            )
+            .clicked()
+        {
+            self.open_mac_settings(MacSection::Sharing);
+        }
         let [size, rate, _] = self.stream.labels();
         let summary = format!("{size}   ·   {rate}");
-        let left = if cfg!(target_os = "linux") {
+        let left = if cfg!(any(target_os = "linux", target_os = "macos")) {
             300.
         } else {
             177.
@@ -767,9 +902,32 @@ impl Launcher {
         let p = self.approval.as_mut().unwrap();
         let w = ui.max_rect().width();
         let ink = ui.visuals().text_color();
-        text(ui, 24., 36., "Approve this desktop?", 23., ink);
+        let replacing = p.replaces.is_some();
+        text(
+            ui,
+            24.,
+            36.,
+            if replacing {
+                "This desktop's identity changed"
+            } else {
+                "Approve this desktop?"
+            },
+            23.,
+            ink,
+        );
         text(ui, 24., 78., &p.address, 16., ink);
-        text(ui, 24., 127., "SHA-256 host fingerprint", 15., muted(ui));
+        text(
+            ui,
+            24.,
+            127.,
+            if replacing {
+                "Its new SHA-256 host fingerprint"
+            } else {
+                "SHA-256 host fingerprint"
+            },
+            15.,
+            muted(ui),
+        );
         for (i, part) in [&p.fingerprint[..32], &p.fingerprint[32..]]
             .iter()
             .enumerate()
@@ -782,27 +940,51 @@ impl Launcher {
                 ink,
             );
         }
-        text(
-            ui,
-            24.,
-            239.,
-            "Compare this fingerprint over trusted SSH or on the host screen.",
-            15.,
-            ink,
-        );
-        text(
-            ui,
-            24.,
-            267.,
-            "Only approve if both fingerprints match.",
-            15.,
-            muted(ui),
-        );
+        if replacing {
+            ui.place(
+                rect(24., 222., w - 48., 44.),
+                egui::Label::new(
+                    RichText::new(crate::launcher::IDENTITY_CHANGED)
+                        .color(ink)
+                        .size(15.),
+                )
+                .wrap(),
+            );
+            text(
+                ui,
+                24.,
+                290.,
+                "Approve only if it matches the fingerprint on the host screen.",
+                15.,
+                muted(ui),
+            );
+        } else {
+            text(
+                ui,
+                24.,
+                239.,
+                "Compare this fingerprint over trusted SSH or on the host screen.",
+                15.,
+                ink,
+            );
+            text(
+                ui,
+                24.,
+                267.,
+                "Only approve if both fingerprints match.",
+                15.,
+                muted(ui),
+            );
+        }
         let bottom = 358.;
         let ok = button(
             ui,
             rect(24., bottom, w - 194., 42.),
-            "Approve fingerprint and continue",
+            if replacing {
+                "Replace identity and continue"
+            } else {
+                "Approve fingerprint and continue"
+            },
             true,
         );
         let reject = button(ui, rect(w - 158., bottom, 134., 42.), "Cancel", false);
@@ -816,7 +998,12 @@ impl Launcher {
         if esc || reject.clicked() {
             self.approval = None;
             self.secret.zeroize();
-            self.status = "Approval cancelled. No trust was saved.".into();
+            self.status = if replacing {
+                "Cancelled. The approved identity was kept; Teleport won't connect to the new one."
+                    .into()
+            } else {
+                "Approval cancelled. No trust was saved.".into()
+            };
         } else if approve {
             self.approve();
         }
@@ -1272,6 +1459,8 @@ impl Launcher {
                 if response.clicked() && !selected {
                     #[cfg(target_os = "linux")]
                     self.host.clear_secrets();
+                    #[cfg(target_os = "macos")]
+                    self.mac.clear_secrets();
                     self.settings_tab = index;
                     self.status.clear();
                 }
@@ -1306,6 +1495,8 @@ impl Launcher {
                                 Section::Stream(tab) => self.stream_settings(ui, tab),
                                 #[cfg(target_os = "linux")]
                                 Section::Host(section) => self.host_section(ui, section),
+                                #[cfg(target_os = "macos")]
+                                Section::Mac(section) => self.mac_section(ui, section),
                             }
                         });
                 });
@@ -1570,6 +1761,10 @@ mod tests {
                 {
                     app.host = host::HostSettings::sample();
                 }
+                #[cfg(target_os = "macos")]
+                {
+                    app.mac = mac_host::MacHost::sample();
+                }
                 app.page = Page::Settings;
                 app.settings_tab = tab;
                 let ctx = egui::Context::default();
@@ -1627,6 +1822,10 @@ mod tests {
                 #[cfg(target_os = "linux")]
                 {
                     app.host = host::HostSettings::sample();
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    app.mac = mac_host::MacHost::sample();
                 }
                 app.page = Page::Settings;
                 app.settings_tab = tab;
@@ -1697,6 +1896,70 @@ mod tests {
         assert_eq!(app.host.selected_device(), Some("dev-0"));
     }
 
+    /// macOS: with the service installed and no account, the home screen
+    /// offers to finish setting up; Set up opens This Mac → Account, and
+    /// the reminder can be put away.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn setup_reminder_opens_the_account_section() {
+        let ctx = egui::Context::default();
+        configure(&ctx, false);
+        let mut app = sample();
+        let plain = app.height();
+        app.mac = mac_host::MacHost::sample();
+        assert_eq!(app.height(), plain + BANNER);
+        frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, 640. - 186. + 58., HEADER + BANNER / 2.);
+        assert!(app.page == Page::Settings);
+        assert_eq!(app.section(), Section::Mac(MacSection::Account));
+        app.cancel();
+        assert!(app.page == Page::Home);
+        click(&ctx, &mut app, 640. - 40., HEADER + BANNER / 2.);
+        assert!(!app.mac.reminder());
+        assert_eq!(app.height(), plain);
+        // With an account there is nothing to finish.
+        app.mac = mac_host::MacHost::sample();
+        app.mac.set_account(Some("ej"));
+        assert_eq!(app.height(), plain);
+        // The footer's Share this Mac opens the Sharing section.
+        app.page = Page::Home;
+        frame(&ctx, &mut app, vec![]);
+        let foot = app.height() - FOOT;
+        click(&ctx, &mut app, 230., foot + 31.);
+        assert!(app.page == Page::Settings);
+        assert_eq!(app.section(), Section::Mac(MacSection::Sharing));
+    }
+
+    /// After an upgrade whose service step failed, the home screen asks
+    /// to update the service, above the setup reminder, until it matches.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_outdated_service_shows_the_update_banner() {
+        let ctx = egui::Context::default();
+        configure(&ctx, false);
+        let mut app = sample();
+        let plain = app.height();
+        app.mac = mac_host::MacHost::sample();
+        app.mac.set_account(Some("ej"));
+        app.mac.set_service(mac_host::APP, None);
+        assert!(app.mac.update_needed().is_some());
+        assert_eq!(app.height(), plain + BANNER);
+        frame(&ctx, &mut app, vec![]);
+        // Update asks macOS (no dialog in tests: nothing runs).
+        click(&ctx, &mut app, 640. - 186. + 58., HEADER + BANNER / 2.);
+        assert_eq!(app.mac.message(), "Waiting for macOS…");
+        assert!(app.page == Page::Home);
+        // The gear opens the details.
+        click(&ctx, &mut app, 640. - 40., HEADER + BANNER / 2.);
+        assert!(app.page == Page::Settings);
+        assert_eq!(app.section(), Section::Mac(MacSection::Sharing));
+        app.cancel();
+        // A matching service: no banner.
+        app.mac.set_service(mac_host::APP, Some("0.13.0"));
+        assert!(app.mac.update_needed().is_none());
+        assert_eq!(app.height(), plain);
+    }
+
     #[test]
     fn approval_requires_its_own_click() {
         let ctx = egui::Context::default();
@@ -1708,12 +1971,134 @@ mod tests {
             pairing: None,
             session_only: false,
             presented: false,
+            replaces: None,
         });
         click(&ctx, &mut app, 220., 315.);
         assert!(app.approval.is_some());
         click(&ctx, &mut app, 550., 375.);
         assert!(app.approval.is_none());
         assert!(!app.auth_requested);
+    }
+
+    /// Pair again… for a reinstalled host: a fresh sign-in that reaches a
+    /// new identity shows the warning with the new fingerprint, and only
+    /// approving it there replaces the saved pin. Cancel keeps the old one.
+    #[test]
+    fn a_changed_identity_is_replaced_only_after_the_warning() -> anyhow::Result<()> {
+        use super::super::WorkerResult;
+        let dir = tempfile::tempdir()?;
+        let mut profiles = Vec::new();
+        crate::profiles::save_desktop_in("Studio", "studio:4443", &mut profiles, dir.path())?;
+        let pairing = |fingerprint: &str| crate::protocol::Pairing {
+            token: "aa".repeat(32),
+            fingerprint: fingerprint.to_owned(),
+            device_key: None,
+        };
+        crate::profiles::save_pairing_in(
+            "studio:4443",
+            &pairing(&"ab".repeat(32)),
+            &mut profiles,
+            dir.path(),
+        )?;
+        let ctx = egui::Context::default();
+        configure(&ctx, false);
+        let mut app = Launcher::new(profiles);
+        app.settings_sync.directory = Some(dir.path().to_owned());
+        app.open_pair_again("studio:4443");
+        assert!(app.page == Page::Auth);
+        assert_eq!(app.status, crate::launcher::IDENTITY_CHANGED);
+        let signed_in = |app: &mut Launcher, fingerprint: &str| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            sender
+                .send((
+                    "studio:4443".to_owned(),
+                    WorkerResult::Authenticated(false, Ok(pairing(fingerprint))),
+                ))
+                .unwrap();
+            app.worker = Some(receiver);
+            app.poll().unwrap();
+        };
+        let pin = || {
+            crate::profiles::load_in(dir.path()).unwrap()[0]
+                .trusted_fingerprint()
+                .unwrap()
+        };
+        // Cancel: nothing replaced.
+        signed_in(&mut app, &"cd".repeat(32));
+        let approval = app.approval.as_ref().expect("the warning");
+        assert_eq!(approval.replaces.as_deref(), Some("ab".repeat(32).as_str()));
+        assert_eq!(approval.fingerprint, "cd".repeat(32));
+        click(&ctx, &mut app, 220., 315.);
+        click(&ctx, &mut app, 550., 375.);
+        assert!(app.approval.is_none());
+        assert_eq!(pin(), Some("ab".repeat(32)));
+        assert!(app.status.contains("kept"), "{}", app.status);
+        // Approve: replaced with the fresh sign-in.
+        signed_in(&mut app, &"cd".repeat(32));
+        click(&ctx, &mut app, 220., 315.);
+        assert!(app.approval.is_some(), "the prompt needs its own click");
+        click(&ctx, &mut app, 220., 379.);
+        assert!(app.approval.is_none(), "{}", app.status);
+        assert_eq!(pin(), Some("cd".repeat(32)));
+        assert!(app.page == Page::Home);
+        assert!(app.connect_requested);
+        assert_eq!(app.selected.as_ref().unwrap().label(), "Studio");
+        Ok(())
+    }
+
+    /// A system login sends the password only after the new identity is
+    /// approved: the certificate is read first, approved against the
+    /// warning, and the login's pairing then replaces the pin without a
+    /// second prompt (and only for that approved identity).
+    #[test]
+    fn a_system_login_pairs_again_only_with_the_approved_identity() -> anyhow::Result<()> {
+        use super::super::WorkerResult;
+        let dir = tempfile::tempdir()?;
+        let mut profiles = Vec::new();
+        crate::profiles::save_desktop_in("Studio", "studio:4443", &mut profiles, dir.path())?;
+        let pairing = |fingerprint: &str| crate::protocol::Pairing {
+            token: "aa".repeat(32),
+            fingerprint: fingerprint.to_owned(),
+            device_key: None,
+        };
+        crate::profiles::save_pairing_in(
+            "studio:4443",
+            &pairing(&"ab".repeat(32)),
+            &mut profiles,
+            dir.path(),
+        )?;
+        let mut app = Launcher::new(profiles);
+        app.settings_sync.directory = Some(dir.path().to_owned());
+        app.open_pair_again("studio:4443");
+        let result = |app: &mut Launcher, outcome: WorkerResult| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            sender.send(("studio:4443".to_owned(), outcome)).unwrap();
+            app.worker = Some(receiver);
+            app.poll().unwrap();
+        };
+        result(&mut app, WorkerResult::Observed(Ok("cd".repeat(32))));
+        assert!(app.approval.as_ref().unwrap().replaces.is_some());
+        app.approve();
+        assert!(app.auth_requested);
+        assert_eq!(
+            app.replacing,
+            Some(("studio:4443".to_owned(), "cd".repeat(32)))
+        );
+        // Another identity answering the login: warned about, not saved.
+        result(
+            &mut app,
+            WorkerResult::Authenticated(false, Ok(pairing(&"ef".repeat(32)))),
+        );
+        assert!(app.approval.is_some());
+        app.approval = None;
+        result(
+            &mut app,
+            WorkerResult::Authenticated(false, Ok(pairing(&"cd".repeat(32)))),
+        );
+        assert!(app.approval.is_none());
+        let saved = crate::profiles::load_in(dir.path())?;
+        assert_eq!(saved[0].trusted_fingerprint()?, Some("cd".repeat(32)));
+        Ok(())
     }
 
     #[test]

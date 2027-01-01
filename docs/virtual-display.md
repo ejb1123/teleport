@@ -1,4 +1,4 @@
-# Virtual displays and privacy mode (Linux)
+# Virtual displays and privacy mode (Linux, macOS)
 
 Teleport's answer to Parsec's virtual display driver (parsec-comparison G17,
 section 1.20): virtual monitors for headless hosts and as extra screens, and a
@@ -160,6 +160,106 @@ The state file is written atomically with mode 0600, refused if it is a
 symlink or not the user's, and deleted only after a restore that left no
 saved monitor off.
 
+## macOS: privacy mode as a black screen
+
+The Mac host (`teleport host`, also run by the macOS host service) has
+privacy mode too, without virtual displays: while the session lasts, every
+display of the Mac shows black and the stream still shows the real desktop.
+People near the Mac see a black screen, pointer included.
+
+| Where | Option | Effect |
+| --- | --- | --- |
+| Host | `teleport host --privacy-mode off` (default) / `request` / `always` | Blank the displays for sessions that ask, or for every session. |
+| Host service | `teleport host-admin config privacy_mode request`, or **Privacy mode** in the service's settings | The same, for the host the service runs. |
+| Client | `--privacy`, launcher **Host screen: private** | Ask for it, as with Linux hosts. |
+
+The Mac host has one viewer, who leads the stream, so that viewer may ask;
+the host's setting decides whether it is allowed. A client that asks a host
+that does not allow it gets a notice saying so ("Host screen stays visible:
+this host does not allow privacy mode …"), and one that gets it is told
+"Privacy mode on" (or, when some displays take no gamma table, "Privacy mode
+on for 2 of 3 displays: 1 could not be blanked and stays visible"). When no
+display turns black the viewer is told why ("Privacy mode failed: the host's
+screen stays visible (…)") and Reconnect asks again. With `always`, a session
+whose displays cannot all be blanked is refused before it streams, with a
+typed refusal (`privacy_unavailable`) and the reason ("This Mac requires
+privacy mode, and its screen could not be blanked: …"); the client shows it
+on its card and does not reconnect on its own.
+
+If the helper stops mid-session (it crashed, was killed, or restored the
+screens itself after missing heartbeats), its exit closes its stdout and the
+session hears of it at once: with `request` the viewer is told "Privacy mode
+stopped: the host's screen is visible. Reconnect to blank it again" and the
+host's status shows privacy off; with `always` the session ends with
+`SessionEnded { reason: privacy_stopped }` and a reason.
+
+**How.** The displays' gamma tables are set to zero
+(`CGSetDisplayTransferByFormula`). The gamma table applies on the way to the
+panel, after the framebuffer, so screen capture is unaffected: on macOS 26
+(Apple silicon) both `screencapture` (ScreenCaptureKit) and the host's
+AVFoundation capture recorded the normal desktop while the panel was black.
+A full-screen black window would not work: capture would record it. The
+local keyboard and mouse still work (out of scope); the Mac's screen lock
+and sleep settings are unchanged. Other apps that set gamma (f.lux and
+similar) lose their setting for the session; ColorSync's is restored after.
+
+**Restore.** The WindowServer ties a gamma change to the process that made
+it and undoes it when that process exits, however it exits (checked with
+SIGKILL); another process cannot undo it. So a helper process,
+`teleport screen-blank`, owns the blanking for one session:
+
+- the session's end closes the helper's stdin and waits for it to exit, so
+  the displays are back before the host serves the next session; a helper
+  that has not exited 5 s later (a failure bound: it normally exits at
+  once) is killed, so a stuck helper cannot keep later viewers out;
+- the helper restores and exits when stdin closes (the host exited or was
+  killed; the pipe closing wakes it at once), on SIGTERM, SIGINT or SIGHUP
+  (taken with `sigwait`), and when the host's once-a-second heartbeats stop
+  for 10 s. That deadline is the only timed wait: a hung host closes
+  nothing and sends nothing, so silence is the only evidence of a hang;
+- a cancelled session (the host stopped with SIGTERM, or the viewer leaving
+  while the helper starts) kills the helper and waits for its exit;
+- the host waits for the helper's first answer or its exit, whichever comes
+  first (an exit closes its stdout), with no timeout;
+- if the helper itself dies, the WindowServer restores the displays.
+
+Nothing is left on disk, so there is no `privacy-restore` step on macOS.
+
+**Displays.** Every online display is blanked, not only the shared main
+display, since windows can be moved to any of them. The helper sleeps on its
+run loop and re-blanks any display whose gamma is no longer black on each
+event that may have reset it:
+
+| Event | Source |
+| --- | --- |
+| Display plugged in or out, mode change, display wake | `CGDisplayRegisterReconfigurationCallback` |
+| System wake | `IORegisterForSystemPower` (`kIOMessageSystemHasPoweredOn`; sleep is acknowledged at once, never delayed) |
+| Screen lock and unlock | distributed `com.apple.screenIsLocked` / `screenIsUnlocked` |
+| Screensaver start and stop | distributed `com.apple.screensaver.didstart` / `didstop` |
+| Night Shift, True Tone, display profile changes | distributed `com.apple.ColorSync.DisplayProfileNotification` / `DeviceProfilesNotification` |
+| Another app writing gamma, or **quitting after it did** (the WindowServer then restores ColorSync's tables system-wide) | none exists; caught on the next host heartbeat (at most 1 s) |
+
+The last row was measured: a test program that reset the gamma was
+re-blanked at its next heartbeat, and again within a heartbeat of its exit
+undoing everything; when it also posted the ColorSync notification it was
+re-blanked at once. So another app touching gamma can show the screen for up
+to a second. A display that takes no gamma table (some DisplayLink and
+AirPlay targets) cannot be blanked; the viewer is told how many, and
+`always` refuses the session.
+
+A display that appears mid-session (plugged in, woken) is blanked inside the
+display-reconfiguration callback itself, before the helper does anything
+else; the refresh pass right after checks every display. What remains is the
+time between the panel lighting up and the WindowServer delivering that
+callback to the helper (it configures the display first, then tells its
+clients), plus one frame for the new gamma to apply; it has not been
+measured. Whenever the black/refused counts change, the helper prints
+`coverage <black> <refused>` on its stdout and the host reacts at once: with
+`request` the viewer is told "Privacy mode: 1 new display could not be
+blanked and is visible" (and "every display is black again" once that
+display goes away); with `always` the session ends with `privacy_stopped`
+and the reason.
+
 ## Tests
 
 - Unit (`cargo test`): source planning and fallback decisions
@@ -168,6 +268,19 @@ saved monitor off.
   every privacy exit path against a fake `kscreen-doctor` (normal end,
   dropped session, crashed host with `privacy-restore`, guard on EOF, guard
   on missing heartbeats, guard idle while heartbeats arrive).
+- Unit, macOS (`screen_blank::tests`): who may start it, every display
+  blanked and refusals counted, re-blanking on refresh events and
+  heartbeats but never on a deadline wake-up, each way out restoring exactly
+  once (host exited, signal, heartbeat deadline on an injected clock,
+  dropped), the host waiting for the helper to exit before a session's end
+  returns, a helper exiting without an answer failing the start, `blanked
+  0 N` failing it with a reason, partial blanking counted and refused by
+  `always`, a helper exiting mid-session reaching the session (notice in
+  `request`, typed end in `always`), a stuck helper killed at the bound
+  (injected as zero), and the guard override clamped; all
+  against a fake display backend and stand-in helper processes, with no
+  sleeps or timeouts. `client::tests` covers the client sending its request to a Mac
+  host and the refusal notices.
 - Integration (`cargo test --test virtual_display -- --ignored
   --test-threads=1`): each test starts its own headless KDE desktop with
   `tests/support/nested-kwin.sh` (KWin `--virtual`, private D-Bus, PipeWire,

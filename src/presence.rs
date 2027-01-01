@@ -148,15 +148,14 @@ pub async fn publish(
     identity: std::sync::Arc<crate::e2e::HostIdentity>,
     namespace: String,
 ) -> Result<()> {
-    let broadcast = outgoing.create_broadcast(
-        BROADCAST,
-        moq_net::broadcast::Route::new().with_announce(true),
-    )?;
+    // Announced once its track requests have a handler (see below).
+    let mut broadcast = outgoing.create_broadcast(BROADCAST, moq_net::broadcast::Route::new())?;
     // Every track named `presence` or `presence/<suffix>` carries the
     // statements, starting with the latest. On a provider relay each client
     // asks for a name of its own: such a relay merges subscribers of one track
     // and would give a newcomer nothing until the next statement.
     let mut requests = broadcast.dynamic();
+    broadcast.set_route(moq_net::broadcast::Route::new().with_announce(true))?;
     let (latest, _) = tokio::sync::watch::channel::<Option<bytes::Bytes>>(None);
     let mut served = std::collections::VecDeque::new();
     let mut ticker = tokio::time::interval(INTERVAL);
@@ -358,6 +357,19 @@ pub async fn watch(
 
 /// One-shot check: connect, wait for a verdict (at most `wait`), disconnect.
 pub async fn check(endpoint: &relay::Endpoint, fingerprint: &str, wait: Duration) -> State {
+    check_until(endpoint, fingerprint, wait, None).await
+}
+
+/// Like [`check`]; with `until`, keep following the host's presence until
+/// it is that state (the host leaving the relay unannounces it at once),
+/// and report the last state seen if `wait` runs out first.
+pub async fn check_until(
+    endpoint: &relay::Endpoint,
+    fingerprint: &str,
+    wait: Duration,
+    until: Option<State>,
+) -> State {
+    let (sender, receiver) = tokio::sync::watch::channel(State::Unknown);
     let attempt = async {
         let link = tokio::time::timeout(
             CONNECT_TIMEOUT,
@@ -369,10 +381,13 @@ pub async fn check(endpoint: &relay::Endpoint, fingerprint: &str, wait: Duration
         )
         .await
         .context("relay connection timed out")??;
-        let (sender, mut receiver) = tokio::sync::watch::channel(State::Unknown);
+        let mut seen = receiver.clone();
         let verdict = tokio::select! {
-            result = observe(&link, fingerprint, &sender) => { result?; State::Unknown }
-            changed = receiver.wait_for(|state| *state != State::Unknown) => {
+            result = observe(&link, fingerprint, &sender) => { result?; *receiver.borrow() }
+            changed = seen.wait_for(|state| match until {
+                Some(until) => *state == until,
+                None => *state != State::Unknown,
+            }) => {
                 changed.map_or(State::Unknown, |state| *state)
             }
         };
@@ -384,7 +399,8 @@ pub async fn check(endpoint: &relay::Endpoint, fingerprint: &str, wait: Duration
             tracing::warn!(%error, "presence check failed");
             State::Unknown
         }
-        Err(_) => State::Unknown,
+        // Out of time: what was known by then.
+        Err(_) => *receiver.borrow(),
     }
 }
 
@@ -407,6 +423,10 @@ pub struct Options {
     /// Give up (and report Unknown) after this many seconds.
     #[arg(long, default_value_t = 15)]
     pub wait: u64,
+    /// Keep following the host until it is in this state (online or
+    /// offline), then print it; after --wait, print the last state seen.
+    #[arg(long, value_parser = ["online", "offline"])]
+    pub until: Option<String>,
 }
 
 /// `teleport presence`: print ONLINE, OFFLINE or UNKNOWN for one host.
@@ -446,7 +466,17 @@ pub async fn run(options: Options) -> Result<()> {
     };
     moq_native::tls::parse_fingerprint(&fingerprint)
         .map_err(|error| anyhow::anyhow!("invalid host fingerprint: {error}"))?;
-    let state = check(&endpoint, &fingerprint, Duration::from_secs(options.wait)).await;
+    let until = options.until.as_deref().map(|until| match until {
+        "online" => State::Online,
+        _ => State::Offline,
+    });
+    let state = check_until(
+        &endpoint,
+        &fingerprint,
+        Duration::from_secs(options.wait),
+        until,
+    )
+    .await;
     println!("{}", state.label().to_ascii_uppercase());
     Ok(())
 }

@@ -3,7 +3,12 @@
 use crate::{access, identity, pairing, protocol::Pairing};
 use anyhow::{Context, Result, ensure};
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use std::{fs, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{
+    fs,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use zeroize::Zeroizing;
@@ -29,6 +34,12 @@ pub struct Options {
 }
 
 impl Options {
+    /// The identity directory, when there is one (`--identity-dir`).
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+    pub fn identity_dir(&self) -> Option<&std::path::Path> {
+        self.identity_dir.as_deref()
+    }
+
     fn validate(&self, pair: bool) -> Result<()> {
         ensure!(
             [pair, self.password_login, self.set_password.is_some()]
@@ -90,15 +101,127 @@ impl Access {
 // A single process owns the account database and the persistent attempt budget.
 // Keep the lock through shutdown of every in-flight enrollment.
 fn lock_database(dir: &std::path::Path) -> Result<fs::File> {
+    try_lock_database(dir)?.context("another direct host is using this identity")
+}
+
+/// The database lock, or `None` while another process (the running host)
+/// holds it.
+fn try_lock_database(dir: &std::path::Path) -> Result<Option<fs::File>> {
     let path = dir.join("direct-host.lock");
     if !path.try_exists()? {
         identity::write_new(&path, b"")?;
     }
     identity::private_file(&path)?;
     let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
-    file.try_lock()
-        .context("another direct host is using this identity")?;
-    Ok(file)
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+/// Whether another process (a host) holds `dir`'s account database.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn database_busy(dir: &Path) -> bool {
+    let path = dir.join("direct-host.lock");
+    fs::OpenOptions::new()
+        .read(true)
+        .open(path)
+        .is_ok_and(|file| matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)))
+}
+
+/// Block until no process holds `dir`'s account database: the lock's
+/// release (the holder's exit) ends the wait.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn wait_database_free(dir: &Path) -> Result<()> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .open(dir.join("direct-host.lock"))?;
+    file.lock()?;
+    Ok(())
+}
+
+/// The username of the Teleport account kept in `dir`, read without
+/// creating or locking anything. `None` when there is no account (or no
+/// database yet): the host cannot start with `--password-login`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn stored_account(dir: &Path) -> Result<Option<String>> {
+    #[derive(serde::Deserialize)]
+    struct Stored {
+        #[serde(default)]
+        account: Option<Account>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Account {
+        username: String,
+    }
+    let path = dir.join("access.json");
+    let data = match fs::read(&path) {
+        Ok(data) => data,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    ensure!(data.len() <= 256 * 1024, "access database too large");
+    let stored: Stored = serde_json::from_slice(&data)
+        .with_context(|| format!("invalid access database {}", path.display()))?;
+    match stored.account {
+        Some(account) => {
+            access::validate_username(&account.username)?;
+            Ok(Some(account.username))
+        }
+        None => Ok(None),
+    }
+}
+
+/// The host fingerprint guests compare when they pair: SHA-256 of the
+/// identity's certificate, as the host reports it. `None` before the
+/// identity exists (it is created with the account).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn fingerprint(dir: &Path) -> Result<Option<String>> {
+    let certificate = dir.join("certificate.pem");
+    if !certificate.try_exists()? {
+        return Ok(None);
+    }
+    let der = identity::read_pem(&certificate, "CERTIFICATE")?;
+    Ok(Some(
+        ring::digest::digest(&ring::digest::SHA256, &der)
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    ))
+}
+
+/// What became of `save_account`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+pub enum Saved {
+    Saved,
+    /// The running host holds the database: stop it first, then try again.
+    Busy,
+}
+
+/// Create or replace the Teleport account in `dir`, as `--set-password`
+/// does (the same checks; password devices are revoked), without a prompt.
+/// Creates the host identity first if there is none. The caller keeps the
+/// password in zeroizing memory.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn save_account(dir: &Path, username: &str, password: &str) -> Result<Saved> {
+    access::validate_username(username)?;
+    access::validate_password(password)?;
+    identity::open(dir)?;
+    let fingerprint = fingerprint(dir)?.context("missing host certificate")?;
+    let Some(_lock) = try_lock_database(dir)? else {
+        return Ok(Saved::Busy);
+    };
+    let pairing = Pairing {
+        // As `start`: never the persistent host's shared token.
+        token: identity::token(),
+        fingerprint,
+        device_key: None,
+    };
+    access::ServerState::open(dir, pairing)?.set_password(username, password)?;
+    Ok(Saved::Saved)
 }
 
 fn set_password(state: &access::ServerState, name: &str) -> Result<()> {
@@ -158,8 +281,10 @@ pub async fn start(
     };
     println!("Host fingerprint: {}", pairing.fingerprint);
     let gate = if pair {
-        let enrollment =
-            pairing::enroll(address, pairing.clone(), |code| display(address, code)).await?;
+        let enrollment = pairing::enroll(address, pairing.clone(), None, |code| {
+            display(address, code)
+        })
+        .await?;
         Gate::Code {
             token: pairing.token,
             _enrollment: enrollment,
@@ -260,6 +385,63 @@ mod tests {
         state.disable_password()?;
         assert!(!state.accept_password_login(&saved.token));
         identity::private_file(&dir.join("access.json"))?;
+        Ok(())
+    }
+
+    /// The launcher's account setup: the same account `--set-password`
+    /// writes, readable without the host, refused while the host runs.
+    #[tokio::test]
+    async fn account_saved_without_a_prompt_signs_in() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("host");
+        assert_eq!(stored_account(&dir)?, None);
+        assert_eq!(fingerprint(&dir)?, None);
+        // Checked before anything is written.
+        assert!(save_account(&dir, "studio", "short").is_err());
+        assert!(save_account(&dir, "bad name", "a strong passphrase here").is_err());
+        assert!(!dir.exists());
+        let password = Zeroizing::new("correct horse battery staple".to_owned());
+        assert_eq!(save_account(&dir, "studio", &password)?, Saved::Saved);
+        assert_eq!(stored_account(&dir)?.as_deref(), Some("studio"));
+        let fingerprint = fingerprint(&dir)?.context("fingerprint")?;
+        assert!(fingerprint.len() == 64 && fingerprint.bytes().all(|b| b.is_ascii_hexdigit()));
+        identity::private_file(&dir.join("access.json"))?;
+        // The host opens the database with the fingerprint it serves.
+        let pairing = Pairing {
+            token: identity::token(),
+            fingerprint,
+            device_key: None,
+        };
+        let state = access::ServerState::open(&dir, pairing)?;
+        let (client, server) = tokio::io::duplex(8192);
+        let (result, login) = tokio::join!(
+            access::handle(server, "127.0.0.1".parse()?, state.clone()),
+            access::login_relayed(client, "studio", &password, "client")
+        );
+        result?;
+        login?;
+        drop(state);
+        // A running host holds the database: nothing is changed.
+        let lock = lock_database(&dir)?;
+        assert_eq!(
+            save_account(&dir, "other", "another strong passphrase")?,
+            Saved::Busy
+        );
+        assert_eq!(stored_account(&dir)?.as_deref(), Some("studio"));
+        assert!(database_busy(&dir));
+        // Waiting for the database ends with the holder letting go.
+        let waiter = {
+            let dir = dir.clone();
+            std::thread::spawn(move || wait_database_free(&dir))
+        };
+        drop(lock);
+        waiter.join().unwrap()?;
+        assert!(!database_busy(&dir));
+        assert_eq!(
+            save_account(&dir, "other", "another strong passphrase")?,
+            Saved::Saved
+        );
+        assert_eq!(stored_account(&dir)?.as_deref(), Some("other"));
         Ok(())
     }
 

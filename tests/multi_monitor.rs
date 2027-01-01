@@ -1,5 +1,7 @@
 #![cfg(target_os = "linux")]
 
+mod support;
+
 #[allow(dead_code)]
 #[path = "../src/protocol.rs"]
 mod protocol;
@@ -18,16 +20,26 @@ impl Drop for Process {
     }
 }
 
-async fn update(track: &mut moq_net::track::Subscriber) -> Result<protocol::Update> {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let mut group = track.recv_group().await?.context("updates ended")?;
-            if let Some(frame) = protocol::read_frame(&mut group, protocol::MAX_CONTROL).await? {
-                return Ok(serde_json::from_slice(&frame)?);
-            }
+/// The host's updates track, read as the client reads it
+/// (`receive_updates`): from group 0, in sequence order. Each update is a
+/// group on its own QUIC stream, and streams can arrive out of order under
+/// load (a Desktop before the MonitorStream the host sent first).
+struct Updates {
+    track: moq_net::track::Subscriber,
+    pending: std::collections::BTreeMap<u64, moq_net::group::Consumer>,
+    sequence: u64,
+}
+
+async fn update(updates: &mut Updates) -> Result<protocol::Update> {
+    loop {
+        let mut group =
+            protocol::ordered_group(&mut updates.track, &mut updates.pending, updates.sequence)
+                .await?;
+        updates.sequence += 1;
+        if let Some(frame) = protocol::read_frame(&mut group, protocol::MAX_CONTROL).await? {
+            return Ok(serde_json::from_slice(&frame)?);
         }
-    })
-    .await?
+    }
 }
 
 fn send(
@@ -50,19 +62,16 @@ fn send(
 }
 
 async fn video_frame(track: &mut moq_net::track::Subscriber, floor: u64) -> Result<u64> {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let mut group = track.recv_group().await?.context("video ended")?;
-            if group.sequence >= floor
-                && protocol::read_frame(&mut group, 8 * 1024 * 1024)
-                    .await?
-                    .is_some()
-            {
-                return Ok(group.sequence);
-            }
+    loop {
+        let mut group = track.recv_group().await?.context("video ended")?;
+        if group.sequence >= floor
+            && protocol::read_frame(&mut group, 8 * 1024 * 1024)
+                .await?
+                .is_some()
+        {
+            return Ok(group.sequence);
         }
-    })
-    .await?
+    }
 }
 
 #[tokio::test]
@@ -80,9 +89,6 @@ async fn bandwidth_budget_is_shared_and_reclaimed_when_a_monitor_closes() -> Res
 async fn monitor_session(cap: u32) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let pairing_path = temp.path().join("pairing.json");
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
-    let address = socket.local_addr()?.to_string();
-    drop(socket);
     let mut host = Process(
         Command::new(env!("CARGO_BIN_EXE_teleport"))
             .args([
@@ -100,23 +106,16 @@ async fn monitor_session(cap: u32) -> Result<()> {
                 "--bandwidth-cap",
                 &cap.to_string(),
                 "--listen",
-                &address,
+                support::ANY_PORT,
                 "--pairing-file",
             ])
             .arg(&pairing_path)
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .spawn()?,
     );
-    let pairing = tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            if let Ok(pairing) = protocol::Pairing::read(&pairing_path) {
-                return Ok::<_, anyhow::Error>(pairing);
-            }
-            anyhow::ensure!(host.0.try_wait()?.is_none(), "test host exited");
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-    })
-    .await??;
+    // Written before the host says it is ready.
+    let (address, _host_output) = support::host_ready(&mut host.0);
+    let pairing = protocol::Pairing::read(&pairing_path)?;
     let mut config = moq_native::ClientConfig::default();
     config.version = vec![protocol::WIRE_VERSION.parse().map_err(anyhow::Error::msg)?];
     config.tls.fingerprint = vec![pairing.fingerprint];
@@ -136,12 +135,10 @@ async fn monitor_session(cap: u32) -> Result<()> {
         .connect(format!("moqt://{address}/teleport/{}?codec=h264", pairing.token).parse()?)
         .await?;
     let broadcasts = incoming.consume();
-    let remote = tokio::time::timeout(
-        Duration::from_secs(10),
-        broadcasts.announced_broadcast("desktop"),
-    )
-    .await?
-    .context("no desktop")?;
+    let remote = broadcasts
+        .announced_broadcast("desktop")
+        .await
+        .context("no desktop")?;
     let mut metadata = remote.track("desktop")?.subscribe(None).await?;
     let mut group = metadata.recv_group().await?.context("no metadata")?;
     let desktop: protocol::Desktop = serde_json::from_slice(
@@ -152,10 +149,18 @@ async fn monitor_session(cap: u32) -> Result<()> {
     assert!(desktop.multimonitor);
     assert_eq!(desktop.bitrate, 20_000);
     assert_eq!(desktop.active_monitor, 0);
-    let mut updates = remote
-        .track("updates")?
-        .subscribe(moq_net::track::Subscription::default().with_ordered(true))
-        .await?;
+    let mut updates = Updates {
+        track: remote
+            .track("updates")?
+            .subscribe(
+                moq_net::track::Subscription::default()
+                    .with_ordered(true)
+                    .with_group_start(0),
+            )
+            .await?,
+        pending: Default::default(),
+        sequence: 0,
+    };
     let mut primary = remote.track("h264")?.subscribe(None).await?;
     let mut auxiliary = remote.track("monitor-1-h264")?.subscribe(None).await?;
     let mut sequence = 0;
@@ -246,6 +251,8 @@ async fn monitor_session(cap: u32) -> Result<()> {
     let protocol::Update::Desktop { desktop: main } = update(&mut updates).await? else {
         anyhow::bail!("missing primary reconfigure")
     };
+    // The host took this configuration before it said so.
+    let configured = tokio::time::Instant::now();
     assert_eq!((main.width, main.active_monitor), (320, 0));
     assert_eq!((resized.width, resized.active_monitor), (320, 1));
     assert_eq!(main.bitrate, 40_000);
@@ -308,18 +315,38 @@ async fn monitor_session(cap: u32) -> Result<()> {
         };
         assert_eq!(bitrate, cap);
     } else {
-        tokio::time::sleep(Duration::from_millis(550)).await;
         // A rate-only change must update the existing auxiliary encoder
-        // without rebuilding its pipeline. Ask again for its current metadata.
-        send(
-            &mut input,
-            &mut sequence,
-            protocol::Event::ConfigureVideo {
-                width: 320,
-                fps: 30,
-                bitrate: 8000,
-            },
-        )?;
+        // without rebuilding its pipeline.
+        let configure = protocol::Event::ConfigureVideo {
+            width: 320,
+            fps: 30,
+            bitrate: 8000,
+        };
+        send(&mut input, &mut sequence, configure.clone())?;
+        // The host takes one video configuration per CONFIGURE_INTERVAL
+        // (500 ms, src/host.rs) and answers a sooner one with a notice; how
+        // long the steps above took decides which. On that answer the rate
+        // limit under test says when to ask again: 500 ms after the host
+        // took the last one, which it did before `configured`. The wait is
+        // that rule, not synchronisation: the retry is never refused.
+        let mut refused = false;
+        loop {
+            match update(&mut updates).await? {
+                protocol::Update::Notice { text } if text.contains("too quickly") => {
+                    assert!(!refused, "refused again after the interval: {text}");
+                    refused = true;
+                    tokio::time::sleep_until(configured + Duration::from_millis(500)).await;
+                    send(&mut input, &mut sequence, configure.clone())?;
+                }
+                protocol::Update::Desktop { desktop } => {
+                    assert_eq!(desktop.bitrate, 8000);
+                    break;
+                }
+                protocol::Update::Telemetry { .. } => continue,
+                other => anyhow::bail!("unexpected update {other:?}"),
+            }
+        }
+        // Ask again for the auxiliary encoder's current metadata.
         send(
             &mut input,
             &mut sequence,
@@ -335,7 +362,6 @@ async fn monitor_session(cap: u32) -> Result<()> {
                     assert_eq!(desktop.video_start_group, resized.video_start_group);
                     break;
                 }
-                protocol::Update::Desktop { desktop } => assert_eq!(desktop.bitrate, 8000),
                 protocol::Update::Telemetry { .. } => continue,
                 other => anyhow::bail!("unexpected update {other:?}"),
             }

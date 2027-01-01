@@ -237,19 +237,27 @@ async fn exchange_code(
         .map_err(|_| anyhow::anyhow!("invalid pairing exchange"))?;
     let keys = Keys::new(magic, &shared, &message, &remote)?;
     let confirmation = hmac::sign(&keys.confirmation, &keys.transcript);
-    write_packet(&mut stream, confirmation.as_ref()).await?;
     // The device key goes before the credential exists (`crate::e2e::Registration`).
     let offer = match device_key {
         true => Some(crate::access::DeviceKeyOffer::new()?),
         false => None,
     };
-    if let Some(offer) = &offer {
-        write_packet(&mut stream, &offer.request(&keys.registration)).await?;
+    // A host that finds the confirmation wrong (another code) closes the
+    // connection, possibly before the offer is written: a failed write
+    // means the same as no answer.
+    const REJECTED: &str =
+        "pairing rejected; code may be wrong, used, expired, or locked after five attempts";
+    async {
+        write_packet(&mut stream, confirmation.as_ref()).await?;
+        if let Some(offer) = &offer {
+            write_packet(&mut stream, &offer.request(&keys.registration)).await?;
+        }
+        stream.flush().await?;
+        anyhow::Ok(())
     }
-    stream.flush().await?;
-    let packet = read_packet(&mut stream, 4096).await.context(
-        "pairing rejected; code may be wrong, used, expired, or locked after five attempts",
-    )?;
+    .await
+    .context(REJECTED)?;
+    let packet = read_packet(&mut stream, 4096).await.context(REJECTED)?;
     match offer {
         // Keyed unless the host explicitly (and authenticated) sent its own
         // pairing token, which has no device record.
@@ -362,25 +370,37 @@ pub(crate) async fn join_over(
         &Identity::new(CLIENT),
         &Identity::new(HOST),
     );
-    stream.write_all(MAGIC_INVITE).await?;
-    write_packet(&mut stream, &id).await?;
-    write_packet(&mut stream, &message).await?;
-    stream.flush().await?;
-    let remote = read_packet(&mut stream, 128)
-        .await
-        .context("no answer; the invite may be used up, expired or revoked, or the host needs a newer Teleport")?;
+    // A host that knows no live invite with this id closes the connection
+    // after reading it, possibly before the rest is written: a write that
+    // fails (EPIPE, reset) means the same as no answer.
+    const NO_ANSWER: &str = "no answer; the invite may be used up, expired or revoked, or the host needs a newer Teleport";
+    async {
+        stream.write_all(MAGIC_INVITE).await?;
+        write_packet(&mut stream, &id).await?;
+        write_packet(&mut stream, &message).await?;
+        stream.flush().await?;
+        anyhow::Ok(())
+    }
+    .await
+    .context(NO_ANSWER)?;
+    let remote = read_packet(&mut stream, 128).await.context(NO_ANSWER)?;
     let shared = state
         .finish(&remote)
         .map_err(|_| anyhow::anyhow!("invalid invite exchange"))?;
     let keys = Keys::with_context(MAGIC_INVITE, &id, &shared, &message, &remote)?;
     let confirmation = hmac::sign(&keys.confirmation, &keys.transcript);
-    write_packet(&mut stream, confirmation.as_ref()).await?;
     let offer = crate::access::DeviceKeyOffer::new()?;
-    write_packet(&mut stream, &offer.request(&keys.registration)).await?;
-    stream.flush().await?;
-    let packet = read_packet(&mut stream, 4096)
-        .await
-        .context("invite rejected; it may be used up, expired or revoked")?;
+    // As above: a host that refuses may close before these are written.
+    const REJECTED: &str = "invite rejected; it may be used up, expired or revoked";
+    async {
+        write_packet(&mut stream, confirmation.as_ref()).await?;
+        write_packet(&mut stream, &offer.request(&keys.registration)).await?;
+        stream.flush().await?;
+        anyhow::Ok(())
+    }
+    .await
+    .context(REJECTED)?;
+    let packet = read_packet(&mut stream, 4096).await.context(REJECTED)?;
     offer
         .accept(&keys.registration, &packet)
         .context("invite authentication failed; check the link")
@@ -460,8 +480,13 @@ impl Drop for Enrollment {
 }
 
 #[cfg(target_os = "linux")]
-pub async fn start(address: std::net::SocketAddr, pairing: Pairing) -> Result<Enrollment> {
-    enroll(address, pairing, |code| print_code(address, code)).await
+/// `reserved`: the port, already bound (see `host::bind_server`).
+pub async fn start(
+    address: std::net::SocketAddr,
+    pairing: Pairing,
+    reserved: Option<tokio::net::TcpSocket>,
+) -> Result<Enrollment> {
+    enroll(address, pairing, reserved, |code| print_code(address, code)).await
 }
 
 pub(crate) fn print_code(address: std::net::SocketAddr, code: &str) {
@@ -476,11 +501,14 @@ pub(crate) fn print_code(address: std::net::SocketAddr, code: &str) {
 pub(crate) async fn enroll(
     address: std::net::SocketAddr,
     pairing: Pairing,
+    reserved: Option<tokio::net::TcpSocket>,
     display: impl FnOnce(&str),
 ) -> Result<Enrollment> {
-    let listener = tokio::net::TcpListener::bind(address)
-        .await
-        .context("cannot open code pairing TCP port")?;
+    let listener = match reserved {
+        Some(reserved) => reserved.listen(1024),
+        None => tokio::net::TcpListener::bind(address).await,
+    }
+    .context("cannot open code pairing TCP port")?;
     let code = format!("{:06}", rand::random_range(0..1_000_000u32));
     display(&code);
     Ok(Enrollment(tokio::spawn(async move {

@@ -2,8 +2,8 @@
     {
         "type": "git",
         "url": "https://github.com/ejb1123/moq",
-        "commit": "a9f1502854b60c2ee3b8cdf62a80cab1e4eceec8",
-        "dest": "flatpak-cargo/git/moq-a9f1502"
+        "commit": "f463436912cea3c363bd152bc806692ac89f3ec0",
+        "dest": "flatpak-cargo/git/moq-f463436"
     },
     {
         "type": "archive",
@@ -3518,7 +3518,7 @@
     {
         "type": "shell",
         "commands": [
-            "cp -r --reflink=auto \"flatpak-cargo/git/moq-a9f1502/rs/moq-net\" \"cargo/vendor/moq-net\""
+            "cp -r --reflink=auto \"flatpak-cargo/git/moq-f463436/rs/moq-net\" \"cargo/vendor/moq-net\""
         ]
     },
     {
@@ -7877,7 +7877,7 @@
     },
     {
         "type": "inline",
-        "contents": "[source.vendored-sources]\ndirectory = \"cargo/vendor\"\n\n[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n[source.\"https://github.com/ejb1123/moq\"]\ngit = \"https://github.com/ejb1123/moq\"\nreplace-with = \"vendored-sources\"\nrev = \"a9f1502854b60c2ee3b8cdf62a80cab1e4eceec8\"\n",
+        "contents": "[source.vendored-sources]\ndirectory = \"cargo/vendor\"\n\n[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n[source.\"https://github.com/ejb1123/moq\"]\ngit = \"https://github.com/ejb1123/moq\"\nreplace-with = \"vendored-sources\"\nrev = \"f463436912cea3c363bd152bc806692ac89f3ec0\"\n",
         "dest": "cargo",
         "dest-filename": "config"
     }

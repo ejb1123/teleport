@@ -1,0 +1,71 @@
+name: Install Nix with the store cache
+description: >
+  Restores this repository's Nix binary cache from the GitHub Actions cache,
+  installs Nix and adds the cache as a substituter. The cache holds only the
+  store paths cache.nixos.org does not serve (the Cargo dependencies built
+  by crane, patched PipeWire/FFmpeg/GStreamer, vendored crates), so one entry
+  per OS stays small. .github/actions/nix-cache-save writes it.
+inputs:
+  only-if-uncached:
+    description: >
+      'true': when a cache for exactly this key exists, do nothing (no
+      download, no Nix) and set the cached output; for jobs that only warm
+      the cache.
+    default: 'false'
+outputs:
+  cached:
+    description: "'true' when only-if-uncached found this key cached, and nothing was set up"
+    value: ${{ steps.lookup.outputs.cache-hit == 'true' }}
+  key:
+    description: Cache key for this flake, lock files and Nix expressions
+    value: ${{ steps.key.outputs.key }}
+  hit:
+    description: "'true' when the cache for exactly this key was restored"
+    value: ${{ steps.restore.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - id: key
+      shell: bash
+      run: |
+        echo "prefix=nix-${RUNNER_OS}-${RUNNER_ARCH}-" >> "$GITHUB_OUTPUT"
+        echo "key=nix-${RUNNER_OS}-${RUNNER_ARCH}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/**', 'Cargo.toml', 'Cargo.lock') }}" >> "$GITHUB_OUTPUT"
+    - id: lookup
+      if: inputs.only-if-uncached == 'true'
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+      with:
+        path: ${{ runner.temp }}/nix-cache
+        key: ${{ steps.key.outputs.key }}
+        lookup-only: true
+    # An exact hit means nothing in the cache changes; otherwise the newest
+    # cache of this branch (or of main) still has most of what is needed.
+    - id: restore
+      if: steps.lookup.outputs.cache-hit != 'true'
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+      with:
+        path: ${{ runner.temp }}/nix-cache
+        key: ${{ steps.key.outputs.key }}
+        restore-keys: ${{ steps.key.outputs.prefix }}
+    - if: steps.lookup.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/nix-cache"
+        [ -e "$RUNNER_TEMP/nix-cache/nix-cache-info" ] || printf 'StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 50\n' > "$RUNNER_TEMP/nix-cache/nix-cache-info"
+        du -sh "$RUNNER_TEMP/nix-cache"
+    - if: steps.lookup.outputs.cache-hit != 'true'
+      uses: cachix/install-nix-action@b85815f71a6de0ddee80b8a80a98d43f4bcc66c7 # v31
+      with:
+        github_access_token: ${{ github.token }}
+        # Unsigned, so trusted explicitly (it is this job's own directory).
+        # Priority 50 comes after cache.nixos.org's 40: this cache also lists
+        # (without NARs) the cache.nixos.org paths its own paths refer to.
+        extra_nix_config: |
+          extra-substituters = file://${{ runner.temp }}/nix-cache?trusted=1&priority=50
+    # To add Cachix later: create a cache, store its auth token as the
+    # repository secret CACHIX_AUTH_TOKEN and add here
+    #   - uses: cachix/cachix-action@<sha> # v16
+    #     with:
+    #       name: <cache name>
+    #       authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+    # (pass the secret in as an input: composite actions cannot read
+    # secrets). It pushes every path the job builds; this cache can then go.

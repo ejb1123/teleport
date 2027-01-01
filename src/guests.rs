@@ -383,6 +383,9 @@ pub const KICKED_FOR: Duration = Duration::from_secs(60);
 pub struct Hub {
     pub policy: Policy,
     state: Mutex<State>,
+    /// Counts changes the host's settings window shows (sessions, guests
+    /// waiting, and the admin socket's own changes): `Request::WaitChange`.
+    changes: tokio::sync::watch::Sender<u64>,
 }
 
 impl Hub {
@@ -390,7 +393,26 @@ impl Hub {
         Arc::new(Self {
             policy,
             state: Mutex::default(),
+            // From 1: a wait for generation 0 answers at once.
+            changes: tokio::sync::watch::Sender::new(1),
         })
+    }
+
+    /// Something the settings window shows changed.
+    pub fn changed(&self) {
+        self.changes.send_modify(|generation| *generation += 1);
+    }
+
+    /// The current change count.
+    pub fn generation(&self) -> u64 {
+        *self.changes.borrow()
+    }
+
+    /// Wait until the change count is no longer `generation`.
+    pub async fn wait_change(&self, generation: u64) {
+        let mut changes = self.changes.subscribe();
+        // The sender lives as long as `self`.
+        let _ = changes.wait_for(|now| *now != generation).await;
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -448,6 +470,7 @@ impl Hub {
             },
         );
         Self::notify(&state, Command::Approvals);
+        self.changed();
         Some(receiver)
     }
 
@@ -496,6 +519,7 @@ impl Hub {
             let _ = answer.send(allow);
         }
         Self::notify(&state, Command::Approvals);
+        self.changed();
         Ok(())
     }
 
@@ -504,6 +528,7 @@ impl Hub {
         let mut state = self.lock();
         if state.approvals.remove(&id).is_some() {
             Self::notify(&state, Command::Approvals);
+            self.changed();
         }
     }
 
@@ -524,15 +549,40 @@ impl Hub {
     }
 
     /// The engine publishes its session list.
+    /// A change counts when more than the running times differ (they
+    /// change every time it publishes).
     pub fn set_sessions(&self, sessions: Vec<SessionSummary>) {
-        self.lock().sessions = sessions;
+        let mut state = self.lock();
+        let key = |session: &SessionSummary| {
+            (
+                session.id,
+                session.name.clone(),
+                session.device.clone(),
+                session.role,
+                session.permissions,
+                session.control,
+                session.transport.clone(),
+                session.support,
+            )
+        };
+        let same = state.sessions.len() == sessions.len()
+            && state
+                .sessions
+                .iter()
+                .zip(&sessions)
+                .all(|(a, b)| key(a) == key(b));
+        state.sessions = sessions;
+        if !same {
+            self.changed();
+        }
     }
 
     /// The engine starts (`Some`) or stops (`None`) taking commands.
     pub fn attach(&self, engine: Option<mpsc::UnboundedSender<Command>>) {
         let mut state = self.lock();
-        if engine.is_none() {
+        if engine.is_none() && !state.sessions.is_empty() {
             state.sessions.clear();
+            self.changed();
         }
         state.engine = engine;
     }
@@ -554,7 +604,8 @@ impl Hub {
 }
 
 /// Wait for approval of guest session `id` (or deny on timeout, or when
-/// `gone` resolves: the guest disconnected while waiting).
+/// `gone` resolves: the guest disconnected while waiting). `requested` runs
+/// once the request is listed for the owner to answer.
 pub async fn await_approval(
     hub: &Hub,
     id: SessionId,
@@ -562,6 +613,7 @@ pub async fn await_approval(
     device: Option<String>,
     support: Option<crate::access::SupportPermissions>,
     gone: impl std::future::Future<Output = ()>,
+    requested: impl FnOnce(),
 ) -> Approval {
     let Some(receiver) = hub.request(id, name, device, support) else {
         tracing::warn!(
@@ -570,6 +622,8 @@ pub async fn await_approval(
         );
         return Approval::Busy;
     };
+    // The request is listed (`Hub::pending`) from here on.
+    requested();
     let outcome = tokio::select! {
         answer = tokio::time::timeout(hub.policy.approval_timeout, receiver) => match answer {
             Ok(Ok(true)) => Approval::Allowed,
@@ -640,6 +694,45 @@ pub async fn lock_session() -> Result<()> {
 mod tests {
     use super::*;
     use crate::protocol::{Event, Permissions, Role};
+
+    /// The settings window hears of what it shows (sessions, guests
+    /// waiting), not of running times that change on every publish.
+    #[tokio::test]
+    async fn the_settings_window_hears_of_changes_not_running_times() {
+        use futures_util::FutureExt;
+        let hub = Hub::new(Policy::default());
+        let session = |connected_s| SessionSummary {
+            support: None,
+            id: 1,
+            name: "Laptop".into(),
+            device: None,
+            role: Role::Owner,
+            permissions: Permissions::GUEST_DEFAULT,
+            control: false,
+            transport: "direct".into(),
+            connected_s,
+            idle_s: 0,
+        };
+        let start = hub.generation();
+        // Generation 0 is never current: a first wait answers at once.
+        assert!(hub.wait_change(0).now_or_never().is_some());
+        hub.set_sessions(vec![session(0)]);
+        let one = hub.generation();
+        assert_ne!(one, start);
+        hub.set_sessions(vec![session(5)]);
+        assert_eq!(hub.generation(), one);
+        let mut waiting = std::pin::pin!(hub.wait_change(one));
+        assert!((&mut waiting).now_or_never().is_none());
+        let answer = hub.request(2, "Helper", None, None).unwrap();
+        waiting.await;
+        let two = hub.generation();
+        hub.answer(2, true).unwrap();
+        assert!(answer.await.unwrap());
+        assert_ne!(hub.generation(), two);
+        let three = hub.generation();
+        hub.attach(None);
+        assert_ne!(hub.generation(), three);
+    }
 
     fn key() -> Event {
         Event::Key {
@@ -873,7 +966,7 @@ mod tests {
         let waiting = {
             let hub = hub.clone();
             tokio::spawn(async move {
-                await_approval(&hub, id, "Guest", None, None, std::future::pending()).await
+                await_approval(&hub, id, "Guest", None, None, std::future::pending(), || ()).await
             })
         };
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -888,7 +981,7 @@ mod tests {
         let waiting = {
             let hub = hub.clone();
             tokio::spawn(async move {
-                await_approval(&hub, id, "Guest", None, None, std::future::pending()).await
+                await_approval(&hub, id, "Guest", None, None, std::future::pending(), || ()).await
             })
         };
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -897,7 +990,7 @@ mod tests {
         // Timed out: denied and withdrawn.
         let id = hub.next_id();
         assert_eq!(
-            await_approval(&hub, id, "Guest", None, None, std::future::pending()).await,
+            await_approval(&hub, id, "Guest", None, None, std::future::pending(), || ()).await,
             Approval::TimedOut
         );
         assert!(hub.approvals().is_empty());
@@ -905,7 +998,7 @@ mod tests {
         // The guest left while waiting.
         let id = hub.next_id();
         assert_eq!(
-            await_approval(&hub, id, "Guest", None, None, async {}).await,
+            await_approval(&hub, id, "Guest", None, None, async {}, || ()).await,
             Approval::Gone
         );
         assert!(hub.approvals().is_empty());

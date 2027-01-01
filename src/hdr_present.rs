@@ -13,6 +13,21 @@ pub enum UiLayer {
     Guests,
     Toast,
     Cursor,
+    /// The connection card over the last frame while reconnecting; drawn
+    /// last, over everything.
+    Card,
+}
+
+impl UiLayer {
+    pub const ALL: [Self; 7] = [
+        Self::Chrome,
+        Self::Stats,
+        Self::Warnings,
+        Self::Guests,
+        Self::Toast,
+        Self::Cursor,
+        Self::Card,
+    ];
 }
 
 pub const SDR_WHITE_NITS: f64 = 203.0;
@@ -260,7 +275,7 @@ mod macos {
         queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
         video_pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
         ui_pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-        layers: [Option<UiTexture>; UiLayer::Cursor as usize + 1],
+        layers: [Option<UiTexture>; UiLayer::Card as usize + 1],
         in_flight: VecDeque<InFlight>,
         surface_flights: VecDeque<SurfaceFlight>,
         surface_cache: Option<CfOwned>,

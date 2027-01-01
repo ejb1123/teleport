@@ -12,7 +12,13 @@ set -euo pipefail
 [ $# -eq 3 ] || { sed -n '2,10p' "$0" >&2; exit 2; }
 version=${1#v} dist=$2 out=$3
 here=$(cd "$(dirname "$0")/.." && pwd)
-sum() { sha256sum "$1" | cut -d' ' -f1; }
+# GNU coreutils (Linux) or the shasum every macOS has; BSD and GNU sed alike
+# below (the `;` before `}` is what BSD sed needs).
+if command -v sha256sum >/dev/null; then
+  sum() { sha256sum "$1" | cut -d' ' -f1; }
+else
+  sum() { shasum -a 256 "$1" | cut -d' ' -f1; }
+fi
 written=0
 
 arm=$dist/Teleport-$version-arm64.dmg intel=$dist/Teleport-$version-x86_64.dmg
@@ -20,7 +26,7 @@ if [ -f "$arm" ] && [ -f "$intel" ]; then
   mkdir -p "$out/Casks"
   sed -e "s/@VERSION@/$version/g" -e "s/@SHA256_ARM64@/$(sum "$arm")/" \
     -e "s/@SHA256_X86_64@/$(sum "$intel")/" \
-    -e '1,/^[a-z]/{/^#/d}' \
+    -e '1,/^[a-z]/{/^#/d;}' \
     "$here/packaging/homebrew/Casks/teleport-desktop.rb" >"$out/Casks/teleport-desktop.rb"
   echo "$out/Casks/teleport-desktop.rb"
   written=1
@@ -32,7 +38,7 @@ linux=$dist/teleport-$version-x86_64-linux.tar.gz
 if [ -f "$linux" ]; then
   mkdir -p "$out/Formula"
   sed -e "s/@VERSION@/$version/g" -e "s/@SHA256_LINUX_X86_64@/$(sum "$linux")/" \
-    -e '1,/^[a-z]/{/^#/d}' \
+    -e '1,/^[a-z]/{/^#/d;}' \
     "$here/packaging/homebrew/Formula/teleport-desktop.rb" >"$out/Formula/teleport-desktop.rb"
   echo "$out/Formula/teleport-desktop.rb"
   written=1

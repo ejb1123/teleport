@@ -16,7 +16,13 @@
 # https://github.com/ejb1123/teleport/tree/main/docs
 [Unit]
 Description=Teleport remote desktop host (graphical session)
-After=graphical-session.target
+# After the parts of the session the host captures through, so it does
+# not start before them at login. PipeWire's socket is pulled in where it
+# is installed (Wants= of a unit that is not there is no error); the portal
+# starts on demand, so it is ordered only. A host that still finds one
+# missing says which, and the agent starts it when it appears.
+After=graphical-session.target pipewire.socket xdg-desktop-portal.service
+Wants=pipewire.socket
 PartOf=graphical-session.target
 
 [Service]

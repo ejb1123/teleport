@@ -123,6 +123,8 @@ pub struct Options {
     /// Private host identity directory. Defaults to ~/.local/state/teleport/host for normal startup.
     #[arg(long, conflicts_with = "pairing_file")]
     pub identity_dir: Option<PathBuf>,
+    #[command(flatten)]
+    pub prometheus: crate::prometheus::HostOption,
     /// Enable System login with an installed, host-native PAM
     /// helper: /usr/lib/teleport/teleport-pam from the .deb, .rpm and Arch
     /// packages (system-login.md).
@@ -421,6 +423,12 @@ pub async fn run(mut options: Options) -> Result<()> {
     if let Some(directory) = &options.identity_dir {
         crate::identity::open(directory)?;
     }
+    crate::prometheus::start_logged(
+        crate::prometheus::Role::Host,
+        options.prometheus.prometheus.as_deref(),
+        0,
+        options.identity_dir.as_deref(),
+    );
     // A host that died in privacy mode may have left the monitors off (its
     // guard normally turns them back on).
     options.privacy_state =
@@ -442,14 +450,27 @@ pub async fn run(mut options: Options) -> Result<()> {
         crate::session_lock::warn_unless_preauthorized().await;
     }
     crate::kms::set_device(options.kms_device.clone());
-    let mut capture = Capture::open_host(
+    let capture = Capture::open_host(
         &options.source,
         options.restore_token.as_deref(),
         options.monitor,
         !options.embedded_cursor,
         options.virtual_display,
     )
-    .await?;
+    .await;
+    let mut capture = match capture {
+        Ok(capture) => capture,
+        Err(error) => {
+            // At login the session may not be complete yet: tell the agent
+            // what was missing, so it starts this host again when it is
+            // there instead of waiting for someone.
+            if let Some(missing) = crate::daemon::missing_dependency(&options.source).await {
+                tracing::warn!("{} is not there yet", missing.label());
+                crate::daemon::signal_missing(missing);
+            }
+            return Err(error);
+        }
+    };
     // No monitor now: a virtual display only while a client is connected.
     capture.release_fallback().await;
     if options.privacy_mode != PrivacyMode::Off {
@@ -564,6 +585,61 @@ async fn unlock_after_system_login(options: &Options, system_login: bool) {
     }
 }
 
+/// Bind the QUIC server. Enrollment listens on TCP at the QUIC port's
+/// number. With a fixed `--listen` port that is the operator's choice; with
+/// port 0 the kernel picks a free UDP port, and the same TCP number may be
+/// held by an unrelated socket (another program's outgoing connection), so
+/// the host would fail to open enrollment. There the TCP port is reserved
+/// first (bound, not listening, so it refuses connections) and QUIC binds
+/// the same number; the reservation is returned for the admin socket.
+fn bind_server(
+    config: moq_native::ServerConfig,
+) -> Result<(moq_native::Server, Option<tokio::net::TcpSocket>)> {
+    let Some(address) = config
+        .bind
+        .as_deref()
+        .and_then(|bind| bind.parse::<std::net::SocketAddr>().ok())
+        .filter(|address| address.port() == 0)
+    else {
+        return Ok((config.init()?, None));
+    };
+    // Each attempt is a fresh kernel-chosen port; only a UDP port already in
+    // use at that number makes one fail. The bound stops a broken network
+    // stack from looping forever.
+    const ATTEMPTS: usize = 16;
+    for attempt in 1..=ATTEMPTS {
+        let socket = crate::host_admin::reserve(address)
+            .context("cannot reserve the enrollment TCP port")?;
+        let mut attempt_config = config.clone();
+        attempt_config.bind = Some(socket.local_addr()?.to_string());
+        match attempt_config.init() {
+            Ok(server) => return Ok((server, Some(socket))),
+            Err(error) if attempt < ATTEMPTS && address_in_use(&error) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    unreachable!("the last attempt returns")
+}
+
+fn address_in_use(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut source = Some(error);
+    while let Some(error) = source {
+        if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::AddrInUse)
+        {
+            return true;
+        }
+        if let Some(moq_native::Error::Io(error)) = error.downcast_ref::<moq_native::Error>()
+            && error.kind() == std::io::ErrorKind::AddrInUse
+        {
+            return true;
+        }
+        source = error.source();
+    }
+    false
+}
+
 async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
     // Warm the hardware encoder probe so the first client does not wait for it.
     let kind = options.encoder;
@@ -587,7 +663,7 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
     } else {
         config.tls.generate = vec!["teleport.local".into()];
     }
-    let mut server = config.init()?;
+    let (mut server, mut enrollment_port) = bind_server(config)?;
     let token = identity
         .as_ref()
         .map(|i| i.token.clone())
@@ -645,6 +721,7 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
     });
     // Sessions, approvals and policy, shared with the admin socket.
     let hub = crate::guests::Hub::new(options.policy());
+    crate::prometheus::host::watch_hub(&hub);
     let admin = if let (Some(directory), Some(access)) =
         (options.identity_dir.as_deref(), access.as_ref())
     {
@@ -657,6 +734,7 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
                 options.system_auth_helper.clone(),
                 relay_endpoint.clone(),
                 hub.clone(),
+                enrollment_port.take(),
             )
             .await?,
         )
@@ -669,7 +747,14 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
                 "Use --identity-dir to keep paired clients trusted across host restarts"
             );
         }
-        Some(crate::pairing::start(server.local_addr()?, pairing.clone()).await?)
+        Some(
+            crate::pairing::start(
+                server.local_addr()?,
+                pairing.clone(),
+                enrollment_port.take(),
+            )
+            .await?,
+        )
     } else {
         None
     };
@@ -686,6 +771,10 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
             println!("Relay pairing link: {link} (same code; enter it in `teleport pair --relay`)");
         }
     }
+    // For scripts and tests: the bound address (a `--listen` port 0 picks a
+    // free port), once the pairing file is written, the admin socket is
+    // open and a pairing code (`--pair`) is printed.
+    println!("HOST ADDRESS {}", server.local_addr()?);
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
     let policy = crate::host_command::host::Policy::new(
@@ -734,6 +823,8 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
         None;
     // Connections finishing their handshake or waiting for approval.
     let mut admissions = tokio::task::JoinSet::new();
+    // Accepting connections now: tell the agent that started this host.
+    crate::daemon::signal_ready();
     loop {
         while admissions.try_join_next().is_some() {}
         // A provider relay grants each connection a fixed number of requests:
@@ -839,7 +930,10 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
                             Ok(member) => {
                                 admissions.spawn(admit(member, hub.clone(), join_sender.clone()));
                             }
-                            Err(error) => tracing::warn!(error = format!("{error:#}"), "relayed client refused"),
+                            Err((error, accepted)) => {
+                                tracing::warn!(error = format!("{error:#}"), "relayed client refused");
+                                refuse_relayed(link, *accepted, crate::refusal::of(&error));
+                            }
                         }
                     }
                     (None, _, Some(_)) => {
@@ -944,8 +1038,7 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
             bool::from(crate::e2e::credential_hash(&supplied).ct_eq(&grant.credential))
         });
         if !authorized {
-            request.close().await;
-            tracing::warn!("rejected unauthorized client");
+            refuse_request(request, protocol::Refusal::AuthRejected);
             continue;
         }
         let lease = if let Some(access) = &access {
@@ -958,8 +1051,8 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
             };
             match lease {
                 Ok(lease) => Some(lease),
-                Err(_) => {
-                    request.close().await;
+                Err(error) => {
+                    refuse_request(request, crate::refusal::of(&error));
                     continue;
                 }
             }
@@ -992,7 +1085,7 @@ async fn serve(options: &Options, idle: &mut Option<Capture>) -> Result<()> {
             Some(lease) => match lease.access() {
                 Some(role) => role,
                 None => {
-                    request.close().await;
+                    refuse_request(request, protocol::Refusal::AuthRejected);
                     continue;
                 }
             },
@@ -1138,33 +1231,173 @@ impl Member {
         }
     }
 
+    /// Turn this connection away before it joined, saying why
+    /// ([`crate::refusal`]), and close it once the client has read it.
+    fn refuse(self, refusal: protocol::Refusal, text: Option<&str>) {
+        let refused = protocol::Refused::new(refusal, text);
+        let Some(permit) = crate::refusal::permit() else {
+            self.close();
+            return;
+        };
+        let published = match crate::refusal::publish(&self.outgoing, &refused) {
+            Ok(published) => published,
+            Err(error) => {
+                tracing::warn!(%error, "refusal not published");
+                self.close();
+                return;
+            }
+        };
+        let gone = self.departure();
+        tokio::spawn(async move {
+            let _permit = permit;
+            crate::refusal::linger(published, async move {
+                gone.await;
+            })
+            .await;
+            self.close();
+        });
+    }
+
     /// Disconnect (denied, kicked, revoked, refused).
-    fn close(self) {
+    fn close(mut self) {
+        // Taken out, so `Drop` does not close it a second time.
+        if let Some(session) = self.take_session() {
+            session.abort(moq_net::Error::Unauthorized);
+        }
+        // A relayed session ends when its bridges drop, here.
+    }
+
+    /// End the session and tell the client why (the engine stopped or
+    /// failed). A session already closed keeps its first reason.
+    fn end(mut self, reason: &str) {
+        if let Some(session) = self.take_session() {
+            crate::session_close::close(&session, reason);
+        }
+    }
+
+    /// The direct session, taken out of the member: whoever takes it closes
+    /// it, and `Drop` then has nothing left to close.
+    fn take_session(&mut self) -> Option<moq_net::Session> {
+        match &mut self.transport {
+            Transport::Direct { session, .. } => session.take(),
+            Transport::Relayed { .. } => None,
+        }
+    }
+}
+
+/// However a member is let go, its client learns that the host ended the
+/// session: dropping the last `moq_net::Session` clone would close the
+/// connection as "dropped (code 0)" and tell it nothing. Every deliberate
+/// path closes it first, with its own reason (see [`Member::close`],
+/// [`Member::end`] and [`engine_run`]); this one only names the gap.
+impl Drop for Member {
+    fn drop(&mut self) {
         if let Transport::Direct {
             session: Some(session),
             ..
         } = &self.transport
         {
-            session.abort(moq_net::Error::Unauthorized);
+            crate::session_close::close(session, "the host ended this session");
         }
-        // A relayed session ends when its bridges drop, here.
     }
+}
+
+/// Turn a connection away before anything is leased for it, saying why
+/// ([`crate::refusal`]): accepted only to read the reason, in the
+/// background, then closed.
+fn refuse_request(request: crate::p2p::Incoming, refusal: protocol::Refusal) {
+    tracing::warn!(%refusal, "rejected client");
+    tokio::spawn(async move {
+        let Some(_permit) = crate::refusal::permit() else {
+            request.close().await;
+            return;
+        };
+        let outgoing = moq_net::Origin::random().produce();
+        let published =
+            match crate::refusal::publish(&outgoing, &protocol::Refused::new(refusal, None)) {
+                Ok(published) => published,
+                Err(_) => {
+                    request.close().await;
+                    return;
+                }
+            };
+        // The handshake and the wait share one linger.
+        let deadline = crate::refusal::deadline();
+        let session = tokio::time::timeout_at(
+            deadline,
+            request.ok(&outgoing, moq_net::Origin::random().produce()),
+        )
+        .await;
+        if let Ok(Ok(session)) = session {
+            crate::refusal::linger_until(
+                published,
+                async move {
+                    session.closed().await;
+                },
+                deadline,
+            )
+            .await;
+        }
+    });
+}
+
+/// [`refuse_request`] for a relayed client: the reason goes through its
+/// end-to-end bridge, kept until the client leaves the relay.
+fn refuse_relayed(
+    link: &crate::relay::Link,
+    accepted: crate::relay::Accepted,
+    refusal: protocol::Refusal,
+) {
+    let Some(permit) = crate::refusal::permit() else {
+        return;
+    };
+    let bridged = match crate::relay::host(link, &accepted) {
+        Ok(bridged) => bridged,
+        Err(error) => {
+            tracing::warn!(%error, "relayed refusal not sent");
+            return;
+        }
+    };
+    let published =
+        match crate::refusal::publish(&bridged.outgoing, &protocol::Refused::new(refusal, None)) {
+            Ok(published) => published,
+            Err(error) => {
+                tracing::warn!(%error, "relayed refusal not sent");
+                return;
+            }
+        };
+    let mut gone = bridged.gone.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        crate::refusal::linger(published, async move {
+            let _ = gone.wait_for(|left| *left).await;
+        })
+        .await;
+        drop((bridged, accepted));
+    });
 }
 
 /// A relayed client that has already proven the session keys (see
 /// `relay::intake`). Only now is the credential leased (claiming a
 /// single-use ticket); the desktop is captured once it joins.
+/// Refused: the reason, and the client to say it to.
 fn relayed_member(
     link: &crate::relay::Link,
     accepted: crate::relay::Accepted,
     access: &Arc<crate::access::ServerState>,
     hub: &crate::guests::Hub,
-) -> Result<Member> {
-    let lease = access
+) -> Result<Member, (anyhow::Error, Box<crate::relay::Accepted>)> {
+    let leased = access
         .begin_session_hash(accepted.credential.to_vec(), accepted.device_key.as_deref())
-        .context("relayed credential not usable")?;
-    let role = lease.access().context("relayed credential not usable")?;
-    let bridged = crate::relay::host(link, &accepted)?;
+        .and_then(|lease| {
+            let role = lease.access().context(protocol::Refusal::AuthRejected)?;
+            Ok((crate::relay::host(link, &accepted)?, lease, role))
+        })
+        .context("relayed credential not usable");
+    let (bridged, lease, role) = match leased {
+        Ok(leased) => leased,
+        Err(error) => return Err((error, Box::new(accepted))),
+    };
     let credential = accepted.credential;
     Ok(Member {
         id: hub.next_id(),
@@ -1196,7 +1429,7 @@ async fn admit(
     }
     // The role now, not when the connection was leased.
     let Some(role) = member.current_role() else {
-        member.close();
+        member.refuse(protocol::Refusal::AuthRejected, None);
         return;
     };
     member.role = role;
@@ -1206,7 +1439,10 @@ async fn admit(
         && hub.blocked(device)
     {
         tracing::info!(session = member.id, guest = %member.role.name, "guest refused for now (recently denied or kicked)");
-        member.close();
+        member.refuse(
+            protocol::Refusal::NotApproved,
+            Some("The host recently declined or disconnected this device"),
+        );
         return;
     }
     // Trusted guests skip approval only while an owner is there, unless the
@@ -1217,11 +1453,6 @@ async fn admit(
     member.needs_owner =
         guest && !approval && !member.role.preapproved && hub.policy.kick_guests_with_owner;
     if approval {
-        tracing::info!(session = member.id, guest = %member.role.name, "guest asks to join; waiting for approval");
-        crate::events::emit(
-            "approval_requested",
-            serde_json::json!({"session": member.id, "name": member.role.name}),
-        );
         // The guest leaving withdraws its request.
         let departure = member.departure();
         let gone = async move {
@@ -1235,6 +1466,14 @@ async fn admit(
             device.clone(),
             member.role.support,
             gone,
+            // Once the request is listed (admin socket, launcher).
+            || {
+                tracing::info!(session = member.id, guest = %member.role.name, "guest asks to join; waiting for approval");
+                crate::events::emit(
+                    "approval_requested",
+                    serde_json::json!({"session": member.id, "name": member.role.name}),
+                );
+            },
         )
         .await;
         use crate::guests::Approval;
@@ -1250,13 +1489,51 @@ async fn admit(
                 "session_refused",
                 serde_json::json!({"session": member.id, "name": member.role.name, "reason": format!("{outcome:?}")}),
             );
-            member.close();
+            let (refusal, text) = if outcome == Approval::Allowed {
+                (protocol::Refusal::AuthRejected, None)
+            } else if outcome == Approval::TimedOut {
+                (
+                    protocol::Refusal::NotApproved,
+                    Some("Nobody at the host answered in time"),
+                )
+            } else {
+                (protocol::Refusal::NotApproved, None)
+            };
+            member.refuse(refusal, text);
             return;
         }
         tracing::info!(session = member.id, guest = %member.role.name, "guest approved");
     }
     if let Err(error) = joins.send(member).await {
         error.0.close();
+    }
+}
+
+/// The sessions one engine holds: its first (until it starts the stream)
+/// and every member after that.
+struct Held {
+    first: Option<Member>,
+    members: Members,
+}
+
+impl Held {
+    /// The engine returned: close what it still holds with `reason`.
+    fn end(&mut self, reason: String) {
+        let sessions = std::mem::take(&mut self.members.sessions);
+        self.members.order.clear();
+        for member in self
+            .first
+            .take()
+            .into_iter()
+            .chain(sessions.into_values().map(|session| session.member))
+        {
+            tracing::info!(session = member.id, name = %member.role.name, reason, "session ended by the host");
+            crate::events::emit(
+                "session_left",
+                serde_json::json!({"session": member.id, "name": member.role.name, "reason": reason}),
+            );
+            member.end(&reason);
+        }
     }
 }
 
@@ -1279,12 +1556,34 @@ async fn engine_run(
 ) -> EngineExit {
     let (sender, mut commands) = tokio::sync::mpsc::unbounded_channel();
     hub.attach(Some(sender));
-    let (result, carry) =
-        match run_session(options, hub, &mut capture, first, &mut joins, &mut commands).await {
-            Ok(carry) => (Ok(()), carry),
-            Err(error) => (Err(error), None),
-        };
+    // The engine's sessions live here, not in `run_session`, so however it
+    // returns (an error included) each client is told why its session ended.
+    let mut held = Held {
+        first: Some(first),
+        members: Members::new(hub.policy.clone(), capture.window_only()),
+    };
+    let (result, carry) = match run_session(
+        options,
+        hub,
+        &mut capture,
+        &mut held,
+        &mut joins,
+        &mut commands,
+    )
+    .await
+    {
+        Ok(carry) => (Ok(()), carry),
+        Err(error) => (Err(error), None),
+    };
+    held.end(match &result {
+        Ok(()) => "the host ended the session".to_owned(),
+        Err(error) => format!("host session failed: {error:#}"),
+    });
     hub.attach(None);
+    if result.is_ok() && carry.is_none() {
+        // After the hub forgot the sessions: they are gone from its list.
+        tracing::info!("last session left");
+    }
     EngineExit {
         capture,
         joins,
@@ -1324,6 +1623,7 @@ async fn restore_capture(capture: &mut Capture) {
 /// `restore_capture` retries before the next client. A fallback virtual
 /// display is given up until the next client.
 async fn leave_privacy(capture: &mut Capture) {
+    crate::prometheus::host::privacy(false);
     if capture.privacy()
         && let Err(error) = capture.set_privacy(false, None).await
     {
@@ -1382,6 +1682,7 @@ async fn enter_privacy(
     match result {
         Ok(count) => {
             tracing::info!(monitors = count, "privacy mode on: physical monitors off");
+            crate::prometheus::host::privacy(true);
             Ok(privacy)
         }
         Err(error) => {
@@ -1413,6 +1714,38 @@ const REFUSAL_NOTICE_INTERVAL: Duration = Duration::from_secs(5);
 /// A removed session's connection closes this long after its last notice,
 /// so the notice can still reach the client.
 const CLOSE_GRACE: Duration = Duration::from_millis(300);
+
+/// Close a removed session once its client has read the notice that says
+/// why: the client leaves when it reads `SessionEnded`, and that departure
+/// is the signal; [`CLOSE_GRACE`] bounds a client that never does (an older
+/// one, or one already gone). Its `updates` track (and, for a later
+/// session, its own broadcast) stays until the connection closes: dropping
+/// it first could end the track before the notice was delivered, and the
+/// client would read the close as a drop and reconnect against the host's
+/// word.
+async fn close_after_notice(
+    member: Member,
+    updates: moq_net::track::Producer,
+    broadcast: Option<moq_net::broadcast::Producer>,
+) {
+    let (updates, broadcast) =
+        keep_until_left(member.departure(), CLOSE_GRACE, (updates, broadcast)).await;
+    member.close();
+    drop(updates);
+    if let Some(mut broadcast) = broadcast {
+        broadcast.finish();
+    }
+}
+
+/// Hold `keep` until the client has left, or for at most `bound`.
+async fn keep_until_left<K>(
+    departure: impl std::future::Future<Output = String>,
+    bound: Duration,
+    keep: K,
+) -> K {
+    let _ = tokio::time::timeout(bound, departure).await;
+    keep
+}
 /// How often running sessions' roles and permissions are re-read (also at
 /// once on revocation or a permission change).
 const ACCESS_CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -1486,6 +1819,36 @@ impl Shared {
     }
 }
 
+/// The typed refusal for [`Members::join`]'s `reason`; `None` for a
+/// failure here, which the client may retry.
+fn join_refusal(reason: &str) -> Option<protocol::Refusal> {
+    use protocol::Refusal;
+    Some(match reason {
+        "the host's session limit is reached" | "no gamepad slots left" => Refusal::Full,
+        "device access revoked" => Refusal::AuthRejected,
+        "trusted guest, but no owner is connected any more" => Refusal::NotApproved,
+        "invalid connection request"
+        | "SSH agent forwarding is only for the first session"
+        | "the shared stream's dynamic range differs" => Refusal::Unsupported,
+        _ => return None,
+    })
+}
+
+/// [`Members::detach`]'s reason when the host shuts down.
+const HOST_STOPPING: &str = "the host is stopping";
+
+/// The typed reason a client gets for [`Members::detach`]'s `reason`.
+fn end_reason(reason: &str) -> protocol::EndReason {
+    match reason {
+        "disconnected by the host" => protocol::EndReason::ByHost,
+        "idle" => protocol::EndReason::Idle,
+        "the last owner left" => protocol::EndReason::OwnerLeft,
+        "device access revoked" => protocol::EndReason::Revoked,
+        HOST_STOPPING => protocol::EndReason::HostStopping,
+        _ => protocol::EndReason::Unsupported,
+    }
+}
+
 /// What a session's client declared (`Event::ClientFeatures`).
 #[derive(Default, Clone, Copy)]
 struct Features {
@@ -1494,6 +1857,8 @@ struct Features {
     rumble: bool,
     lights: bool,
     frame_timing: bool,
+    /// Reads `Update::SessionEnded` (so it does not reconnect when removed).
+    session_end: bool,
 }
 
 /// One session inside the engine.
@@ -2023,14 +2388,25 @@ impl Members {
     ) -> Option<crate::access::SessionRole> {
         let mut session = self.sessions.remove(&id)?;
         self.order.retain(|other| *other != id);
+        // A removal with a notice is on purpose: clients that understand it
+        // are told why and do not reconnect against the host's will.
         if let Some(text) = notice {
-            let _ = publish_update(&mut session.updates, Update::Notice { text });
+            let update = if session.features.session_end {
+                Update::SessionEnded {
+                    reason: end_reason(reason),
+                    text: Some(text.chars().take(protocol::MAX_END_TEXT).collect()),
+                }
+            } else {
+                Update::Notice { text }
+            };
+            let _ = publish_update(&mut session.updates, update);
         }
         if self.arbiter.forget(id) {
             capture.release_keyboard_mouse().await;
         }
         capture.destroy_pads(session.pad_block);
         tracing::info!(session = id, name = %session.role.name, role = session.role.role.label(), transport = session.member.kind, reason, "session left");
+        crate::prometheus::host::session_ended(reason);
         crate::events::emit(
             "session_left",
             serde_json::json!({"session": id, "name": session.role.name, "reason": reason}),
@@ -2038,24 +2414,46 @@ impl Members {
         // Its streams stop now; the first session's broadcast (holding the
         // shared tracks) stays with the engine.
         session.tasks.clear();
-        if let Some(mut broadcast) = session.broadcast.take() {
+        let mut finishing = None;
+        if let Some(broadcast) = session.broadcast.take() {
             if session.shared {
-                broadcast.finish();
+                finishing = Some(broadcast);
             } else {
                 self.primary = Some(broadcast);
             }
         }
         let role = session.role.clone();
-        let member = session.member;
-        tokio::spawn(async move {
-            tokio::time::sleep(CLOSE_GRACE).await;
-            member.close();
-        });
+        let Session {
+            member, updates, ..
+        } = session;
+        tokio::spawn(close_after_notice(member, updates, finishing));
         Some(role)
     }
 
     /// [`Self::detach`], then the session policy: guests leave with the
     /// last owner (unless kept).
+    /// The host is shutting down: every session is told so (clients that
+    /// read it do not reconnect against it) and closes.
+    async fn end_all(&mut self, capture: &mut Capture) {
+        let departures: Vec<_> = self
+            .sessions
+            .values()
+            .map(|session| session.member.departure())
+            .collect();
+        for id in self.order.clone() {
+            self.detach(
+                id,
+                HOST_STOPPING,
+                Some("The host is shutting down".into()),
+                capture,
+            )
+            .await;
+        }
+        // Each client closes once it has read why; that is the signal.
+        // `CLOSE_GRACE` bounds a client that never does.
+        let _ = tokio::time::timeout(CLOSE_GRACE, futures_util::future::join_all(departures)).await;
+    }
+
     async fn remove(
         &mut self,
         id: crate::guests::SessionId,
@@ -2290,13 +2688,18 @@ impl Members {
         events: &tokio::sync::mpsc::Sender<(crate::guests::SessionId, Event)>,
         departures: &Departures,
     ) -> Option<crate::guests::SessionId> {
+        // Typed where the client can act on it; a bare close (a failure
+        // here) reads as a drop and is tried again.
         let refuse = |member: Member, reason: &str| {
             tracing::warn!(session = member.id, name = %member.role.name, reason, "session refused");
             crate::events::emit(
                 "session_refused",
                 serde_json::json!({"session": member.id, "name": member.role.name, "reason": reason}),
             );
-            member.close();
+            match join_refusal(reason) {
+                Some(refusal) => member.refuse(refusal, None),
+                None => member.close(),
+            }
             None
         };
         if self.sessions.len() >= self.policy.max_sessions {
@@ -2421,6 +2824,7 @@ impl Members {
             }
         }
         tracing::info!(session = id, name = %role.name, role = role.role.label(), permissions = %role.permissions.label(), transport = self.sessions[&id].member.kind, "session joined the shared desktop");
+        crate::prometheus::host::session_started(self.sessions[&id].member.kind);
         crate::events::emit(
             "session_joined",
             serde_json::json!({
@@ -2452,17 +2856,26 @@ async fn run_session(
     options: &Options,
     hub: &crate::guests::Hub,
     capture: &mut Capture,
-    first: Member,
+    held: &mut Held,
     joins: &mut tokio::sync::mpsc::Receiver<Member>,
     commands: &mut tokio::sync::mpsc::UnboundedReceiver<crate::guests::Command>,
 ) -> Result<Option<Member>> {
     use crate::guests::Command;
+    // The engine holds every session (`engine_run` closes them, with this
+    // function's error if it fails); `first` joins `members` once its
+    // stream is set up.
+    let Held {
+        first: first_slot,
+        members,
+    } = held;
+    let first = first_slot.as_mut().context("no first session")?;
     // Revoked while it waited for the engine: never started.
-    let mut first = first;
     first.role = match first.current_role() {
         Some(role) => role,
         None => {
-            first.close();
+            if let Some(first) = first_slot.take() {
+                first.close();
+            }
             anyhow::bail!("device access revoked");
         }
     };
@@ -2471,7 +2884,9 @@ async fn run_session(
     }
     // A trusted guest let in because an owner was there: not alone.
     if first.needs_owner {
-        first.close();
+        if let Some(first) = first_slot.take() {
+            first.close();
+        }
         anyhow::bail!("trusted guest, but no owner is connected any more");
     }
     // Admitted: a Linux account sign-in unlocks the session now.
@@ -2620,13 +3035,12 @@ async fn run_session(
         deferred: Default::default(),
     };
     let (departures_sender, mut departures) = tokio::sync::mpsc::unbounded_channel();
-    let mut members = Members::new(hub.policy.clone(), capture.window_only());
     {
         let pointer_order = Arc::new(Mutex::new(PointerOrder::default()));
         // A task of its own, so input keeps arriving while the session loop
         // waits for an encoder to start or stop (see while_starting).
         let tasks = session_tasks(
-            &first,
+            first,
             Some(input),
             &sender,
             &departures_sender,
@@ -2637,7 +3051,7 @@ async fn run_session(
         members.sessions.insert(
             first_id,
             Session {
-                member: first,
+                member: first_slot.take().context("first session missing")?,
                 role: role.clone(),
                 updates,
                 metadata,
@@ -2813,6 +3227,7 @@ async fn run_session(
         // session (displays hotplugging as they wake): PipeWire then has no
         // such node and the capture never starts. Recreate it once.
         Err(error) if capture.is_portal() => {
+            crate::prometheus::host::capture_error();
             tracing::warn!(
                 error = format!("{error:#}"),
                 "capture would not start; recreating the desktop portal session"
@@ -2935,7 +3350,6 @@ async fn run_session(
                 .await;
         }
         if members.sessions.is_empty() {
-            tracing::info!("last session left");
             return Ok(None);
         }
         // Do not open or keep capturing the system mixer solely for
@@ -2961,7 +3375,7 @@ async fn run_session(
                 retire(std::mem::take(&mut monitor_streams)),
                 &mut events,
                 capture,
-                &mut members,
+                members,
             )
             .await?;
         }
@@ -2973,7 +3387,7 @@ async fn run_session(
                 // Opening a stream reserved its share before startup. When a
                 // stream or session leaves, return the freed capacity.
                 if let Err(error) =
-                    rebalance_video(&pipeline, rates.target(), &mut monitor_streams, &members)
+                    rebalance_video(&pipeline, rates.target(), &mut monitor_streams, members)
                 {
                     tracing::warn!(%error, "could not restore video bitrate after a stream change");
                 }
@@ -3014,13 +3428,13 @@ async fn run_session(
             // (X11), or in the other portal cursor mode (a new ScreenCast
             // session, so every stream stops first).
             capture.release_all().await;
-            while_starting(retire(pipeline), &mut events, capture, &mut members).await?;
+            while_starting(retire(pipeline), &mut events, capture, members).await?;
             let active: Vec<_> = monitor_streams.keys().copied().collect();
             while_starting(
                 retire(std::mem::take(&mut monitor_streams)),
                 &mut events,
                 capture,
-                &mut members,
+                members,
             )
             .await?;
             if let Some(local) = local {
@@ -3102,7 +3516,7 @@ async fn run_session(
                 ),
                 &mut events,
                 capture,
-                &mut members,
+                members,
             )
             .await?;
             if long_gop {
@@ -3115,7 +3529,7 @@ async fn run_session(
                     index,
                     &monitor_tracks[index],
                     &mut events,
-                    &mut members,
+                    members,
                 )
                 .await
                 {
@@ -3178,7 +3592,7 @@ async fn run_session(
             }
             capture.release_all().await;
             // Stop the dead PipeWire stream before opening the new session.
-            while_starting(retire(pipeline), &mut events, capture, &mut members).await?;
+            while_starting(retire(pipeline), &mut events, capture, members).await?;
             let stopped = std::mem::take(&mut monitor_streams);
             for &index in stopped.keys() {
                 members.to(
@@ -3190,7 +3604,7 @@ async fn run_session(
                     },
                 )?;
             }
-            while_starting(retire(stopped), &mut events, capture, &mut members).await?;
+            while_starting(retire(stopped), &mut events, capture, members).await?;
             // Waking displays hotplug for a few seconds; until they are back the
             // compositor has nothing to share, so keep retrying. Input heartbeats
             // are buffered meanwhile and QUIC keep-alives run on other threads.
@@ -3234,7 +3648,7 @@ async fn run_session(
                 ),
                 &mut events,
                 capture,
-                &mut members,
+                members,
             )
             .await?;
             session_video(&pipeline, options.fps, long_gop);
@@ -3358,7 +3772,11 @@ async fn run_session(
                     members.publish(hub);
                 }
                 Some(Command::Approvals) => members.sync_approvals(hub),
-                Some(Command::Shutdown) | None => return Ok(None),
+                Some(Command::Shutdown) => {
+                    members.end_all(capture).await;
+                    return Ok(None);
+                }
+                None => return Ok(None),
             },
             shape = async {
                 match cursor_watcher.as_mut() {
@@ -3422,13 +3840,13 @@ async fn run_session(
                     // Follow the client's display: stop its stream, resize, restart it.
                     let running = monitor_streams.remove(&index);
                     let was_running = running.is_some();
-                    if let Some(stream) = running { while_starting(retire(stream), &mut events, capture, &mut members).await?; }
+                    if let Some(stream) = running { while_starting(retire(stream), &mut events, capture, members).await?; }
                     if let Err(error) = capture.resize_virtual(index, size).await {
                         tracing::warn!(error = format!("{error:#}"), "virtual monitor resize failed");
                     }
                     members.desktop(&desktop(options, capture, video_start_group)?)?;
                     if was_running {
-                        match monitor_encoder(options, capture, index, &monitor_tracks[index], &mut events, &mut members).await {
+                        match monitor_encoder(options, capture, index, &monitor_tracks[index], &mut events, members).await {
                             Ok(stream) => {
                                 members.to(monitor_viewer, Update::MonitorStream { index, desktop: stream.desktop.clone() })?;
                                 if long_gop { stream.pipeline.set_key_interval(options.fps.saturating_mul(LONG_KEY_INTERVAL_SECONDS)); }
@@ -3566,9 +3984,9 @@ async fn run_session(
                 }).collect();
                 for index in resized {
                     if let Some(old) = monitor_streams.remove(&index) {
-                        while_starting(retire(old), &mut events, capture, &mut members).await?;
+                        while_starting(retire(old), &mut events, capture, members).await?;
                     }
-                    match monitor_encoder(options, capture, index, &monitor_tracks[index], &mut events, &mut members).await {
+                    match monitor_encoder(options, capture, index, &monitor_tracks[index], &mut events, members).await {
                         Ok(stream) => {
                             members.to(monitor_viewer, Update::MonitorStream { index, desktop: stream.desktop.clone() })?;
                             if long_gop { stream.pipeline.set_key_interval(options.fps.saturating_mul(LONG_KEY_INTERVAL_SECONDS)); }
@@ -3580,7 +3998,7 @@ async fn run_session(
                 let failed: Vec<_> = monitor_streams.iter().filter_map(|(&index, stream)| stream.pipeline.error().err().map(|error| (index, error))).collect();
                 for (index, error) in failed {
                     if let Some(stream) = monitor_streams.remove(&index) {
-                        while_starting(retire(stream), &mut events, capture, &mut members).await?;
+                        while_starting(retire(stream), &mut events, capture, members).await?;
                     }
                     members.to(monitor_viewer, Update::MonitorStreamStopped { index, reason: format!("Monitor stream stopped: {error}"), requested: false })?;
                 }
@@ -3647,11 +4065,11 @@ async fn run_session(
                         options.stepped_down = (rates.ladder.level() > 0).then_some(protocol::SteppedDown { width: top.width, fps: top.fps, kbps });
                         (options.width, options.fps) = if rates.ladder.level() == 0 { rates.negotiated } else { (step.width, step.fps) };
                         tracing::info!(width = step.width, fps = step.fps, kbps, level = rates.ladder.level(), "stepped video for available bitrate");
-                        while_starting(retire(pipeline), &mut events, capture, &mut members).await?;
+                        while_starting(retire(pipeline), &mut events, capture, members).await?;
                         video_start_group = video_barrier(&video)?;
                         let info = desktop(options, capture, video_start_group)?;
                         capture.refresh_monitor().await?;
-                        pipeline = while_starting(start_encoder(options, capture.pipeline_source_for_range(options.dynamic_range)?, (info.width, info.height), options.fps, kbps, &video), &mut events, capture, &mut members).await?;
+                        pipeline = while_starting(start_encoder(options, capture.pipeline_source_for_range(options.dynamic_range)?, (info.width, info.height), options.fps, kbps, &video), &mut events, capture, members).await?;
                         session_video(&pipeline, options.fps, long_gop);
                         encoder_metrics = pipeline.encoder_metrics()?;
                         rates.encoded_size = (info.width, info.height);
@@ -3690,7 +4108,7 @@ async fn run_session(
                     Event::MonitorStream { index, enabled } => {
                         monitor_viewer = from;
                         if !enabled {
-                            if let Some(stream) = monitor_streams.remove(&index) { while_starting(retire(stream), &mut events, capture, &mut members).await?; }
+                            if let Some(stream) = monitor_streams.remove(&index) { while_starting(retire(stream), &mut events, capture, members).await?; }
                             capture.release_all().await;
                             members.to(from, Update::MonitorStreamStopped { index, reason: "Monitor stream disabled".into(), requested: true })?;
                             continue;
@@ -3711,7 +4129,7 @@ async fn run_session(
                             continue;
                         }
                         members.video_streams = next_count;
-                        match monitor_encoder(options, capture, index, &monitor_tracks[index], &mut events, &mut members).await {
+                        match monitor_encoder(options, capture, index, &monitor_tracks[index], &mut events, members).await {
                             Ok(stream) => {
                                 members.to(from, Update::MonitorStream { index, desktop: stream.desktop.clone() })?;
                                 if long_gop { stream.pipeline.set_key_interval(options.fps.saturating_mul(LONG_KEY_INTERVAL_SECONDS)); }
@@ -3724,7 +4142,7 @@ async fn run_session(
                         if monitor_streams.contains_key(&index)
                             && let Err(error) = capture.monitor_motion(index, x, y).await {
                             if let Some(stream) = monitor_streams.remove(&index) {
-                                while_starting(retire(stream), &mut events, capture, &mut members).await?;
+                                while_starting(retire(stream), &mut events, capture, members).await?;
                             }
                             members.to(monitor_viewer, Update::MonitorStreamStopped { index, reason: format!("Monitor input unavailable: {error}"), requested: false })?;
                         }
@@ -3738,7 +4156,7 @@ async fn run_session(
                             tracing::warn!(%error, index, "auxiliary encoder could not adapt its bitrate");
                         }
                     }
-                    Event::ClientFeatures { keyframe_requests , pointer_datagrams, local_cursor, rumble: plays_rumble, cursor_positions: wants_positions, frame_timing, privacy: wants_privacy, virtual_monitor: wants_virtual, gamepad_lights, guests, microphone: wants_microphone, video_formats } => {
+                    Event::ClientFeatures { keyframe_requests , pointer_datagrams, local_cursor, rumble: plays_rumble, cursor_positions: wants_positions, frame_timing, privacy: wants_privacy, virtual_monitor: wants_virtual, gamepad_lights, guests, microphone: wants_microphone, video_formats, session_end } => {
                         let is_leader = members.is_leader(from);
                         let first_declaration = members.sessions.get(&from).is_some_and(|s| !s.features.declared);
                         if let Some(session) = members.sessions.get_mut(&from) {
@@ -3748,6 +4166,7 @@ async fn run_session(
                                 rumble: session.features.rumble || plays_rumble,
                                 lights: session.features.lights || gamepad_lights,
                                 frame_timing: session.features.frame_timing || frame_timing,
+                                session_end: session.features.session_end || session_end,
                             };
                         }
                         if guests && first_declaration {
@@ -3979,17 +4398,17 @@ async fn run_session(
                             members.desktop(&info)?;
                             continue;
                         }
-                        while_starting(retire(pipeline), &mut events, capture, &mut members).await?;
+                        while_starting(retire(pipeline), &mut events, capture, members).await?;
                         video_start_group = video_barrier(&video)?;
                         info.video_start_group = video_start_group;
                         capture.refresh_monitor().await?;
-                        pipeline = while_starting(start_encoder(options, capture.pipeline_source_for_range(options.dynamic_range)?, (info.width, info.height), fps, members.limit(bitrate), &video), &mut events, capture, &mut members).await?;
+                        pipeline = while_starting(start_encoder(options, capture.pipeline_source_for_range(options.dynamic_range)?, (info.width, info.height), fps, members.limit(bitrate), &video), &mut events, capture, members).await?;
                         session_video(&pipeline, fps, long_gop);
                         *options = requested;
                         let active: Vec<_> = monitor_streams.keys().copied().collect();
-                        while_starting(retire(std::mem::take(&mut monitor_streams)), &mut events, capture, &mut members).await?;
+                        while_starting(retire(std::mem::take(&mut monitor_streams)), &mut events, capture, members).await?;
                         for index in active {
-                            match monitor_encoder(options, capture, index, &monitor_tracks[index], &mut events, &mut members).await {
+                            match monitor_encoder(options, capture, index, &monitor_tracks[index], &mut events, members).await {
                                 Ok(stream) => {
                                     members.to(monitor_viewer, Update::MonitorStream { index, desktop: stream.desktop.clone() })?;
                                     if long_gop { stream.pipeline.set_key_interval(options.fps.saturating_mul(LONG_KEY_INTERVAL_SECONDS)); }
@@ -4021,16 +4440,16 @@ async fn run_session(
                         let previous = options.encoder_preset;
                         options.encoder_preset = encoder_preset;
                         tracing::info!(from = previous.label(), to = encoder_preset.label(), "client changed the encoder preset");
-                        while_starting(retire(pipeline), &mut events, capture, &mut members).await?;
+                        while_starting(retire(pipeline), &mut events, capture, members).await?;
                         video_start_group = video_barrier(&video)?;
                         let info = desktop(options, capture, video_start_group)?;
                         capture.refresh_monitor().await?;
-                        pipeline = while_starting(start_encoder(options, capture.pipeline_source_for_range(options.dynamic_range)?, (info.width, info.height), options.fps, kbps, &video), &mut events, capture, &mut members).await?;
+                        pipeline = while_starting(start_encoder(options, capture.pipeline_source_for_range(options.dynamic_range)?, (info.width, info.height), options.fps, kbps, &video), &mut events, capture, members).await?;
                         session_video(&pipeline, options.fps, long_gop);
                         let active: Vec<_> = monitor_streams.keys().copied().collect();
-                        while_starting(retire(std::mem::take(&mut monitor_streams)), &mut events, capture, &mut members).await?;
+                        while_starting(retire(std::mem::take(&mut monitor_streams)), &mut events, capture, members).await?;
                         for index in active {
-                            match monitor_encoder(options, capture, index, &monitor_tracks[index], &mut events, &mut members).await {
+                            match monitor_encoder(options, capture, index, &monitor_tracks[index], &mut events, members).await {
                                 Ok(stream) => {
                                     members.to(monitor_viewer, Update::MonitorStream { index, desktop: stream.desktop.clone() })?;
                                     if long_gop { stream.pipeline.set_key_interval(options.fps.saturating_mul(LONG_KEY_INTERVAL_SECONDS)); }
@@ -4053,7 +4472,7 @@ async fn run_session(
                         last_switch = Instant::now();
                         capture.release_all().await;
                         // Stop the old source before opening another PipeWire node.
-                        while_starting(retire(pipeline), &mut events, capture, &mut members).await?;
+                        while_starting(retire(pipeline), &mut events, capture, members).await?;
                         video_start_group = video_barrier(&video)?;
                         capture.select_monitor(index).await?;
                         rates.restore(options);
@@ -4063,7 +4482,7 @@ async fn run_session(
                             (options.width, options.fps, options.bitrate) = (choice.width, choice.fps, choice.bitrate);
                         }
                         let info = desktop(options, capture, video_start_group)?;
-                        pipeline = while_starting(start_encoder(options, capture.pipeline_source_for_range(options.dynamic_range)?, (info.width, info.height), options.fps, members.limit(options.bitrate), &video), &mut events, capture, &mut members).await?;
+                        pipeline = while_starting(start_encoder(options, capture.pipeline_source_for_range(options.dynamic_range)?, (info.width, info.height), options.fps, members.limit(options.bitrate), &video), &mut events, capture, members).await?;
                         session_video(&pipeline, options.fps, long_gop);
                         rates = Rates::new(options, &info);
                         encoder_metrics = pipeline.encoder_metrics()?;
@@ -4072,6 +4491,7 @@ async fn run_session(
                         members.desktop(&info)?;
                     }
                     Event::Feedback { queue_ms, dropped_groups } => {
+                        crate::prometheus::host::groups_dropped(dropped_groups);
                         let changed = if members.is_leader(from) {
                             adaptive && last_feedback.elapsed() >= Duration::from_millis(900) && {
                                 last_feedback = Instant::now();
@@ -4457,6 +4877,9 @@ fn desktop_for_monitor(
         virtual_monitor: capture.virtual_monitors_available(),
         privacy_mode: options.privacy_available,
         privacy_active: capture.privacy(),
+        // Sends SessionEnded to clients that declare it; they send
+        // ClientFeatures to this host anyway (`keyframe_requests`).
+        session_end: true,
         microphone: false,
         audio_options: true,
         audio_surround: true,
@@ -5134,6 +5557,170 @@ async fn ordered_group(
 mod tests {
     use super::*;
 
+    /// A connected direct member (with its client endpoint and session),
+    /// as `serve` admits one.
+    async fn connected_member(
+        id: crate::guests::SessionId,
+    ) -> (
+        Member,
+        moq_native::Server,
+        moq_native::Client,
+        moq_net::Session,
+    ) {
+        let (server, request, client) = crate::session_close::loopback().await.unwrap();
+        let mut member = Member::direct(
+            id,
+            crate::p2p::Incoming::Listener(request),
+            None,
+            crate::access::SessionRole::owner("Trusted device", None),
+            "direct",
+            [0; 32],
+        );
+        member.connect().await.unwrap();
+        let (endpoint, session) = client.await.unwrap().unwrap();
+        (member, server, endpoint, session)
+    }
+
+    /// A removed session's `updates` track outlives the notice: the client
+    /// reads `SessionEnded`, leaves, and only then does the track go (its
+    /// departure is the signal; the bound here is never reached).
+    #[tokio::test]
+    async fn a_removed_sessions_notice_is_read_before_its_track_goes() -> Result<()> {
+        let origin = moq_net::Origin::random().produce();
+        let mut broadcast = origin.create_broadcast("desktop", moq_net::broadcast::Route::new())?;
+        let mut updates = broadcast.create_track(
+            "updates",
+            moq_net::track::Info::default().with_ordered(true),
+        )?;
+        broadcast.set_route(moq_net::broadcast::Route::announced())?;
+        let mut track = origin
+            .consume()
+            .announced_broadcast("desktop")
+            .await
+            .context("not announced")?
+            .track("updates")?
+            .subscribe(None)
+            .await?;
+        publish_update(
+            &mut updates,
+            Update::SessionEnded {
+                reason: protocol::EndReason::ByHost,
+                text: Some("Disconnected by the host".into()),
+            },
+        )?;
+        let (left, departure) = tokio::sync::oneshot::channel::<String>();
+        let client = tokio::spawn(async move {
+            let mut pending = Default::default();
+            let mut group = protocol::ordered_group(&mut track, &mut pending, 0).await?;
+            let frame = protocol::read_frame(&mut group, protocol::MAX_CONTROL)
+                .await?
+                .context("empty update")?;
+            let update: Update = serde_json::from_slice(&frame)?;
+            let _ = left.send("left".into());
+            anyhow::Ok(update)
+        });
+        let kept = keep_until_left(
+            async move { departure.await.unwrap_or_default() },
+            Duration::from_secs(24 * 3600),
+            (updates, broadcast),
+        )
+        .await;
+        drop(kept);
+        assert!(matches!(
+            client.await??,
+            Update::SessionEnded {
+                reason: protocol::EndReason::ByHost,
+                ..
+            }
+        ));
+        Ok(())
+    }
+
+    /// The CI failure: the engine failed while it held a session that had
+    /// just connected (its client saw "desktop" announced), and dropping it
+    /// told the client only "dropped (code 0)". The engine now borrows its
+    /// sessions from `engine_run`, which ends each one with the error; a
+    /// connection queued for the engine is not the engine's and stays open
+    /// for the next one.
+    #[tokio::test]
+    async fn a_failing_engine_ends_its_sessions_with_the_error() {
+        let (first, _server, _client, _session) = connected_member(1).await;
+        let (queued, _server2, _client2, _session2) = connected_member(2).await;
+        let (joins, mut receiver) = tokio::sync::mpsc::channel(1);
+        joins.send(queued).await.ok().unwrap();
+        let mut held = Held {
+            first: Some(first),
+            members: Members::new(crate::guests::Policy::default(), false),
+        };
+        let error = anyhow::anyhow!("capture unavailable").context("encoder start failed");
+        held.end(format!("host session failed: {error:#}"));
+        assert!(held.first.is_none());
+        assert_eq!(
+            crate::session_close::take_closed(),
+            ["host session failed: encoder start failed: capture unavailable"]
+        );
+        let queued = receiver.try_recv().unwrap();
+        assert_eq!(queued.id, 2);
+        assert!(crate::session_close::take_closed().is_empty());
+    }
+
+    /// No path drops a connected member silently: one let go without a
+    /// deliberate close still tells its client the host ended it.
+    #[tokio::test]
+    async fn a_member_dropped_anywhere_is_closed_with_a_reason() {
+        let (member, _server, _client, _session) = connected_member(1).await;
+        drop(member);
+        assert_eq!(
+            crate::session_close::take_closed(),
+            ["the host ended this session"]
+        );
+    }
+
+    #[test]
+    fn each_removal_with_a_notice_has_its_typed_reason() {
+        use protocol::EndReason;
+        for (reason, typed) in [
+            ("disconnected by the host", EndReason::ByHost),
+            ("idle", EndReason::Idle),
+            ("the last owner left", EndReason::OwnerLeft),
+            ("device access revoked", EndReason::Revoked),
+            (HOST_STOPPING, EndReason::HostStopping),
+            (
+                "client cannot decode the shared stream",
+                EndReason::Unsupported,
+            ),
+        ] {
+            assert_eq!(end_reason(reason), typed, "{reason}");
+        }
+    }
+
+    #[test]
+    fn join_refusals_are_typed_and_failures_are_not() {
+        use protocol::Refusal;
+        for (reason, refusal) in [
+            ("the host's session limit is reached", Some(Refusal::Full)),
+            ("no gamepad slots left", Some(Refusal::Full)),
+            ("device access revoked", Some(Refusal::AuthRejected)),
+            (
+                "trusted guest, but no owner is connected any more",
+                Some(Refusal::NotApproved),
+            ),
+            ("invalid connection request", Some(Refusal::Unsupported)),
+            (
+                "SSH agent forwarding is only for the first session",
+                Some(Refusal::Unsupported),
+            ),
+            (
+                "the shared stream's dynamic range differs",
+                Some(Refusal::Unsupported),
+            ),
+            // A failure here: the client tries again.
+            ("publishing failed", None),
+        ] {
+            assert_eq!(join_refusal(reason), refusal, "{reason}");
+        }
+    }
+
     #[test]
     fn cap_accounts_for_each_screen_and_viewer() -> Result<()> {
         assert_eq!(video_share(None, 4, 5)?, None);
@@ -5235,22 +5822,25 @@ mod tests {
     async fn desktop_is_announced_only_after_its_tracks_exist() -> Result<()> {
         let origin = moq_net::Origin::random().produce();
         let watcher = origin.consume();
+        // The client asks for the announcement before the host creates
+        // anything, and subscribes to every track the moment it arrives.
+        let (waiting, client_waits) = tokio::sync::oneshot::channel();
         let client = tokio::spawn(async move {
-            let remote = watcher
-                .announced_broadcast("desktop")
-                .await
-                .context("no announcement")?;
-            remote.track("desktop")?.subscribe(None).await?;
+            let announced = watcher.announced_broadcast("desktop");
+            let _ = waiting.send(());
+            let remote = announced.await.context("no announcement")?;
+            for track in ["h264", "desktop"] {
+                remote.track(track)?.subscribe(None).await?;
+            }
             Ok::<_, anyhow::Error>(())
         });
+        client_waits.await?;
         let (_broadcast, _tracks) = desktop_broadcast(&origin, |broadcast| {
             let video = broadcast.create_track("h264", None)?;
-            // A slow host: the client has long been waiting by now.
-            std::thread::sleep(Duration::from_millis(200));
             let metadata = broadcast.create_track("desktop", None)?;
             Ok((video, metadata))
         })?;
-        tokio::time::timeout(Duration::from_secs(5), client).await???;
+        client.await??;
         Ok(())
     }
     fn pointer(motion: u64, after_input: u64) -> protocol::PointerInput {

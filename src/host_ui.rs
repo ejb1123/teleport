@@ -33,6 +33,9 @@ pub(crate) mod control {
 
 pub(crate) enum Action {
     Admin(Request),
+    /// "start", "stop", or "restart" (after a failed start: the same
+    /// start again, which the desktop's own user may do without a
+    /// password through the system service).
     Service(&'static str),
     ImportKey {
         path: String,
@@ -55,9 +58,11 @@ pub(crate) enum Chosen {
 pub(crate) const SUPPORT_LIFETIME: Duration = Duration::from_secs(300);
 
 /// The settings window itself may be in the stream. Hide links and codes
-/// before approving a guest, and fail closed when status is unavailable.
-pub(crate) fn private_screen(status: Option<&Response>, age: Duration) -> bool {
-    age < Duration::from_secs(2)
+/// before approving a guest, and fail closed when status is unavailable or
+/// not `current` (the host reported a change not yet shown, or its change
+/// stream is not connected).
+pub(crate) fn private_screen(status: Option<&Response>, current: bool) -> bool {
+    current
         && status.is_some_and(|s| {
             s.approvals.is_empty()
                 && !s
@@ -187,10 +192,12 @@ pub(crate) struct Reply {
 }
 
 /// Run one host request (or a status refresh) off the UI thread.
+/// `wake` runs once the reply is there.
 pub(crate) fn spawn(
     directory: PathBuf,
     action: Option<Action>,
     check_service: bool,
+    wake: impl FnOnce() + Send + 'static,
 ) -> mpsc::Receiver<Reply> {
     let background = action.is_none();
     let action = action.unwrap_or(Action::Admin(Request::Status));
@@ -201,6 +208,7 @@ pub(crate) fn spawn(
             None => direct(&directory, action, check_service, background),
         };
         let _ = sender.send(reply);
+        wake();
     });
     receiver
 }
@@ -288,10 +296,23 @@ fn through_daemon(daemon: &std::path::Path, action: Action, background: bool) ->
                     &fingerprint,
                 )?,
             }),
+            Action::Service("restart") => Call::Restart,
             Action::Service(verb) => Call::SetAccepting(verb == "start"),
             Action::Setting { key, value } => Call::SetConfig { key, value },
         };
-        let reply = send(&first);
+        let reply = match send(&first) {
+            // A service from before Restart closes the connection
+            // unanswered: a plain start then (with the password).
+            Err(error)
+                if matches!(first, Call::Restart)
+                    && error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::UnexpectedEof) =>
+            {
+                send(&Call::SetAccepting(true))
+            }
+            reply => reply,
+        };
         if let Call::Host(request) = &mut first {
             request.clear_password();
         }
@@ -445,11 +466,11 @@ mod tests {
     #[test]
     fn secrets_require_fresh_status_without_waiting_or_connected_guests() {
         let mut status = Response::default();
-        assert!(!private_screen(None, Duration::ZERO));
-        assert!(!private_screen(Some(&status), Duration::from_secs(2)));
-        assert!(private_screen(Some(&status), Duration::ZERO));
+        assert!(!private_screen(None, true));
+        assert!(!private_screen(Some(&status), false));
+        assert!(private_screen(Some(&status), true));
         status.approvals.push(waiting(42));
-        assert!(!private_screen(Some(&status), Duration::ZERO));
+        assert!(!private_screen(Some(&status), true));
         status.approvals.clear();
         status.sessions.push(SessionSummary {
             support: None,
@@ -463,6 +484,6 @@ mod tests {
             connected_s: 0,
             idle_s: 0,
         });
-        assert!(!private_screen(Some(&status), Duration::ZERO));
+        assert!(!private_screen(Some(&status), true));
     }
 }

@@ -60,7 +60,7 @@ gstreamer-video = { version = "0.24", features = ["v1_24"] }
 ashpd = { version = "0.11", default-features = false, features = ["tokio"] }
 # polkit (teleport daemon); the version ashpd already uses.
 zbus = { version = "5", default-features = false, features = ["tokio"] }
-x11rb = { version = "0.13", features = ["xtest", "randr", "xfixes"] }
+x11rb = { version = "0.13", features = ["xtest", "randr", "xfixes", "damage"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.3"
@@ -74,8 +74,11 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std"
 # moq-net 0.2.20 plus three patches for relays without namespace discovery
 # (Cloudflare's), branch teleport/moq-net-0.2.20 of the fork; see
 # docs/relay.md, "Provider relays (Cloudflare)". moq-native uses it too.
+# On top of those, branch teleport/handler-before-announce: a session's
+# announced broadcast has its track handler before it is announced (a
+# client or host that subscribed right away got "not found" or "dropped").
 [patch.crates-io]
-moq-net = { git = "https://github.com/ejb1123/moq", rev = "a9f1502854b60c2ee3b8cdf62a80cab1e4eceec8" }
+moq-net = { git = "https://github.com/ejb1123/moq", rev = "f463436912cea3c363bd152bc806692ac89f3ec0" }
 
 # The fork's workspace would bring its own kio; keep the crates.io one that
 # everything else shares.

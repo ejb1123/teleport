@@ -28,14 +28,40 @@ ip link add lan0 type dummy
 ip addr add 10.9.0.1/24 dev lan0
 ip link set lan0 up
 ip route add default dev lan0
-"$TELEPORT" wake-listen --port 9 --count {packets} --timeout 30 >"$DIR/listen.log" 2>&1 &
+pids=""
+cleanup() {{ for pid in $pids; do kill $pid 2>/dev/null || true; done; wait 2>/dev/null || true; }}
+trap cleanup EXIT
+# A process's output, written to the fifo $1: copied to the log $2, and for
+# each glob pattern in turn ($3...) the first whole line matching it (or
+# EOF if the process ended first) is sent through the fifo $1.lines, which
+# the script holds open read-write so that sending never blocks.
+# `next FD WHAT LOG` reads the next such line into $LINE (blocking),
+# failing with WHAT on EOF.
+follow() {{
+    out=$1; log=$2; shift 2
+    {{
+        for pattern in "$@"; do
+            found=EOF
+            while IFS= read -r line; do
+                printf '%s\n' "$line" >>"$log"
+                case $line in $pattern) found=$line; break;; esac
+            done
+            printf '%s\n' "$found" >"$out.lines"
+        done
+        cat >>"$log"
+    }} <"$out" &
+}}
+next() {{
+    IFS= read -r LINE <&"$1"
+    [ "$LINE" != EOF ] || {{ echo "$2" >&2; cat "$3" >&2; exit 90; }}
+}}
+mkfifo "$DIR/listen.out" "$DIR/listen.out.lines"
+exec 5<>"$DIR/listen.out.lines"
+"$TELEPORT" wake-listen --port 9 --count {packets} --timeout 30 >"$DIR/listen.out" 2>&1 &
 listener=$!
-trap 'kill $listener 2>/dev/null || true' EXIT
-tries=0
-until grep -q LISTENING "$DIR/listen.log" 2>/dev/null; do
-    tries=$((tries + 1)); [ $tries -lt 200 ] || {{ echo "listener not ready" >&2; exit 90; }}
-    sleep 0.05
-done
+pids="$pids $listener"
+follow "$DIR/listen.out" "$DIR/listen.log" "*LISTENING*"
+next 5 "listener not ready" "$DIR/listen.log"
 {body}
 wait $listener
 "#
@@ -88,28 +114,27 @@ fn magic_packets_reach_the_lan_from_the_client() {
 }
 
 /// A relay, and a host on lan0 acting as wake relay that suspends on
-/// request (a fake suspend command), all inside the namespace.
+/// request, all inside the namespace (its own: fixed ports are safe). The
+/// fake suspend command prints `SUSPEND-COMMAND-RAN` to the host's output;
+/// set `$runs` to that pattern once for each suspend the body waits for
+/// (`next 7 ...`).
 const HOST: &str = r#"
-"$TELEPORT" relay --listen 127.0.0.1:4444 --key relay-key >"$DIR/relay.log" 2>&1 &
-relay=$!
-tries=0
-until grep -q "RELAY FINGERPRINT" "$DIR/relay.log" 2>/dev/null; do
-    tries=$((tries + 1)); [ $tries -lt 200 ] || { echo "relay not ready" >&2; exit 91; }
-    sleep 0.05
-done
-pin=$(sed -n 's/^RELAY FINGERPRINT //p' "$DIR/relay.log")
+mkfifo "$DIR/relay.out" "$DIR/relay.out.lines" "$DIR/host.out" "$DIR/host.out.lines"
+exec 6<>"$DIR/relay.out.lines" 7<>"$DIR/host.out.lines"
+"$TELEPORT" relay --listen 127.0.0.1:4444 --key relay-key >"$DIR/relay.out" 2>&1 &
+pids="$pids $!"
+follow "$DIR/relay.out" "$DIR/relay.log" "RELAY FINGERPRINT *"
+next 6 "relay not ready" "$DIR/relay.log"
+pin=${LINE#RELAY FINGERPRINT }
 "$TELEPORT" host --source test --encoder software --listen 127.0.0.1:4443 --width 640 \
     --export-legacy-pairing --identity-dir "$DIR/id" --p2p-listen 127.0.0.1:0 \
     --relay moqt://127.0.0.1:4444 --relay-fingerprint "$pin" --relay-key relay-key \
-    --wake-relay --allow-suspend --suspend-command "touch $DIR/suspended" \
-    >"$DIR/host.log" 2>&1 &
-host=$!
-trap 'kill $listener $host $relay 2>/dev/null || true' EXIT
-tries=0
-until grep -q "connected to relay" "$DIR/host.log" 2>/dev/null; do
-    tries=$((tries + 1)); [ $tries -lt 400 ] || { echo "host not ready" >&2; exit 92; }
-    sleep 0.05
-done
+    --wake-relay --allow-suspend --suspend-command "echo SUSPEND-COMMAND-RAN" \
+    >"$DIR/host.out" 2>&1 &
+pids="$pids $!"
+# Whole lines: the host's own log line names the command too.
+follow "$DIR/host.out" "$DIR/host.log" "*connected to relay*" $runs
+next 7 "host not ready" "$DIR/host.log"
 relay_args="--relay moqt://127.0.0.1:4444 --relay-fingerprint $pin --relay-key relay-key"
 "#;
 
@@ -117,19 +142,19 @@ relay_args="--relay moqt://127.0.0.1:4444 --relay-fingerprint $pin --relay-key r
 #[ignore = "requires unprivileged user/network/mount namespaces, iproute2 and GStreamer plugins"]
 fn wake_relay_and_suspend_through_the_end_to_end_relay() {
     let body = format!(
-        r#"{HOST}
+        r#"runs="SUSPEND-COMMAND-RAN SUSPEND-COMMAND-RAN"
+{HOST}
 # Through the relay only: the direct address is unreachable.
 "$TELEPORT" wake --mac {MAC} --no-local --via 127.0.0.1:9 \
     --via-pairing-file "$DIR/id/pairing.json" $relay_args --route relay
 echo WAKE-RELAYED
 # Owner suspend, through the relay and directly.
 "$TELEPORT" suspend 127.0.0.1:9 --pairing-file "$DIR/id/pairing.json" $relay_args --route relay
-sleep 3
-[ -e "$DIR/suspended" ] && echo SUSPENDED-RELAYED
-rm -f "$DIR/suspended"
+next 7 "the host did not suspend" "$DIR/host.log"
+echo SUSPENDED-RELAYED
 "$TELEPORT" suspend 127.0.0.1:4443 --pairing-file "$DIR/id/pairing.json"
-sleep 3
-[ -e "$DIR/suspended" ] && echo SUSPENDED-DIRECT
+next 7 "the host did not suspend" "$DIR/host.log"
+echo SUSPENDED-DIRECT
 # A credential the host does not know gets nothing.
 sed 's/"token": *"[0-9a-f]*"/"token":"{token}"/' "$DIR/id/pairing.json" >"$DIR/stranger.json"
 chmod 600 "$DIR/stranger.json"
@@ -178,16 +203,14 @@ fi
 fn hosts_refuse_power_requests_they_were_not_given() {
     let body = format!(
         r#"
+mkfifo "$DIR/host.out" "$DIR/host.out.lines"
+exec 7<>"$DIR/host.out.lines"
 "$TELEPORT" host --source test --encoder software --listen 127.0.0.1:4443 --width 640 \
-    --export-legacy-pairing --identity-dir "$DIR/id" >"$DIR/host.log" 2>&1 &
-host=$!
-trap 'kill $listener $host 2>/dev/null || true' EXIT
-tries=0
-until [ -s "$DIR/id/pairing.json" ]; do
-    tries=$((tries + 1)); [ $tries -lt 400 ] || {{ echo "host not ready" >&2; exit 92; }}
-    sleep 0.05
-done
-sleep 0.5
+    --export-legacy-pairing --identity-dir "$DIR/id" >"$DIR/host.out" 2>&1 &
+pids="$pids $!"
+# Printed once it accepts connections (its pairing file written).
+follow "$DIR/host.out" "$DIR/host.log" "HOST ADDRESS *"
+next 7 "host not ready" "$DIR/host.log"
 "$TELEPORT" suspend 127.0.0.1:4443 --pairing-file "$DIR/id/pairing.json" && echo SUSPEND-ACCEPTED
 "$TELEPORT" wake --mac {MAC} --no-local --via 127.0.0.1:4443 \
     --via-pairing-file "$DIR/id/pairing.json" && echo WAKE-ACCEPTED
@@ -218,7 +241,8 @@ sleep 0.5
 #[ignore = "requires unprivileged user/network/mount namespaces, iproute2 and GStreamer plugins"]
 fn guests_are_refused_owner_power_requests() {
     let body = format!(
-        r#"{HOST}
+        r#"runs=SUSPEND-COMMAND-RAN
+{HOST}
 "$TELEPORT" host-admin --identity-dir "$DIR/id" create-invite --name Mallory --uses 1 \
     --minutes 10 --permissions view,gamepad,keyboard-mouse,clipboard,microphone >"$DIR/invite.json"
 link=$(sed -n 's/.*"invite": *"\([^"]*\)".*/\1/p' "$DIR/invite.json")
@@ -234,14 +258,12 @@ guest=$(grep -o '"pairing_file": *"[^"]*"' "$DIR/guest/teleport/profiles.json" |
     && echo GUEST-WAKE-ACCEPTED
 "$TELEPORT" wake --mac {MAC} --no-local --via 127.0.0.1:9 --via-pairing-file "$guest" \
     $relay_args --route relay 2>&1 && echo GUEST-WAKE-RELAYED-ACCEPTED
-sleep 3
-[ -e "$DIR/suspended" ] && echo SUSPENDED-FOR-GUEST
 # The owner still may: through the relay (the listener's two packets).
 "$TELEPORT" wake --mac {MAC} --no-local --via 127.0.0.1:9 \
     --via-pairing-file "$DIR/id/pairing.json" $relay_args --route relay && echo OWNER-WAKE
 "$TELEPORT" suspend 127.0.0.1:4443 --pairing-file "$DIR/id/pairing.json"
-sleep 3
-[ -e "$DIR/suspended" ] && echo SUSPENDED-FOR-OWNER
+next 7 "the host did not suspend" "$DIR/host.log"
+echo SUSPENDED-FOR-OWNER
 "#
     );
     let (output, listened, temp) = in_namespace(&body, 2);
@@ -253,7 +275,6 @@ sleep 3
         "GUEST-SUSPEND-RELAYED-ACCEPTED",
         "GUEST-WAKE-ACCEPTED",
         "GUEST-WAKE-RELAYED-ACCEPTED",
-        "SUSPENDED-FOR-GUEST",
     ] {
         assert!(!stdout.contains(refused), "{refused}\n{detail}");
     }
@@ -277,5 +298,20 @@ sleep 3
     );
     let host = std::fs::read_to_string(temp.path().join("host.log")).unwrap_or_default();
     assert_eq!(host.matches("owner=false").count(), 4, "{detail}");
+    // A suspend the guests' requests had scheduled would have run (2 s
+    // after them) before the owner's, which the script waited for: the
+    // command ran once, for the owner.
+    assert_eq!(
+        host.lines()
+            .filter(|line| *line == "SUSPEND-COMMAND-RAN")
+            .count(),
+        1,
+        "{detail}"
+    );
+    assert_eq!(
+        host.matches("suspending at the owner's request").count(),
+        1,
+        "{detail}"
+    );
     assert_eq!(host.matches("as wake relay").count(), 1, "{detail}");
 }

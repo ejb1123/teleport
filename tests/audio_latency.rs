@@ -22,6 +22,8 @@
 //! pulsesrc → pulsesink loop, to see what the audio server adds by itself.
 //! `TELEPORT_TEST_BINARY` runs another build (e.g. a release binary).
 
+mod support;
+
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::{
@@ -69,12 +71,14 @@ impl NullSink {
              priority.session=1 priority.driver=1 }}"
         ));
         let mut sink = Self { name, id: None };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while sink.id.is_none() {
-            assert!(Instant::now() < deadline, "null sink never appeared");
-            sink.id = node_id(&sink.name);
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        assert!(
+            eventually(support::WATCHDOG, || {
+                sink.id = node_id(&sink.name);
+                sink.id.is_some()
+            }),
+            "null sink {} never appeared",
+            sink.name
+        );
         sink
     }
 }
@@ -129,16 +133,72 @@ fn node_ids(matches: impl Fn(&str) -> bool) -> Vec<u32> {
     found
 }
 
-/// Wait until `condition` holds, for at most `limit`.
-fn eventually(limit: Duration, condition: impl Fn() -> bool) -> bool {
+/// PipeWire graph changes, as `pw-mon` reports them: a counter of the
+/// objects it has seen added, changed or removed, and a condition variable
+/// woken with each. One monitor for the whole test process.
+struct Graph {
+    changes: Mutex<u64>,
+    changed: std::sync::Condvar,
+}
+
+fn graph() -> &'static Graph {
+    static GRAPH: std::sync::OnceLock<&'static Graph> = std::sync::OnceLock::new();
+    GRAPH.get_or_init(|| {
+        let graph: &'static Graph = Box::leak(Box::new(Graph {
+            changes: Mutex::new(0),
+            changed: std::sync::Condvar::new(),
+        }));
+        let mut command = Command::new("pw-mon");
+        command.stdout(Stdio::piped()).stderr(Stdio::null());
+        // SAFETY: prctl only; it ends the monitor with this test process.
+        unsafe {
+            command.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                Ok(())
+            });
+        }
+        let mut monitor = command
+            .spawn()
+            .expect("pw-mon is required for the audio tests");
+        let stdout = monitor.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+            {
+                if matches!(line.as_str(), "added:" | "changed:" | "removed:") {
+                    *graph.changes.lock().unwrap() += 1;
+                    graph.changed.notify_all();
+                }
+            }
+            let _ = monitor.wait();
+        });
+        graph
+    })
+}
+
+/// Wait until `condition` holds, checking it again each time the PipeWire
+/// graph changes (`pw-mon`), for at most `limit`: a failure bound, or the
+/// time the behaviour under test is allowed (a cleanup "within 10 s").
+fn eventually(limit: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    let graph = graph();
     let deadline = Instant::now() + limit;
-    while Instant::now() < deadline {
+    loop {
+        // Note the change count first: a change after it wakes the wait.
+        let seen = *graph.changes.lock().unwrap();
         if condition() {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        let mut changes = graph.changes.lock().unwrap();
+        while *changes == seen {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                drop(changes);
+                return condition();
+            }
+            changes = graph.changed.wait_timeout(changes, left).unwrap().0;
+        }
     }
-    condition()
 }
 
 /// The user's default devices (the tests must never change them).
@@ -390,8 +450,55 @@ fn binary() -> std::ffi::OsString {
 }
 
 /// Host and windowed client in one process group (in a shaped network
-/// namespace with `netem`). Their pids are written to `host.pid` and
-/// `client.pid` in `directory`; the client plays into `output`.
+/// namespace with `netem`), started by a script; the client plays into
+/// `output`. Their logs are `host.log` and `client.log` in `directory`.
+struct Session {
+    group: Group,
+    host: i32,
+    client: i32,
+    /// The address the host bound (inside the namespace with `netem`).
+    address: String,
+    /// The script's own lines (pids and the address).
+    _output: support::Output,
+}
+
+/// The script behind [`session`]. The host picks its own port and says
+/// which (`HOST ADDRESS`, once it accepts connections): its output passes
+/// through a FIFO, read line by line until that line, then copied on to
+/// `host.log` by `cat`. The script reports the pids and the address on its
+/// stdout.
+const SESSION_SCRIPT: &str = r#"set -euf
+# shellcheck disable=SC2086 # NETEM, HOST_ARGS and CLIENT_ARGS are argument lists.
+if [ -n "$NETEM" ]; then ip link set lo up; tc qdisc add dev lo root netem $NETEM; fi
+mkfifo "$DIR/host.out"
+# shellcheck disable=SC2086
+"$TELEPORT" host --source test --encoder software --width 640 --fps 30     --listen 127.0.0.1:0 $HOST_ARGS --pairing-file "$DIR/pairing.json" >"$DIR/host.out" 2>&1 &
+echo "host $!"
+exec 3<"$DIR/host.out"
+address=
+while IFS= read -r line <&3; do
+    printf '%s
+' "$line" >>"$DIR/host.log"
+    case $line in
+    "HOST ADDRESS "*)
+        address=${line#"HOST ADDRESS "}
+        break
+        ;;
+    esac
+done
+if [ -z "$address" ]; then
+    echo "the host exited before it was ready" >&2
+    exit 1
+fi
+cat <&3 >>"$DIR/host.log" &
+exec 3<&-
+echo "address $address"
+# shellcheck disable=SC2086
+PULSE_SINK="$OUTPUT" "$TELEPORT" client "$address" --software-decoder $CLIENT_ARGS     --pairing-file "$DIR/pairing.json" >"$DIR/client.log" 2>&1 &
+echo "client $!"
+wait
+"#;
+
 fn session(
     directory: &std::path::Path,
     display: &str,
@@ -399,29 +506,7 @@ fn session(
     host_args: &str,
     client_args: &str,
     output: &str,
-) -> Group {
-    // A private namespace has its own loopback; otherwise take a free port.
-    let address = if netem.is_empty() {
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        socket.local_addr().unwrap().to_string()
-    } else {
-        "127.0.0.1:47431".into()
-    };
-    let script = format!(
-        r#"set -eu
-if [ -n "$NETEM" ]; then ip link set lo up; tc qdisc add dev lo root netem $NETEM; fi
-"$TELEPORT" host --source test --encoder software --width 640 --fps 30 --listen {address} \
-    {host_args} --pairing-file "$DIR/pairing.json" >"$DIR/host.log" 2>&1 &
-echo $! >"$DIR/host.pid"
-echo {address} >"$DIR/address"
-until [ -s "$DIR/pairing.json" ]; do sleep 0.05; done
-sleep 0.3
-PULSE_SINK="$OUTPUT" "$TELEPORT" client {address} --software-decoder {client_args} \
-    --pairing-file "$DIR/pairing.json" >"$DIR/client.log" 2>&1 &
-echo $! >"$DIR/client.pid"
-wait
-"#
-    );
+) -> Session {
     let mut command = if netem.is_empty() {
         Command::new("sh")
     } else {
@@ -429,33 +514,46 @@ wait
         command.args(["-rn", "sh"]);
         command
     };
-    Group(
+    let mut group = Group(
         command
-            .args(["-c", &script])
+            .args(["-c", SESSION_SCRIPT])
             .env("TELEPORT", binary())
             .env("DIR", directory)
             .env("NETEM", netem)
+            .env("HOST_ARGS", host_args)
+            .env("CLIENT_ARGS", client_args)
             .env("OUTPUT", output)
             .env("DISPLAY", display)
             .env("SDL_VIDEODRIVER", "x11")
             .env_remove("WAYLAND_DISPLAY")
+            .stdout(Stdio::piped())
             .process_group(0)
             .spawn()
             .unwrap(),
-    )
-}
-
-fn pid(directory: &std::path::Path, name: &str) -> i32 {
-    let path = directory.join(format!("{name}.pid"));
-    assert!(
-        eventually(Duration::from_secs(10), || path.exists()),
-        "{name} did not start"
     );
-    std::fs::read_to_string(path)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap()
+    let mut script = support::Output::follow(&mut group.0, "session script");
+    let mut field = |name: &str| {
+        let prefix = format!("{name} ");
+        let line = script.wait_for(|line| line.starts_with(&prefix));
+        let Some(line) = line else {
+            let text = script.text();
+            panic!(
+                "no {name} from the session script:\n{text}{}",
+                logs(directory)
+            );
+        };
+        line[prefix.len()..].to_owned()
+    };
+    let host = field("host").parse().unwrap();
+    let address = field("address");
+    let client = field("client").parse().unwrap();
+    Session {
+        group,
+        host,
+        client,
+        address,
+        _output: script,
+    }
 }
 
 fn logs(directory: &std::path::Path) -> String {
@@ -515,7 +613,11 @@ fn desktop_audio(label: &str, client_args: &str) {
         pipeline.set_state(gst::State::Playing).unwrap();
         PipelineGuard(pipeline)
     });
-    // Let the session and its audio settle before measuring.
+    // Let the session and its audio settle before measuring. Not a wait
+    // for an event: the report is of the steady state, and jitter buffers
+    // and clock-drift correction converge over these seconds without
+    // announcing it. The same holds for the measurement windows below:
+    // they are how long the measured audio plays.
     std::thread::sleep(Duration::from_secs(5));
     let recorder = Recorder::new(&[
         &format!("{}.monitor", source.name),
@@ -526,7 +628,7 @@ fn desktop_audio(label: &str, client_args: &str) {
     drop(player);
     let recorded = recorder.stop();
     let survived = session
-        .map(|mut session| session.0.try_wait().unwrap().is_none())
+        .map(|mut session| session.group.0.try_wait().unwrap().is_none())
         .unwrap_or(true);
     assert!(
         survived,
@@ -577,7 +679,7 @@ fn microphone_end_to_end_latency() {
         &format!("--mic --mic-device {}.monitor", spoken.name),
         &output.name,
     );
-    let host = pid(temp.path(), "host");
+    let host = session.host;
     let cleaned = eventually(Duration::from_secs(10), || node_id(&stale).is_none());
     if let Some(id) = node_id(&stale) {
         destroy(id);
@@ -603,6 +705,7 @@ fn microphone_end_to_end_latency() {
         defaults_before,
         "the virtual microphone changed a default device"
     );
+    // Settling, then the measurement window (see desktop_audio).
     std::thread::sleep(Duration::from_secs(3));
     let recorder = Recorder::new(&[&format!("{}.monitor", spoken.name), &source]);
     let player = play(&spoken.name, true, true);
@@ -610,7 +713,7 @@ fn microphone_end_to_end_latency() {
     drop(player);
     let recorded = recorder.stop();
     assert!(
-        session.0.try_wait().unwrap().is_none(),
+        session.group.0.try_wait().unwrap().is_none(),
         "session ended during the measurement:\n{}",
         logs(temp.path())
     );
@@ -618,10 +721,9 @@ fn microphone_end_to_end_latency() {
     report("MICROPHONE", &netem, &delays, ticks, gaps);
 
     // Session end: a client that quits takes the virtual microphone with it.
-    let client = pid(temp.path(), "client");
     // SAFETY: the client this test started.
     unsafe {
-        libc::kill(client, libc::SIGTERM);
+        libc::kill(session.client, libc::SIGTERM);
     }
     assert!(
         eventually(Duration::from_secs(15), || virtual_microphone(host)
@@ -633,13 +735,11 @@ fn microphone_end_to_end_latency() {
         return;
     }
     // Host crash: a second session, then SIGKILL the host.
-    let address = std::fs::read_to_string(temp.path().join("address")).unwrap();
-    let address = address.trim();
     let _client = Process(
         Command::new(binary())
             .args([
                 "client",
-                address,
+                &session.address,
                 "--software-decoder",
                 "--mic",
                 "--mic-device",
@@ -672,7 +772,7 @@ fn microphone_end_to_end_latency() {
         "virtual microphone left after the host was killed"
     );
     assert_eq!(defaults(), defaults_before);
-    session.0.kill().ok();
+    session.group.0.kill().ok();
 }
 
 struct Echo {
@@ -697,7 +797,7 @@ fn echo(echo_cancel: bool) -> Echo {
     let room = NullSink::new(format!("teleport_echo_room_{tag}"));
     let temp = tempfile::tempdir().unwrap();
     let (_display, display) = display();
-    let _session = session(
+    let session = session(
         temp.path(),
         &display,
         "",
@@ -709,7 +809,7 @@ fn echo(echo_cancel: bool) -> Echo {
         ),
         &room.name,
     );
-    let host = pid(temp.path(), "host");
+    let host = session.host;
     assert!(
         eventually(Duration::from_secs(20), || virtual_microphone(host).len()
             >= 2),
@@ -720,6 +820,8 @@ fn echo(echo_cancel: bool) -> Echo {
     let far = play(&desktop.name, true, false);
     let recorder = Recorder::new(&[&format!("{}.monitor", room.name), &source]);
     // The canceller adapts within a few seconds; then the near end talks.
+    // Both are the measured behaviour's own durations, not waits for an
+    // event: the canceller says nothing when it has converged.
     std::thread::sleep(Duration::from_secs(7));
     let near = play(&room.name, false, true);
     std::thread::sleep(Duration::from_secs(8));

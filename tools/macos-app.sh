@@ -23,7 +23,12 @@
 #   1. copies the unwrapped Rust binary, GStreamer's plugin scanner, the
 #      plugins, libfido2 and every /nix/store dylib they load into the bundle
 #      (Contents/MacOS, PlugIns, Frameworks), rewriting install
-#      names to @rpath so nothing refers to /nix/store any more;
+#      names to @rpath so nothing refers to /nix/store any more. Two store
+#      libraries with one file name each get a copy (the later one renamed
+#      NAME-HASH.REST); libraries opened by a compiled-in /nix/store path
+#      are bundled and the path pointed at @rpath. Then it checks every
+#      bundled Mach-O: no /nix/store load command, rpath or library path,
+#      and every symbol imported from a bundled library exported by it;
 #   2. writes Info.plist (bundle id dev.teleport.Teleport, version, playback
 #      and microphone usage strings), Teleport.icns and the UI font;
 #   3. signs every Mach-O inside-out with the hardened runtime
@@ -34,7 +39,7 @@
 #
 # The bundled binary finds its plugins, font and libfido2 from its own
 # location (app_bundle_environment in src/main.rs), not a wrapper script.
-# Needs the Xcode command line tools (codesign, install_name_tool, otool,
+# Needs the Xcode command line tools (codesign, install_name_tool, otool, dyld_info,
 # notarytool, stapler, iconutil, sips, PlistBuddy, ditto, hdiutil).
 set -euo pipefail
 
@@ -67,7 +72,7 @@ while [ $# -gt 0 ]; do
 done
 
 [ "$(uname -s)" = Darwin ] || die "runs on macOS only"
-for tool in codesign install_name_tool otool iconutil sips ditto xcrun /usr/libexec/PlistBuddy; do
+for tool in codesign install_name_tool otool dyld_info iconutil sips ditto xcrun /usr/libexec/PlistBuddy; do
     command -v "$tool" >/dev/null || die "$tool not found (install the Xcode command line tools)"
 done
 
@@ -111,6 +116,12 @@ contents=$app/Contents
 rm -rf "$app"
 mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/PlugIns" \
     "$contents/Resources/fonts"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+# Which store file each bundled library came from: "REALPATH<TAB>BUNDLED".
+# (No associative arrays: macOS ships bash 3.2.)
+bundled=$work/bundled
+: >"$bundled"
 
 # Bundled Mach-O files, for rewriting and signing.
 machos=()
@@ -122,6 +133,22 @@ copy() {
     machos+=("$2")
 }
 
+# The file a store path finally points to: two install names (libfoo.1.dylib,
+# libfoo.dylib) may be links to one library, which is bundled once.
+realpath_of() {
+    perl -MCwd=abs_path -e 'print abs_path($ARGV[0]) // die "$ARGV[0]: $!\n"' "$1"
+}
+
+# The bundled copy of a store library ($1, a real path), if there is one yet.
+bundled_copy() {
+    awk -F '\t' -v src="$1" '$1 == src { print $2; exit }' "$bundled"
+}
+
+# The store library a bundled copy ($1) came from.
+bundled_source() {
+    awk -F '\t' -v dest="$1" '$2 == dest { print $1; exit }' "$bundled"
+}
+
 # /nix/store dylibs a Mach-O file loads (system libraries are left alone).
 # A dylib's own install name, which otool -L also lists, is not one of them.
 nix_deps() {
@@ -131,17 +158,70 @@ nix_deps() {
         | grep -vxF "${id:-/}" || true
 }
 
-# Copies each /nix/store dependency into Frameworks under the name it is
-# referred to by, recursively. (No associative arrays: macOS ships bash 3.2.)
+# Absolute /nix/store library paths compiled into a Mach-O file as strings:
+# what it dlopens by path (nixpkgs points GStreamer's soup plugins at its
+# libsoup and libffi at its trampolines this way), which otool -L cannot see.
+# Paths in load commands (install names, dependencies, rpaths) are left to
+# install_name_tool.
+nix_dlopens() {
+    perl -0777 -ne 'print "$1\n" while m{\0(/nix/store/[0-9a-z]{32}-[^/\0]+/(?:[^\0]*/)?[^/\0]+\.(?:dylib|so)(?:\.[0-9]+)*)\0}g' "$1" |
+        sort -u | grep -vxF -f <(otool -l "$1" | awk '$1 == "name" || $1 == "path" { print $2 }'; echo /) || true
+}
+
+# Library names that may be bundled twice, from two different store paths.
+# nixpkgs' Darwin libiconv and GNU libiconv are both libiconv.2.dylib, with
+# different symbols, and different dependents need each. Any other name
+# seen twice is fatal: two copies of GLib, GStreamer or FFmpeg in one
+# process each keep their own type registry and globals, so the app would
+# break at run time (a GObject type registered twice, a plugin loaded
+# against the other copy) rather than at build time.
+duplicate_allowed() {
+    case "$1" in
+    libiconv.2.dylib) return 0 ;;
+    *) return 1 ;;
+    esac
+}
+
+# Copies a store library into Frameworks under the name it is referred to by,
+# then its dependencies, recursively. Two different libraries with an
+# allowed duplicate name (duplicate_allowed) each get their own copy: the
+# later one is bundled as NAME-HASH.REST (libiconv-np8ldxal.2.dylib), and
+# each dependent is pointed at the copy of the library it was linked
+# against when install names are rewritten below.
+bundle_lib() {
+    local dep=$1 src name dest stem
+    [ -f "$dep" ] || die "missing dependency $dep"
+    src=$(realpath_of "$dep")
+    [ -z "$(bundled_copy "$src")" ] || return 0
+    name=$(basename "$dep")
+    dest=$contents/Frameworks/$name
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+        case "$src" in
+        /nix/store/*) ;;
+        *) die "$dep ($src) is named like the bundled $name but is not in /nix/store" ;;
+        esac
+        duplicate_allowed "$name" ||
+            die "two different libraries named $name: $(bundled_source "$contents/Frameworks/$name")" \
+                "and $src (a second copy of one library must not ship; if both are really" \
+                "needed, add $name to duplicate_allowed with the reason)"
+        stem=${name%%.*}
+        dest=$contents/Frameworks/$stem-$(echo "${src#/nix/store/}" | cut -c 1-8)${name#"$stem"}
+        if [ -e "$dest" ] || [ -L "$dest" ]; then
+            die "cannot bundle $src: both $name and $(basename "$dest") are taken"
+        fi
+        echo "macos-app: two libraries named $name: $(bundled_source "$contents/Frameworks/$name")" \
+            "and $src, bundled as $(basename "$dest")" >&2
+    fi
+    copy "$dep" "$dest"
+    printf '%s\t%s\n' "$src" "$dest" >>"$bundled"
+    bundle_deps "$dep"
+}
+
 bundle_deps() {
-    local dep name
+    local dep
     while IFS= read -r dep; do
         [ -n "$dep" ] || continue
-        name=$(basename "$dep")
-        [ ! -e "$contents/Frameworks/$name" ] || continue
-        [ -f "$dep" ] || die "missing dependency $dep"
-        copy "$dep" "$contents/Frameworks/$name"
-        bundle_deps "$dep"
+        bundle_lib "$dep"
     done < <(nix_deps "$1")
 }
 
@@ -160,8 +240,9 @@ if [ -n "$sdl2" ]; then
         fi
     done < <(otool -l "$sdl2" | awk '/cmd LC_RPATH/ { getline; getline; print $2 }')
     [ -n "$sdl3" ] || die "no libSDL3.dylib on the rpath of $sdl2"
-    copy "$sdl3" "$contents/Frameworks/libSDL3.dylib"
-    bundle_deps "$sdl3"
+    bundle_lib "$sdl3"
+    [ "$(bundled_copy "$(realpath_of "$sdl3")")" = "$contents/Frameworks/libSDL3.dylib" ] ||
+        die "$sdl3 must be bundled as libSDL3.dylib, which another library has"
 fi
 copy "$scanner" "$contents/MacOS/gst-plugin-scanner"
 bundle_deps "$scanner"
@@ -169,7 +250,13 @@ for dir in $plugin_dirs; do
     for plugin in "$dir"/*.dylib "$dir"/*.so; do
         [ -e "$plugin" ] || continue
         name=$(basename "$plugin")
-        [ ! -e "$contents/PlugIns/$name" ] || continue
+        if [ -e "$contents/PlugIns/$name" ]; then
+            # Two different plugins would register under one name and only
+            # one could load, so a second copy must be the same file.
+            cmp -s "$plugin" "$contents/PlugIns/$name" ||
+                die "two different GStreamer plugins named $name (one is $plugin)"
+            continue
+        fi
         copy "$plugin" "$contents/PlugIns/$name"
         bundle_deps "$plugin"
     done
@@ -181,19 +268,50 @@ for plugin in app audioconvert opus; do
         die "missing GStreamer plugin for desktop audio: $plugin"
 done
 # libfido2 is opened by path (TELEPORT_LIBFIDO2), so it keeps a fixed name.
-fido_name=$(basename "$(otool -D "$libfido2" | tail -n 1)")
-if [ ! -e "$contents/Frameworks/$fido_name" ]; then
-    copy "$libfido2" "$contents/Frameworks/$fido_name"
-    bundle_deps "$libfido2"
-fi
+bundle_lib "$libfido2"
+fido_name=$(basename "$(bundled_copy "$(realpath_of "$libfido2")")")
 [ "$fido_name" = libfido2.dylib ] || ln -sf "$fido_name" "$contents/Frameworks/libfido2.dylib"
 
-# Rewrite every /nix/store reference to @rpath and drop Nix's rpaths.
+# Libraries opened by a /nix/store path compiled in as a string: bundle them
+# (the list grows as they are added, and they may open more) and point the
+# string at the copy. The string keeps its length and its tail, which the
+# linker may share with shorter strings: /nix/store/HASH-pkg/lib/libX.dylib
+# becomes @rpath////...////libX.dylib, which dlopen finds through the rpath
+# of the calling image (every bundled image has Frameworks on it).
+dlopen_patches=$work/dlopens
+: >"$dlopen_patches"
+i=0
+while [ "$i" -lt "${#machos[@]}" ]; do
+    file=${machos[$i]}
+    i=$((i + 1))
+    while IFS= read -r target; do
+        [ -n "$target" ] || continue
+        [ -f "$target" ] || die "$file opens $target by path, which does not exist"
+        bundle_lib "$target"
+        printf '%s\t%s\t%s\n' "$file" "$target" \
+            "$(basename "$(bundled_copy "$(realpath_of "$target")")")" >>"$dlopen_patches"
+    done < <(nix_dlopens "$file")
+done
+while IFS=$'\t' read -r file target name; do
+    echo "macos-app: $(basename "$file") opens $target: pointing it at @rpath/$name" >&2
+    TARGET=$target NAME=$name perl -0777 -pi -e '
+        my ($old, $name) = ($ENV{TARGET}, $ENV{NAME});
+        my $pad = length($old) - length("\@rpath/") - length($name);
+        die "no room for $name in $old\n" if $pad < 1;
+        my $new = "\@rpath" . ("/" x $pad) . "/" . $name;
+        s/\0\Q$old\E\0/\0$new\0/g or die "$old not found\n";
+    ' "$file"
+done <"$dlopen_patches"
+
+# Rewrite every /nix/store reference to @rpath (the copy of the library it
+# was linked against) and drop Nix's rpaths.
 for file in "${machos[@]}"; do
     args=()
     while IFS= read -r dep; do
         [ -n "$dep" ] || continue
-        args+=(-change "$dep" "@rpath/$(basename "$dep")")
+        copy_of=$(bundled_copy "$(realpath_of "$dep")")
+        [ -n "$copy_of" ] || die "$file loads $dep, which was not bundled"
+        args+=(-change "$dep" "@rpath/$(basename "$copy_of")")
     done < <(nix_deps "$file")
     # A dylib lists its own install name first in otool -L; plugins have
     # one too, and it must not stay a /nix/store path. (Bundles have none.)
@@ -211,10 +329,78 @@ for file in "${machos[@]}"; do
     args+=(-add_rpath "$rpath")
     install_name_tool "${args[@]}" "$file"
 done
-leftover=$(for file in "${machos[@]}"; do otool -L "$file" | tail -n +2 | sed "s|^|$file: |"; done | grep /nix/store || true)
-if [ -n "$leftover" ]; then
-    printf '%s\n' "$leftover" | head -n 20 >&2
-    die "$(printf '%s\n' "$leftover" | wc -l | tr -d ' ') references to /nix/store remain"
+
+# Check the result statically, on every Mach-O file in the bundle:
+#  - no load command, install name or rpath names /nix/store, and no string
+#    is a /nix/store library path (something would dlopen it);
+#  - every bundled library a file loads exists in Frameworks;
+#  - every symbol a file imports from a bundled library is exported by that
+#    copy (or a library it re-exports), so dyld cannot fail with "Symbol not
+#    found" as it did when two libiconv.2.dylib were collapsed into one.
+# Imports name their library by its short name (libiconv for
+# libiconv.2.dylib, libgstreamer-1.0 for libgstreamer-1.0.0.dylib): it is
+# matched to the file's bundled dependency whose name is SHORT.dylib or
+# starts with SHORT. .
+exports_of() {
+    local lib=$1 cache sub
+    cache=$work/exports/$(basename "$lib")
+    if [ ! -f "$cache" ]; then
+        mkdir -p "$work/exports"
+        # "0xOFFSET _sym" or "[re-export] _sym (from libother)".
+        dyld_info -exports "$lib" | awk '$1 ~ /^0x/ || $1 == "[re-export]" { print $2 }' >"$cache.tmp"
+        while IFS= read -r sub; do
+            case "$sub" in
+            @rpath/*) exports_of "$contents/Frameworks/${sub#@rpath/}" >>"$cache.tmp" ;;
+            esac
+        done < <(otool -l "$lib" | awk '$2 == "LC_REEXPORT_DYLIB" { getline; getline; print $2 }')
+        LC_ALL=C sort -u "$cache.tmp" >"$cache"
+    fi
+    cat "$cache"
+}
+problems=$work/problems
+: >"$problems"
+while IFS= read -r file; do
+    rel=${file#"$contents"/}
+    otool -l "$file" | awk -v f="$rel" '($1 == "name" || $1 == "path") && $2 ~ /^\/nix\/store\// {
+        print f ": load command or rpath " $2 }' >>"$problems"
+    nix_dlopens "$file" | sed "s|^|$rel: opens |" >>"$problems"
+    deps=()
+    while IFS= read -r dep; do
+        case "$dep" in
+        @rpath/*)
+            if [ -f "$contents/Frameworks/${dep#@rpath/}" ]; then
+                deps+=("${dep#@rpath/}")
+            else
+                echo "$rel: loads $dep, which is not in Frameworks" >>"$problems"
+            fi
+            ;;
+        @*) echo "$rel: loads $dep (only @rpath/ is expected)" >>"$problems" ;;
+        esac
+    done < <(otool -l "$file" | awk '$1 == "cmd" { load = ($2 ~ /^LC_(LOAD|LOAD_WEAK|REEXPORT|LAZY_LOAD|LOAD_UPWARD)_DYLIB$/) }
+        load && $1 == "name" { print $2 }')
+    [ "${#deps[@]}" -gt 0 ] || continue
+    # "SHORT SYMBOL" for each non-weak import.
+    dyld_info -imports "$file" | awk '$1 ~ /^0x/ && !/\[weak-import\]/ {
+        from = $NF; sub(/\)$/, "", from); print from, $2 }' >"$work/imports"
+    while IFS= read -r short; do
+        match=
+        for dep in "${deps[@]}"; do
+            case "$dep" in
+            "$short.dylib" | "$short".*)
+                [ -z "$match" ] || die "$rel: cannot tell whether imports from $short come from $match or $dep"
+                match=$dep
+                ;;
+            esac
+        done
+        [ -n "$match" ] || continue # a system library
+        awk -v s="$short" '$1 == s { print $2 }' "$work/imports" | LC_ALL=C sort -u |
+            LC_ALL=C comm -23 - <(exports_of "$contents/Frameworks/$match") |
+            sed "s|^|$rel: imports from $match, which does not export |" >>"$problems"
+    done < <(awk '{ print $1 }' "$work/imports" | sort -u)
+done < <(find "$contents" -type f -exec sh -c 'file -b "$1" | grep -q "^Mach-O" && echo "$1"' sh {} \;)
+if [ -s "$problems" ]; then
+    head -n 40 "$problems" >&2
+    die "$(wc -l <"$problems" | tr -d ' ') problems in the bundle (above); it would not run without /nix/store"
 fi
 
 # Resources: font, icon, Info.plist.
