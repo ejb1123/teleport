@@ -67,6 +67,32 @@ type Blank = Option<crate::screen_blank::Blanker>;
 #[derive(Default)]
 struct Blank;
 
+/// The session's privacy setting and the running helper's exit, watched by
+/// the session so a helper that stops (crashed, killed, restored on its
+/// own) never leaves the viewer believing the screen is black.
+#[cfg(target_os = "macos")]
+struct Privacy {
+    mode: crate::screen_blank::PrivacyMode,
+    current: watch::Sender<Option<crate::screen_blank::Exited>>,
+}
+#[cfg(not(target_os = "macos"))]
+struct Privacy;
+
+#[cfg(target_os = "macos")]
+impl Privacy {
+    fn new(mode: crate::screen_blank::PrivacyMode) -> Self {
+        Self {
+            mode,
+            current: watch::channel(None).0,
+        }
+    }
+
+    /// `blanker` now keeps the screens black: watch it.
+    fn watch(&self, blanker: &crate::screen_blank::Blanker) {
+        self.current.send_replace(Some(blanker.exited()));
+    }
+}
+
 /// One independently decodable group per IDR. No raw frames cross this boundary.
 pub struct Output {
     video: moq_net::track::Producer,
@@ -368,13 +394,40 @@ async fn stream(
                 started = crate::screen_blank::Blanker::start() => started,
                 _ = session.closed() => return Ok(()),
             };
+            // Every display black, or no session: a display left visible
+            // would show what the viewer does. A partial start is dropped,
+            // which restores the others.
+            let started = started.and_then(|(blanker, coverage)| {
+                coverage.complete()?;
+                Ok((blanker, coverage))
+            });
             match started {
-                Ok((blanker, displays)) => {
-                    tracing::info!(displays, "privacy mode on: displays black");
+                Ok((blanker, coverage)) => {
+                    tracing::info!(
+                        displays = coverage.blanked,
+                        "privacy mode on: displays black"
+                    );
                     *blank = Some(blanker);
                 }
-                // The stream would show what the Mac's displays show.
-                Err(error) => return Err(error.context("privacy mode (always) failed")),
+                Err(error) => {
+                    // Said in place of the desktop, so the viewer sees why
+                    // and does not reconnect on its own into the same wall.
+                    let text = crate::screen_blank::refusal_text(&error);
+                    tracing::warn!(
+                        error = format!("{error:#}"),
+                        "privacy mode (always) failed; refusing the session"
+                    );
+                    let refused =
+                        protocol::Refused::new(protocol::Refusal::PrivacyUnavailable, Some(&text));
+                    let mut group = metadata.append_group()?;
+                    group.write_frame(moq_net::Timestamp::now(), serde_json::to_vec(&refused)?)?;
+                    group.finish()?;
+                    desktop.set_route(moq_net::broadcast::Route::announced())?;
+                    // Its close after reading is the signal; LINGER bounds a
+                    // client that never closes (crate::refusal).
+                    let _ = tokio::time::timeout(crate::refusal::LINGER, session.closed()).await;
+                    return Err(error.context("privacy mode (always) failed; session refused"));
+                }
             }
         }
         info.privacy_active = blank.is_some();
@@ -393,9 +446,13 @@ async fn stream(
         "sharing main display with one viewer"
     );
     #[cfg(target_os = "macos")]
-    let privacy = options.privacy_mode;
+    let privacy = Privacy::new(options.privacy_mode);
+    #[cfg(target_os = "macos")]
+    if let Some(blanker) = blank.as_ref() {
+        privacy.watch(blanker);
+    }
     #[cfg(not(target_os = "macos"))]
-    let privacy = ();
+    let privacy = Privacy;
     streaming.store(true, Ordering::Release);
     // The client reads `Update::SessionEnded` (`ClientFeatures`).
     let session_end = AtomicBool::new(false);
@@ -404,7 +461,7 @@ async fn stream(
         updates,
         controls,
         &info,
-        privacy,
+        &privacy,
         blank,
         &session_end,
     );
@@ -420,9 +477,23 @@ async fn stream(
                     &mut end_updates,
                     session_end.load(Ordering::Acquire),
                     reason,
+                    None,
                     session.closed(),
                 )
                 .await;
+            }
+            () = privacy_stopped(&privacy) => {
+                if let Some(text) = privacy_lost(&privacy, &mut end_updates)? {
+                    tracing::warn!("privacy mode stopped; ending the session (privacy mode always)");
+                    return end_session(
+                        &mut end_updates,
+                        session_end.load(Ordering::Acquire),
+                        EndReason::PrivacyStopped,
+                        Some(text),
+                        session.closed(),
+                    )
+                    .await;
+                }
             }
             _ = check.tick() => {
                 capture
@@ -466,25 +537,28 @@ async fn end_session<T>(
     updates: &mut moq_net::track::Producer,
     declared: bool,
     reason: EndReason,
+    text: Option<String>,
     closed: impl std::future::Future<Output = T>,
 ) -> Result<()> {
-    end_session_within(updates, declared, reason, closed, END_GRACE).await
+    end_session_within(updates, declared, reason, text, closed, END_GRACE).await
 }
 
 async fn end_session_within<T>(
     updates: &mut moq_net::track::Producer,
     declared: bool,
     reason: EndReason,
+    text: Option<String>,
     closed: impl std::future::Future<Output = T>,
     grace: Duration,
 ) -> Result<()> {
     if !declared {
         return Ok(());
     }
+    let text = text.map(|text| text.chars().take(protocol::MAX_END_TEXT).collect());
     let mut group = updates.append_group()?;
     group.write_frame(
         moq_net::Timestamp::now(),
-        serde_json::to_vec(&Update::SessionEnded { reason, text: None })?,
+        serde_json::to_vec(&Update::SessionEnded { reason, text })?,
     )?;
     group.finish()?;
     let _ = tokio::time::timeout(grace, closed).await;
@@ -572,29 +646,114 @@ async fn dispatch(
 
 /// A client asked for privacy mode (`ClientFeatures::privacy`): blank the
 /// displays if the host allows it. The reply tells the viewer what happened.
+/// Asking again after privacy mode stopped (the toolbar's Reconnect, or a
+/// repeated `ClientFeatures`) starts it again.
 #[cfg(target_os = "macos")]
-async fn privacy_request(
-    mode: crate::screen_blank::PrivacyMode,
-    asks: bool,
-    blank: &mut Blank,
-) -> Option<Update> {
+async fn privacy_request(privacy: &Privacy, asks: bool, blank: &mut Blank) -> Option<Update> {
     use crate::screen_blank::{Blanker, Decision, decide};
-    match decide(mode, asks, blank.is_some()) {
+    let active = blank.as_ref().is_some_and(Blanker::running);
+    match decide(privacy.mode, asks, active) {
         Decision::Nothing => None,
         Decision::Refuse(text) => Some(notice(text)),
-        Decision::Start => Some(match Blanker::start().await {
-            Ok((blanker, displays)) => {
-                tracing::info!(displays, "privacy mode on: displays black");
-                *blank = Some(blanker);
-                crate::prometheus::host::privacy(true);
-                notice("Privacy mode on: the host's screen is black while you are connected")
-            }
-            Err(error) => {
-                tracing::warn!(error = format!("{error:#}"), "privacy mode failed");
-                notice("Privacy mode failed: the host's screen stays visible")
-            }
-        }),
+        Decision::Start => {
+            // A helper that stopped on its own: reaped at once.
+            *blank = None;
+            Some(match Blanker::start().await {
+                Ok((blanker, coverage)) => {
+                    tracing::info!(
+                        displays = coverage.blanked,
+                        refused = coverage.failed,
+                        "privacy mode on: displays black"
+                    );
+                    privacy.watch(&blanker);
+                    *blank = Some(blanker);
+                    crate::prometheus::host::privacy(true);
+                    notice(&coverage.notice())
+                }
+                Err(error) => {
+                    tracing::warn!(error = format!("{error:#}"), "privacy mode failed");
+                    notice(&privacy_failed(&error))
+                }
+            })
+        }
     }
+}
+
+/// The viewer's notice when privacy mode could not start (request mode).
+#[cfg(target_os = "macos")]
+fn privacy_failed(error: &anyhow::Error) -> String {
+    format!(
+        "Privacy mode failed: the host's screen stays visible ({}). Reconnect to try again",
+        crate::screen_blank::reason(error)
+    )
+}
+
+/// The viewer's notice when privacy mode stops mid-session (request mode).
+#[cfg(target_os = "macos")]
+const PRIVACY_STOPPED: &str =
+    "Privacy mode stopped: the host's screen is visible. Reconnect to blank it again";
+
+/// Resolves when the helper keeping the screens black exits; follows a
+/// helper started later in the session, and never resolves without one.
+#[cfg(target_os = "macos")]
+async fn privacy_stopped(privacy: &Privacy) {
+    let mut current = privacy.current.subscribe();
+    loop {
+        let exited = current.borrow_and_update().clone();
+        tokio::select! {
+            // A replacement first: the exit of the helper it replaced is
+            // old news.
+            biased;
+            changed = current.changed() => {
+                if changed.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+            () = async {
+                match exited {
+                    Some(exited) => exited.wait().await,
+                    None => std::future::pending().await,
+                }
+            } => return,
+        }
+    }
+}
+#[cfg(not(target_os = "macos"))]
+async fn privacy_stopped(_privacy: &Privacy) {
+    std::future::pending().await
+}
+
+/// The helper exited (see [`privacy_stopped`]): the screens show again. In
+/// `request` mode the viewer is told, and may ask again; in `always` mode
+/// the session must end: the returned text says why.
+#[cfg(target_os = "macos")]
+fn privacy_lost(
+    privacy: &Privacy,
+    updates: &mut moq_net::track::Producer,
+) -> Result<Option<String>> {
+    privacy.current.send_replace(None);
+    crate::prometheus::host::privacy(false);
+    if privacy.mode == crate::screen_blank::PrivacyMode::Always {
+        return Ok(Some(
+            "This Mac requires privacy mode, and its screen stopped being blanked, so it ended the session to keep it private"
+                .into(),
+        ));
+    }
+    tracing::warn!("privacy mode stopped: the screen blanking helper exited");
+    let mut group = updates.append_group()?;
+    group.write_frame(
+        moq_net::Timestamp::now(),
+        serde_json::to_vec(&notice(PRIVACY_STOPPED))?,
+    )?;
+    group.finish()?;
+    Ok(None)
+}
+#[cfg(not(target_os = "macos"))]
+fn privacy_lost(
+    _privacy: &Privacy,
+    _updates: &mut moq_net::track::Producer,
+) -> Result<Option<String>> {
+    Ok(None)
 }
 
 // The adapter owns pressed keys and buttons. Its Drop releases them on
@@ -604,8 +763,7 @@ async fn receive_input(
     mut updates: moq_net::track::Producer,
     mut controls: Option<capture::Controls>,
     info: &Desktop,
-    #[cfg(target_os = "macos")] privacy: crate::screen_blank::PrivacyMode,
-    #[cfg(not(target_os = "macos"))] _privacy: (),
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] privacy: &Privacy,
     blank: &mut Blank,
     session_end: &AtomicBool,
 ) -> Result<()> {
@@ -718,7 +876,7 @@ mod tests {
             let (closed, close) = oneshot::channel::<()>();
             let ended = tokio::spawn({
                 let mut track = track.clone();
-                async move { end_session(&mut track, true, reason, close).await }
+                async move { end_session(&mut track, true, reason, None, close).await }
             });
             let mut group = subscriber.recv_group().await?.context("no update")?;
             let frame = protocol::read_frame(&mut group, protocol::MAX_CONTROL)
@@ -740,7 +898,7 @@ mod tests {
     #[tokio::test]
     async fn an_older_client_is_told_nothing() -> Result<()> {
         let (_broadcast, mut track, mut subscriber) = updates().await?;
-        end_session(&mut track, false, EndReason::HostStopping, async {}).await?;
+        end_session(&mut track, false, EndReason::HostStopping, None, async {}).await?;
         track.finish()?;
         // The track ends without an update: the client sees the close.
         assert!(subscriber.recv_group().await?.is_none());
@@ -755,6 +913,7 @@ mod tests {
             &mut track,
             true,
             EndReason::HostStopping,
+            None,
             std::future::pending::<()>(),
             Duration::ZERO,
         )
@@ -809,15 +968,15 @@ mod tests {
         let mut blank: Blank = Default::default();
         let info = Desktop::default();
         #[cfg(target_os = "macos")]
-        let privacy = crate::screen_blank::PrivacyMode::Off;
+        let privacy = Privacy::new(crate::screen_blank::PrivacyMode::Off);
         #[cfg(not(target_os = "macos"))]
-        let privacy = ();
+        let privacy = Privacy;
         let receiving = receive_input(
             incoming.clone(),
             track,
             None,
             &info,
-            privacy,
+            &privacy,
             &mut blank,
             &declared,
         );
@@ -836,6 +995,112 @@ mod tests {
         ));
         assert!(declared.load(Ordering::Acquire));
         Ok(())
+    }
+
+    /// The first update a client reads from `subscriber`.
+    async fn first_update(subscriber: &mut moq_net::track::Subscriber) -> Result<Update> {
+        let mut group = subscriber.recv_group().await?.context("no update")?;
+        let frame = protocol::read_frame(&mut group, protocol::MAX_CONTROL)
+            .await?
+            .context("empty update")?;
+        let update: Update = serde_json::from_slice(&frame)?;
+        update.validate()?;
+        Ok(update)
+    }
+
+    /// A helper that dies mid-session: `request` tells the viewer (who may
+    /// ask again), `always` ends the session with a reason.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_helper_exit_is_never_silent() -> Result<()> {
+        use crate::screen_blank::{PrivacyMode, start_fake};
+        for mode in [PrivacyMode::Request, PrivacyMode::Always] {
+            let privacy = Privacy::new(mode);
+            // It reads the first heartbeat (sent at once), then exits.
+            let (blanker, _) =
+                start_fake("echo 'blanked 1 0'; head -c 1 >/dev/null; exit 3").await?;
+            privacy.watch(&blanker);
+            privacy_stopped(&privacy).await;
+            let (_broadcast, mut track, mut subscriber) = updates().await?;
+            let ended = privacy_lost(&privacy, &mut track)?;
+            match mode {
+                PrivacyMode::Request => {
+                    assert_eq!(ended, None);
+                    let update = first_update(&mut subscriber).await?;
+                    assert!(
+                        matches!(&update, Update::Notice { text } if text == PRIVACY_STOPPED),
+                        "{update:?}"
+                    );
+                    assert!(
+                        PRIVACY_STOPPED.contains("visible")
+                            && PRIVACY_STOPPED.contains("Reconnect")
+                    );
+                    // Asking again is allowed: the dead helper is not "on".
+                    assert!(!blanker.running());
+                }
+                _ => {
+                    let text = ended.context("always mode must end the session")?;
+                    end_session(
+                        &mut track,
+                        true,
+                        EndReason::PrivacyStopped,
+                        Some(text),
+                        async {},
+                    )
+                    .await?;
+                    let update = first_update(&mut subscriber).await?;
+                    assert!(
+                        matches!(&update, Update::SessionEnded { reason: EndReason::PrivacyStopped, text: Some(text) } if text.contains("stopped being blanked")),
+                        "{update:?}"
+                    );
+                }
+            }
+            // Reported once: nothing is watched any more.
+            assert!(privacy.current.borrow().is_none());
+            let _ = blanker.end().await;
+        }
+        Ok(())
+    }
+
+    /// A helper replaced by a new one (privacy asked again): only the
+    /// running one is watched.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replaced_helper_is_not_reported() -> Result<()> {
+        use crate::screen_blank::{PrivacyMode, start_fake};
+        use futures_util::FutureExt;
+        let privacy = Privacy::new(PrivacyMode::Request);
+        let (old, _) = start_fake("echo 'blanked 1 0'; exit 0").await?;
+        privacy.watch(&old);
+        old.exited().wait().await;
+        let (new, _) = start_fake("echo 'blanked 1 0'; cat >/dev/null").await?;
+        privacy.watch(&new);
+        // The old exit has happened; the running helper has not exited.
+        assert!(privacy_stopped(&privacy).now_or_never().is_none());
+        assert!(new.running());
+        new.end().await?;
+        let _ = old.end().await;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_failed_start_says_why_and_how_to_retry() {
+        let error = anyhow::Error::new(crate::screen_blank::Unblanked::NoDisplay);
+        let text = privacy_failed(&error);
+        assert!(
+            text.contains("stays visible (macOS reported no display to blank)"),
+            "{text}"
+        );
+        assert!(text.contains("Reconnect"), "{text}");
+        // Clients show notices up to 160 characters.
+        let worst = privacy_failed(&anyhow::Error::new(
+            crate::screen_blank::Unblanked::Refused {
+                failed: 30,
+                total: 32,
+            },
+        ));
+        assert!(worst.chars().count() <= 160, "{worst}");
     }
 
     #[test]

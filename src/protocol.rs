@@ -989,6 +989,9 @@ pub enum EndReason {
     AccountChanged,
     /// This device's access was revoked on the host.
     Revoked,
+    /// The host requires privacy mode (macOS `--privacy-mode always`) and
+    /// its screen stopped being blanked, so it would have shown the session.
+    PrivacyStopped,
     /// A reason newer than this client.
     #[serde(other)]
     Other,
@@ -1012,6 +1015,9 @@ pub enum Refusal {
     Full,
     /// The host cannot serve what this connection asks for.
     Unsupported,
+    /// The host requires privacy mode (macOS `--privacy-mode always`) and
+    /// could not blank its screen; `Refused::text` says why.
+    PrivacyUnavailable,
     /// A reason newer than this client.
     #[serde(other)]
     Other,
@@ -1026,6 +1032,9 @@ impl std::fmt::Display for Refusal {
             Self::NotApproved => "the host did not approve this device",
             Self::Full => "the host has no room for another session",
             Self::Unsupported => "the host cannot serve this request",
+            Self::PrivacyUnavailable => {
+                "the host requires privacy mode and could not blank its screen"
+            }
             Self::Other => "the host refused the connection",
         })
     }
@@ -2980,6 +2989,16 @@ mod tests {
                 ..
             }
         ));
+        // Privacy mode reasons are typed; older clients read them as Other.
+        assert_eq!(
+            serde_json::to_string(&EndReason::PrivacyStopped).unwrap(),
+            r#""privacy_stopped""#
+        );
+        let refused = Refused::new(Refusal::PrivacyUnavailable, Some("no display"));
+        assert_eq!(
+            Refused::parse(&serde_json::to_vec(&refused).unwrap()),
+            Some(refused)
+        );
         // A reason from a newer host still ends the session.
         let newer: Update =
             serde_json::from_str(r#"{"type":"session_ended","reason":"maintenance"}"#).unwrap();

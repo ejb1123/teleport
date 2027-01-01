@@ -177,8 +177,21 @@ The Mac host has one viewer, who leads the stream, so that viewer may ask;
 the host's setting decides whether it is allowed. A client that asks a host
 that does not allow it gets a notice saying so ("Host screen stays visible:
 this host does not allow privacy mode …"), and one that gets it is told
-"Privacy mode on". With `always`, a session whose displays cannot be blanked
-is refused instead of streamed.
+"Privacy mode on" (or, when some displays take no gamma table, "Privacy mode
+on for 2 of 3 displays: 1 could not be blanked and stays visible"). When no
+display turns black the viewer is told why ("Privacy mode failed: the host's
+screen stays visible (…)") and Reconnect asks again. With `always`, a session
+whose displays cannot all be blanked is refused before it streams, with a
+typed refusal (`privacy_unavailable`) and the reason ("This Mac requires
+privacy mode, and its screen could not be blanked: …"); the client shows it
+on its card and does not reconnect on its own.
+
+If the helper stops mid-session (it crashed, was killed, or restored the
+screens itself after missing heartbeats), its exit closes its stdout and the
+session hears of it at once: with `request` the viewer is told "Privacy mode
+stopped: the host's screen is visible. Reconnect to blank it again" and the
+host's status shows privacy off; with `always` the session ends with
+`SessionEnded { reason: privacy_stopped }` and a reason.
 
 **How.** The displays' gamma tables are set to zero
 (`CGSetDisplayTransferByFormula`). The gamma table applies on the way to the
@@ -196,7 +209,9 @@ SIGKILL); another process cannot undo it. So a helper process,
 `teleport screen-blank`, owns the blanking for one session:
 
 - the session's end closes the helper's stdin and waits for it to exit, so
-  the displays are back before the host serves the next session;
+  the displays are back before the host serves the next session; a helper
+  that has not exited 5 s later (a failure bound: it normally exits at
+  once) is killed, so a stuck helper cannot keep later viewers out;
 - the helper restores and exits when stdin closes (the host exited or was
   killed; the pipe closing wakes it at once), on SIGTERM, SIGINT or SIGHUP
   (taken with `sigwait`), and when the host's once-a-second heartbeats stop
@@ -229,7 +244,8 @@ re-blanked at its next heartbeat, and again within a heartbeat of its exit
 undoing everything; when it also posted the ColorSync notification it was
 re-blanked at once. So another app touching gamma can show the screen for up
 to a second. A display that takes no gamma table (some DisplayLink and
-AirPlay targets) cannot be blanked; the host logs it.
+AirPlay targets) cannot be blanked; the viewer is told how many, and
+`always` refuses the session.
 
 ## Tests
 
@@ -244,7 +260,11 @@ AirPlay targets) cannot be blanked; the host logs it.
   heartbeats but never on a deadline wake-up, each way out restoring exactly
   once (host exited, signal, heartbeat deadline on an injected clock,
   dropped), the host waiting for the helper to exit before a session's end
-  returns, and a helper exiting without an answer failing the start; all
+  returns, a helper exiting without an answer failing the start, `blanked
+  0 N` failing it with a reason, partial blanking counted and refused by
+  `always`, a helper exiting mid-session reaching the session (notice in
+  `request`, typed end in `always`), a stuck helper killed at the bound
+  (injected as zero), and the guard override clamped; all
   against a fake display backend and stand-in helper processes, with no
   sleeps or timeouts. `client::tests` covers the client sending its request to a Mac
   host and the refusal notices.

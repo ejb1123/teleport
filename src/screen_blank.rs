@@ -620,44 +620,204 @@ pub fn helper(timeout: Duration) -> Result<()> {
 
 // -------------------------------------------------------------------- host
 
+/// Longest [`Blanker::end`] waits for the helper to exit after closing its
+/// stdin. A failure bound, not a delay: the helper restores and exits as
+/// soon as stdin closes (the pipe closing wakes it at once), and its exit is
+/// the signal `end` waits on. One that has not exited by then is stuck
+/// (say, inside a WindowServer call), and the direct host serves sessions
+/// one after another, so waiting on would keep every later viewer out. It
+/// is killed instead: the WindowServer restores the gamma of a process as
+/// it exits, SIGKILL included.
+const END_BOUND: Duration = Duration::from_secs(5);
+
+/// The shortest heartbeat timeout `TELEPORT_SCREEN_BLANK_GUARD_SECS` may
+/// set: a few heartbeats, so a healthy host's scheduling jitter never
+/// restores the screens mid-session.
+const MIN_GUARD_SECS: u64 = 3;
+
+/// The helper's heartbeat timeout: [`GUARD_TIMEOUT`], or a shorter one from
+/// `TELEPORT_SCREEN_BLANK_GUARD_SECS` (manual tests shorten it to see a
+/// hung host restored; unit tests use an injected clock instead). Kept
+/// within [`MIN_GUARD_SECS`]..=[`GUARD_TIMEOUT`]: 0 would restore between
+/// heartbeats, and a longer one only leaves a hung host's screens black
+/// for longer.
+fn guard_secs(value: Option<&str>) -> u64 {
+    let default = GUARD_TIMEOUT.as_secs();
+    match value.map(|value| value.trim().parse::<u64>()) {
+        None => default,
+        Some(Ok(secs)) => {
+            let clamped = secs.clamp(MIN_GUARD_SECS, default);
+            if clamped != secs {
+                tracing::warn!(
+                    secs,
+                    used = clamped,
+                    "TELEPORT_SCREEN_BLANK_GUARD_SECS out of range"
+                );
+            }
+            clamped
+        }
+        Some(Err(_)) => {
+            tracing::warn!(
+                used = default,
+                "TELEPORT_SCREEN_BLANK_GUARD_SECS is not a number of seconds"
+            );
+            default
+        }
+    }
+}
+
+/// How many displays the helper made black, and how many would not take
+/// the black gamma table (some DisplayLink, AirPlay and Sidecar displays).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Coverage {
+    pub blanked: usize,
+    pub failed: usize,
+}
+
+impl Coverage {
+    /// Every online display is black (`--privacy-mode always` needs it).
+    pub fn complete(self) -> Result<(), Unblanked> {
+        match (self.blanked, self.failed) {
+            (0, 0) => Err(Unblanked::NoDisplay),
+            (_, 0) => Ok(()),
+            (blanked, failed) => Err(Unblanked::Refused {
+                failed,
+                total: blanked + failed,
+            }),
+        }
+    }
+
+    /// What the viewer is told once privacy mode is on.
+    pub fn notice(self) -> String {
+        match self.failed {
+            0 => "Privacy mode on: the host's screen is black while you are connected".into(),
+            failed => format!(
+                "Privacy mode on for {} of {} displays: {failed} could not be blanked and {} visible",
+                self.blanked,
+                self.blanked + failed,
+                if failed == 1 { "stays" } else { "stay" },
+            ),
+        }
+    }
+}
+
+/// Why the helper could not make the Mac's screen black, in plain words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unblanked {
+    /// macOS listed no online display (none attached, or none this login
+    /// session may touch).
+    NoDisplay,
+    /// `failed` of the `total` online displays would not take the table.
+    Refused { failed: usize, total: usize },
+}
+
+impl std::fmt::Display for Unblanked {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::NoDisplay => formatter.write_str("macOS reported no display to blank"),
+            Self::Refused { total: 1, .. } => {
+                formatter.write_str("its display does not accept blanking")
+            }
+            Self::Refused { failed, total } if failed == total => {
+                write!(formatter, "none of its {total} displays accept blanking")
+            }
+            Self::Refused { failed: 1, total } => {
+                write!(
+                    formatter,
+                    "1 of its {total} displays does not accept blanking"
+                )
+            }
+            Self::Refused { failed, total } => {
+                write!(
+                    formatter,
+                    "{failed} of its {total} displays do not accept blanking"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for Unblanked {}
+
+/// Why privacy mode could not start, for the viewer (the full error goes
+/// to the host's log).
+pub fn reason(error: &anyhow::Error) -> String {
+    match error.downcast_ref::<Unblanked>() {
+        Some(unblanked) => unblanked.to_string(),
+        None => "the screen blanking helper did not start".into(),
+    }
+}
+
+/// The refusal a viewer of a `--privacy-mode always` host gets when the
+/// screen cannot be made black.
+pub fn refusal_text(error: &anyhow::Error) -> String {
+    let hint = match error.downcast_ref::<Unblanked>() {
+        Some(Unblanked::Refused { .. }) => {
+            " (DisplayLink, AirPlay and Sidecar displays may not accept it; disconnect them or change the Privacy mode setting)"
+        }
+        _ => "",
+    };
+    format!(
+        "This Mac requires privacy mode, and its screen could not be blanked: {}{hint}",
+        reason(error)
+    )
+}
+
+/// Resolves once a helper has exited (its stdout closed), however it went:
+/// crashed, killed, or restored the screens on its own. Cheap to clone; it
+/// does not hold the helper.
+#[derive(Clone)]
+pub struct Exited(tokio::sync::watch::Receiver<bool>);
+
+impl Exited {
+    pub async fn wait(mut self) {
+        // A dropped sender also means the reader saw the end of the output.
+        let _ = self.0.wait_for(|gone| *gone).await;
+    }
+
+    fn gone(&self) -> bool {
+        *self.0.borrow() || self.0.has_changed().is_err()
+    }
+}
+
 /// One session's blanking: the helper process and its heartbeats. End it
 /// with [`Blanker::end`]; dropping it also restores, blocking briefly.
 pub struct Blanker {
     child: Option<std::process::Child>,
     heartbeat: Option<tokio::task::JoinHandle<()>>,
+    exited: Exited,
 }
 
 impl Blanker {
-    /// Start the helper and wait until the displays are black. Returns the
-    /// number of black displays.
-    pub async fn start() -> Result<(Self, usize)> {
+    /// Start the helper and wait until the displays are black. Fails with
+    /// [`Unblanked`] when no display is black; `Coverage::failed` counts the
+    /// ones that stayed visible.
+    pub async fn start() -> Result<(Self, Coverage)> {
         let command = std::process::Command::new(crate::self_exe()?);
         Self::start_with(command).await
     }
 
-    async fn start_with(mut command: std::process::Command) -> Result<(Self, usize)> {
+    async fn start_with(mut command: std::process::Command) -> Result<(Self, Coverage)> {
+        let guard = guard_secs(
+            std::env::var("TELEPORT_SCREEN_BLANK_GUARD_SECS")
+                .ok()
+                .as_deref(),
+        );
         let mut child = command
             .arg("screen-blank")
             .arg("--timeout-secs")
-            // Manual tests shorten it to see a hung host restored while
-            // keeping any blanking of a real display under a few seconds
-            // (unit tests use an injected clock instead).
-            .arg(
-                std::env::var("TELEPORT_SCREEN_BLANK_GUARD_SECS")
-                    .ok()
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .unwrap_or(GUARD_TIMEOUT.as_secs())
-                    .to_string(),
-            )
+            .arg(guard.to_string())
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()
             .context("starting the screen blanking helper")?;
         let stdin = child.stdin.take().context("helper stdin")?;
         let stdout = child.stdout.take().context("helper stdout")?;
+        let (gone, exited) = tokio::sync::watch::channel(false);
         let mut blanker = Self {
             child: Some(child),
             heartbeat: None,
+            exited: Exited(exited),
         };
         // Wait for the helper's answer (after its first pass over the
         // displays) or its exit, whichever comes first: an exit closes its
@@ -671,14 +831,31 @@ impl Blanker {
                 print!("{line}");
                 line.clear();
             }
-            std::thread::spawn(move || std::io::copy(&mut reader, &mut std::io::stdout()));
+            // From here on, the end of its output is the helper's exit
+            // (it never closes stdout itself): `Exited` tells the session.
+            std::thread::spawn(move || {
+                let mut output = std::io::stdout();
+                let mut buffer = [0u8; 4096];
+                // Only the read decides: the host's own stdout failing
+                // says nothing about the helper.
+                while let Ok(count @ 1..) = reader.read(&mut buffer) {
+                    let _ = output.write_all(&buffer[..count]);
+                }
+                let _ = gone.send(true);
+            });
             Ok::<_, std::io::Error>(line)
         })
         .await
         .context("screen blanking helper reader")??;
         let (blanked, failed) = parse_ready(&reply)?;
+        let coverage = Coverage { blanked, failed };
+        if blanked == 0 {
+            // It restores and exits on its own; `blanker` is reaped on drop.
+            let unblanked = coverage.complete().expect_err("nothing is black");
+            return Err(anyhow::Error::new(unblanked));
+        }
         if failed > 0 {
-            tracing::warn!(failed, "some displays cannot be blanked");
+            tracing::warn!(blanked, failed, "some displays cannot be blanked");
         }
         blanker.heartbeat = Some(tokio::spawn(async move {
             let mut stdin = stdin;
@@ -693,12 +870,28 @@ impl Blanker {
                 }
             }
         }));
-        Ok((blanker, blanked))
+        Ok((blanker, coverage))
+    }
+
+    /// Resolves when the helper exits: from then on the screens show
+    /// again, whatever the session believes.
+    pub fn exited(&self) -> Exited {
+        self.exited.clone()
+    }
+
+    /// The helper still keeps the screens black.
+    pub fn running(&self) -> bool {
+        !self.exited.gone()
     }
 
     /// Close the helper's stdin and wait for it to exit: the displays are
-    /// restored when this returns.
-    pub async fn end(mut self) -> Result<()> {
+    /// restored when this returns. A helper stuck past [`END_BOUND`] is
+    /// killed (which restores them too) and reported.
+    pub async fn end(self) -> Result<()> {
+        self.end_within(END_BOUND).await
+    }
+
+    async fn end_within(mut self, bound: Duration) -> Result<()> {
         if let Some(heartbeat) = self.heartbeat.take() {
             heartbeat.abort();
             // The task (and the pipe it owns) is dropped once this resolves.
@@ -707,9 +900,27 @@ impl Blanker {
         let Some(mut child) = self.child.take() else {
             return Ok(());
         };
-        let status = tokio::task::spawn_blocking(move || child.wait())
-            .await
-            .context("screen blanking helper wait")??;
+        // Waiting on the exit itself, on a blocking thread; past the bound
+        // the helper is killed by pid, which ends that wait. The pid stays
+        // this helper's until the wait reaps it, so it names no other
+        // process.
+        let pid = child.id() as libc::pid_t;
+        let mut waiting = tokio::task::spawn_blocking(move || child.wait());
+        let (status, killed) = match tokio::time::timeout(bound, &mut waiting).await {
+            Ok(status) => (status, false),
+            Err(_) => {
+                // SAFETY: a plain signal to our own unreaped child.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                (waiting.await, true)
+            }
+        };
+        let status = status
+            .context("screen blanking helper wait")?
+            .context("screen blanking helper wait")?;
+        ensure!(
+            !killed,
+            "the screen blanking helper did not exit within {bound:?} of the session's end; killed it (the displays are restored as it exits)"
+        );
         ensure!(status.success(), "screen blanking helper: {status}");
         Ok(())
     }
@@ -730,6 +941,14 @@ impl Drop for Blanker {
             let _ = child.wait();
         }
     }
+}
+
+/// A stand-in helper (a shell script) for other modules' tests.
+#[cfg(test)]
+pub async fn start_fake(script: &str) -> Result<(Blanker, Coverage)> {
+    let mut command = std::process::Command::new("/bin/sh");
+    command.arg("-c").arg(script);
+    Blanker::start_with(command).await
 }
 
 #[cfg(test)]
@@ -897,14 +1116,21 @@ mod tests {
     async fn end_waits_for_the_helper_to_restore() {
         let directory = tempfile::tempdir().unwrap();
         let log = directory.path().join("log");
-        let mut command = std::process::Command::new("/bin/sh");
-        command.arg("-c").arg(format!(
+        // `start_with` appends the helper's arguments; sh takes them as $0...
+        let (blanker, coverage) = start_fake(&format!(
             "echo 'a log line'; echo 'blanked 1 0'; cat >/dev/null; echo restored > '{}'; exit 0",
             log.display()
-        ));
-        // `start_with` appends the helper's arguments; sh takes them as $0...
-        let (blanker, count) = Blanker::start_with(command).await.unwrap();
-        assert_eq!(count, 1);
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            coverage,
+            Coverage {
+                blanked: 1,
+                failed: 0
+            }
+        );
+        assert!(blanker.running());
         assert!(!log.exists());
         blanker.end().await.unwrap();
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "restored\n");
@@ -913,15 +1139,147 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_helper_that_exits_without_answering_fails_the_start() {
         // Its exit (stdout closing) is the failure signal: no timeout.
-        let mut command = std::process::Command::new("/bin/sh");
-        command.arg("-c").arg("echo 'some log line'; exit 1");
-        assert!(Blanker::start_with(command).await.is_err());
+        assert!(start_fake("echo 'some log line'; exit 1").await.is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_helper_that_cannot_blank_fails_the_start() {
-        let mut command = std::process::Command::new("/bin/sh");
-        command.arg("-c").arg("echo 'nope'");
-        assert!(Blanker::start_with(command).await.is_err());
+        assert!(start_fake("echo 'nope'").await.is_err());
+    }
+
+    /// The helper answers `blanked 0 N` before giving up (no display, the
+    /// login window, displays that take no gamma table): privacy mode is
+    /// not on, and the viewer is told why.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nothing_black_fails_the_start_with_a_reason() {
+        for (reply, why) in [
+            ("blanked 0 1", "its display does not accept blanking"),
+            ("blanked 0 3", "none of its 3 displays accept blanking"),
+            ("blanked 0 0", "macOS reported no display to blank"),
+        ] {
+            let error = start_fake(&format!("echo '{reply}'; exit 1"))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{reply}: started"));
+            assert_eq!(reason(&error), why, "{reply}");
+            assert!(
+                refusal_text(&error).starts_with(
+                    "This Mac requires privacy mode, and its screen could not be blanked: "
+                ),
+                "{reply}"
+            );
+        }
+        let other = anyhow::anyhow!("spawn failed");
+        assert_eq!(reason(&other), "the screen blanking helper did not start");
+    }
+
+    /// Some displays black, some not: on, with the viewer told which, and
+    /// not enough for `always`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn partial_blanking_is_counted_and_not_complete() {
+        let (blanker, coverage) = start_fake("echo 'blanked 1 2'; cat >/dev/null")
+            .await
+            .unwrap();
+        assert_eq!(
+            coverage,
+            Coverage {
+                blanked: 1,
+                failed: 2
+            }
+        );
+        assert_eq!(
+            coverage.notice(),
+            "Privacy mode on for 1 of 3 displays: 2 could not be blanked and stay visible"
+        );
+        let incomplete = coverage.complete().unwrap_err();
+        assert_eq!(
+            incomplete,
+            Unblanked::Refused {
+                failed: 2,
+                total: 3
+            }
+        );
+        assert_eq!(
+            incomplete.to_string(),
+            "2 of its 3 displays do not accept blanking"
+        );
+        let text = refusal_text(&anyhow::Error::new(incomplete));
+        assert!(
+            text.contains("2 of its 3 displays") && text.contains("DisplayLink"),
+            "{text}"
+        );
+        assert!(
+            text.len() <= crate::protocol::MAX_END_TEXT,
+            "{}",
+            text.len()
+        );
+        blanker.end().await.unwrap();
+
+        let one = Coverage {
+            blanked: 2,
+            failed: 1,
+        };
+        assert_eq!(
+            one.notice(),
+            "Privacy mode on for 2 of 3 displays: 1 could not be blanked and stays visible"
+        );
+        assert!(
+            Coverage {
+                blanked: 3,
+                failed: 0
+            }
+            .complete()
+            .is_ok()
+        );
+        assert!(
+            Coverage {
+                blanked: 3,
+                failed: 0
+            }
+            .notice()
+            .contains("the host's screen is black")
+        );
+    }
+
+    /// A helper that dies mid-session (crash, kill, its own restore after
+    /// missed heartbeats): its exit is a signal the session gets.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_helper_that_exits_mid_session_is_noticed() {
+        // It reads the first heartbeat (sent at once), then exits.
+        let (blanker, _) = start_fake("echo 'blanked 1 0'; head -c 1 >/dev/null; exit 3")
+            .await
+            .unwrap();
+        blanker.exited().wait().await;
+        assert!(!blanker.running());
+        // Ending a helper that is already gone returns at once, with its
+        // status.
+        assert!(blanker.end().await.is_err());
+    }
+
+    /// A helper that ignores its stdin closing and termination signals does
+    /// not hold the host: past the bound it is killed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stuck_helper_is_killed_at_the_end() {
+        let (blanker, _) =
+            start_fake("trap '' TERM HUP INT; echo 'blanked 1 0'; exec sleep 100000")
+                .await
+                .unwrap();
+        let exited = blanker.exited();
+        // The bound itself is injected: zero, so the test waits on nothing.
+        let error = blanker.end_within(Duration::ZERO).await.unwrap_err();
+        assert!(error.to_string().contains("killed it"), "{error:#}");
+        // Killed: its output closed.
+        exited.wait().await;
+    }
+
+    #[test]
+    fn the_guard_override_is_bounded() {
+        let default = GUARD_TIMEOUT.as_secs();
+        assert_eq!(guard_secs(None), default);
+        assert_eq!(guard_secs(Some("5")), 5);
+        assert_eq!(guard_secs(Some("0")), MIN_GUARD_SECS);
+        assert_eq!(guard_secs(Some("1")), MIN_GUARD_SECS);
+        assert_eq!(guard_secs(Some("99999999999")), default);
+        assert_eq!(guard_secs(Some("soon")), default);
     }
 }

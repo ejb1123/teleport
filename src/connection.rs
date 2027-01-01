@@ -373,7 +373,12 @@ impl Machine {
                 };
                 Command::Redraw
             }
-            Failure::Refused(refusal @ (Refusal::NotApproved | Refusal::Full | Refusal::Other)) => {
+            Failure::Refused(
+                refusal @ (Refusal::NotApproved
+                | Refusal::Full
+                | Refusal::PrivacyUnavailable
+                | Refusal::Other),
+            ) => {
                 self.auto = false;
                 self.state = State::Declined(refusal);
                 Command::Redraw
@@ -586,6 +591,9 @@ impl Machine {
                     (EndReason::Revoked, None) => {
                         format!("This device's access to {name} was removed.")
                     }
+                    (EndReason::PrivacyStopped, None) => format!(
+                        "{name} requires privacy mode and its screen stopped being blanked, so it ended the session to keep it private."
+                    ),
                     (EndReason::Unsupported | EndReason::Other, None) => {
                         "The host closed this session.".to_owned()
                     }
@@ -617,6 +625,9 @@ impl Machine {
                         ),
                         Refusal::Full => format!(
                             "{name} has no room for another session right now. Try again when someone leaves."
+                        ),
+                        Refusal::PrivacyUnavailable => format!(
+                            "{name} only allows sessions while its screen is black (privacy mode), and it could not blank its screen. Someone at {name} can check its displays, or its owner can change the Privacy mode setting; then try again. Details says why."
                         ),
                         _ => format!("{name} turned the connection away. Details says why."),
                     },
@@ -1029,6 +1040,11 @@ mod tests {
                 Action::SignIn,
                 "access to Studio was removed",
             ),
+            (
+                EndReason::PrivacyStopped,
+                Action::Retry,
+                "stopped being blanked",
+            ),
             (EndReason::Unsupported, Action::Retry, "closed this session"),
             (EndReason::Other, Action::Retry, "closed this session"),
         ] {
@@ -1096,6 +1112,11 @@ mod tests {
                 Some(Failure::Refused(Refusal::Full)),
                 AUTO,
                 State::Declined(Refusal::Full),
+            ),
+            (
+                Some(Failure::Refused(Refusal::PrivacyUnavailable)),
+                AUTO,
+                State::Declined(Refusal::PrivacyUnavailable),
             ),
             (
                 Some(Failure::Refused(Refusal::Other)),
