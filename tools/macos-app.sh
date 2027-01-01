@@ -175,9 +175,14 @@ nix_dlopens() {
 # process each keep their own type registry and globals, so the app would
 # break at run time (a GObject type registered twice, a plugin loaded
 # against the other copy) rather than at build time.
+# libmpg123.0.dylib: nixpkgs builds mpg123 twice (the same 1.33.7, with
+# different options) for FFmpeg and for GStreamer's mpg123 plugin. It is a
+# self-contained decoder with no shared registry or global state, so each
+# dependent keeping its own copy is safe (checked at run time: no plugin
+# load failures).
 duplicate_allowed() {
     case "$1" in
-    libiconv.2.dylib) return 0 ;;
+    libiconv.2.dylib | libmpg123.0.dylib) return 0 ;;
     *) return 1 ;;
     esac
 }
