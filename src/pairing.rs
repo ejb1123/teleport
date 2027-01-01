@@ -480,8 +480,13 @@ impl Drop for Enrollment {
 }
 
 #[cfg(target_os = "linux")]
-pub async fn start(address: std::net::SocketAddr, pairing: Pairing) -> Result<Enrollment> {
-    enroll(address, pairing, |code| print_code(address, code)).await
+/// `reserved`: the port, already bound (see `host::bind_server`).
+pub async fn start(
+    address: std::net::SocketAddr,
+    pairing: Pairing,
+    reserved: Option<tokio::net::TcpSocket>,
+) -> Result<Enrollment> {
+    enroll(address, pairing, reserved, |code| print_code(address, code)).await
 }
 
 pub(crate) fn print_code(address: std::net::SocketAddr, code: &str) {
@@ -496,11 +501,14 @@ pub(crate) fn print_code(address: std::net::SocketAddr, code: &str) {
 pub(crate) async fn enroll(
     address: std::net::SocketAddr,
     pairing: Pairing,
+    reserved: Option<tokio::net::TcpSocket>,
     display: impl FnOnce(&str),
 ) -> Result<Enrollment> {
-    let listener = tokio::net::TcpListener::bind(address)
-        .await
-        .context("cannot open code pairing TCP port")?;
+    let listener = match reserved {
+        Some(reserved) => reserved.listen(1024),
+        None => tokio::net::TcpListener::bind(address).await,
+    }
+    .context("cannot open code pairing TCP port")?;
     let code = format!("{:06}", rand::random_range(0..1_000_000u32));
     display(&code);
     Ok(Enrollment(tokio::spawn(async move {

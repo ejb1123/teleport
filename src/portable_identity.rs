@@ -281,8 +281,10 @@ pub async fn start(
     };
     println!("Host fingerprint: {}", pairing.fingerprint);
     let gate = if pair {
-        let enrollment =
-            pairing::enroll(address, pairing.clone(), |code| display(address, code)).await?;
+        let enrollment = pairing::enroll(address, pairing.clone(), None, |code| {
+            display(address, code)
+        })
+        .await?;
         Gate::Code {
             token: pairing.token,
             _enrollment: enrollment,

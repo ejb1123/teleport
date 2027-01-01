@@ -455,8 +455,23 @@ struct Code {
     attempts: u8,
     generation: u64,
 }
+/// `address` bound for TCP but not listening: connections are refused,
+/// and no other socket can take the port.
+pub(crate) fn reserve(address: std::net::SocketAddr) -> std::io::Result<tokio::net::TcpSocket> {
+    let socket = if address.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()
+    } else {
+        tokio::net::TcpSocket::new_v6()
+    }?;
+    socket.set_reuseaddr(true)?;
+    socket.bind(address)?;
+    Ok(socket)
+}
 struct Network {
     listener: Option<Arc<TcpListener>>,
+    /// The enrollment port, bound but not listening, while the host holds
+    /// it for later (see `host::bind_server`).
+    reserved: Option<tokio::net::TcpSocket>,
     code: Option<Code>,
     /// Relay rendezvous serving the open code (see `crate::relay_enroll`).
     rendezvous: Option<(String, crate::relay::AbortOnDrop)>,
@@ -775,10 +790,12 @@ impl Control {
     }
     async fn bind(&self, network: &mut Network) -> Result<()> {
         if network.listener.is_none() {
+            let listener = match network.reserved.take() {
+                Some(reserved) => reserved.listen(1024),
+                None => TcpListener::bind(self.address).await,
+            };
             network.listener = Some(Arc::new(
-                TcpListener::bind(self.address)
-                    .await
-                    .context("cannot open enrollment TCP port")?,
+                listener.context("cannot open enrollment TCP port")?,
             ));
         }
         Ok(())
@@ -988,6 +1005,11 @@ impl Control {
                     && self.access.invites().is_empty()
                 {
                     if network.listener.take().is_some() {
+                        // Keep the number for a later reopen (see
+                        // `host::bind_server`). Best effort: while a
+                        // connection task still holds the old listener
+                        // this fails, and the reopen binds afresh.
+                        network.reserved = reserve(self.address).ok();
                         // Status shows the port closed.
                         self.hub.changed();
                     }
@@ -1042,10 +1064,12 @@ pub async fn start(
         None,
         None,
         crate::guests::Hub::new(Default::default()),
+        None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn start_with_system(
     directory: &Path,
     address: std::net::SocketAddr,
@@ -1054,6 +1078,7 @@ pub async fn start_with_system(
     helper: Option<PathBuf>,
     relay: Option<crate::relay::Endpoint>,
     hub: Arc<crate::guests::Hub>,
+    reserved: Option<tokio::net::TcpSocket>,
 ) -> Result<(Service, Arc<Control>)> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     check_directory(directory)?;
@@ -1093,6 +1118,7 @@ pub async fn start_with_system(
         address,
         network: Mutex::new(Network {
             listener: None,
+            reserved,
             code: None,
             rendezvous: None,
         }),
@@ -1307,6 +1333,7 @@ mod tests {
             None,
             None,
             hub,
+            None,
         )
         .await?;
         let address = address.to_string();
@@ -1550,6 +1577,7 @@ mod tests {
             None,
             Some(endpoint.clone()),
             crate::guests::Hub::new(Default::default()),
+            None,
         )
         .await?;
         let namespace = crate::relay::namespace(&pairing.fingerprint)?;

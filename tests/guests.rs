@@ -485,7 +485,15 @@ fn guests_wait_for_approval_and_are_denied_on_timeout() {
     let id = host.waiting("Trusted");
     host.admin(json!({ "AnswerGuest": { "id": id, "allow": true } }));
     host.wait_log(&["session started the desktop", "Trusted"]);
-    // No pairing code while a guest watches the screen.
+    // No pairing code while a guest watches the screen. The host logs the
+    // start a moment before it lists the session: wait for the listing.
+    host.wait_status(|status| {
+        status["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|session| session["name"] == "Trusted")
+    });
     let refused = host.admin_result(json!("OpenPairing"));
     assert!(
         refused["error"]
